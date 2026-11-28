@@ -472,17 +472,19 @@ class TuneCatalogTest {
                 Triple("200", "2026-11-28", "Поиск"),
                 Triple("300", "2026-11-27", "Моя волна"),
             ),
-            catalog = listOf("9000000046" to day28Ts, "200" to day28Ts, "9000000099" to day26Ts),
+            catalog = listOf("9000000046" to (day28Ts - 100L), "200" to (day28Ts - 50L), "9000000099" to day26Ts),
             limit = 10,
             catalogSource = "Каталог Tune",
             zone = zone,
+            remoteTimes = mapOf("200" to day28Ts),
         )
+        // Трек 200 слушали позже 9000000046, а 100 стоит выше 200 в том же дне -> 100 и 200 идут выше 9000000046.
         assertEquals(
-            listOf("9000000046", "200", "100", "300", "9000000099"),
+            listOf("100", "200", "9000000046", "300", "9000000099"),
             mergedHistory.keys.toList(),
         )
         assertEquals("2026-11-28" to "Каталог Tune", mergedHistory["9000000046"])
-        assertEquals("2026-11-28" to "Каталог Tune", mergedHistory["200"])
+        assertEquals("2026-11-28" to "Поиск", mergedHistory["200"])
         assertEquals("2026-11-28" to "Поиск", mergedHistory["100"])
 
         val manyCatalog = (1..10).map { i -> "90000000%02d".format(i) to (day28Ts + i) }
@@ -492,8 +494,10 @@ class TuneCatalogTest {
             limit = 8,
             catalogSource = null,
             zone = zone,
+            remoteTimes = mapOf("1001" to (day28Ts + 20L)),
         )
         assertEquals(8, homeMerged.size)
+        assertTrue(homeMerged.keys.first() == "1001")
         assertTrue(homeMerged.keys.any { !it.startsWith("900000") })
     }
 

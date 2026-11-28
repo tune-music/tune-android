@@ -93,6 +93,7 @@ internal class MusicApi(
     private val activeUid: String? = null,
     private val catalogEnabled: () -> Boolean = { true },
     private val onSyncShards: ((String, List<RemoteSyncShard>) -> Unit)? = null,
+    private val playTimes: (String) -> Map<String, Long> = { emptyMap() },
     private val metadata: (String, String) -> MetadataOverride = { _, _ -> MetadataOverride() },
 ) {
     private fun request(
@@ -913,11 +914,13 @@ internal class MusicApi(
                 }
             }
         }
+        val remoteTimes = activeUid?.let(playTimes).orEmpty()
         val entries = mergeCatalogHistory(
             remote = remoteEntries,
             catalog = catalogEntries,
             limit = limit,
             catalogSource = if (includeSources) "Каталог Tune" else null,
+            remoteTimes = remoteTimes,
         )
         return tracks(entries.keys.toList()).map { track ->
             val (date, source) = entries[track.id] ?: (null to null)
@@ -1220,45 +1223,99 @@ internal fun mergeCatalogHistory(
     catalog: List<Pair<String, Long>>,
     limit: Int,
     catalogSource: String?,
-    zone: java.time.ZoneId = java.time.ZoneOffset.ofHours(3),
+    zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    remoteTimes: Map<String, Long> = emptyMap(),
 ): LinkedHashMap<String, Pair<String?, String?>> {
     val entries = linkedMapOf<String, Pair<String?, String?>>()
     if (limit <= 0) return entries
     if (catalog.isEmpty()) {
         for ((id, date, source) in remote) {
             if (entries.size >= limit) break
-            entries.putIfAbsent(id, date to source)
+            val localDate = remoteTimes[id]?.let { java.time.Instant.ofEpochSecond(it).atZone(zone).toLocalDate() }
+            val effective = if (localDate != null && (date.isNullOrBlank() || optional {
+                    kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(java.time.LocalDate.parse(date), localDate)) <= 1
+                } == true)) localDate.toString() else date
+            entries.putIfAbsent(id, effective to source)
         }
         return entries
     }
-    val effectiveCatalog = if (limit <= 20 && remote.isNotEmpty()) {
-        catalog.take((limit / 2).coerceAtLeast(1))
-    } else catalog
-    val catalogByDate = linkedMapOf<String, MutableList<String>>()
-    for ((id, tsSec) in effectiveCatalog) {
-        val date = java.time.Instant.ofEpochSecond(tsSec).atZone(zone).toLocalDate().toString()
-        catalogByDate.getOrPut(date, ::mutableListOf).add(id)
+
+    data class RemoteRow(
+        val id: String,
+        val rawDate: String?,
+        var date: String?,
+        val source: String?,
+        var minTs: Long?,
+    )
+
+    val usedTimes = HashSet<String>()
+    val items = remote.map { (id, rawDate, source) ->
+        val rawParsed = rawDate?.takeIf { it.isNotBlank() }?.let { optional { java.time.LocalDate.parse(it) } }
+        val localTs = if (usedTimes.add(id)) {
+            remoteTimes[id]?.takeIf { ts ->
+                val localDate = java.time.Instant.ofEpochSecond(ts).atZone(zone).toLocalDate()
+                rawParsed == null || kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(rawParsed, localDate)) <= 1
+            }
+        } else null
+        val effDate = if (localTs != null) {
+            java.time.Instant.ofEpochSecond(localTs).atZone(zone).toLocalDate().toString()
+        } else rawDate
+        RemoteRow(id, rawDate, effDate, source, localTs)
     }
-    val remoteByDate = linkedMapOf<String, MutableList<Pair<String, String?>>>()
-    val undated = mutableListOf<Pair<String, String?>>()
-    for ((id, date, source) in remote) {
-        if (date.isNullOrBlank()) undated += id to source
-        else remoteByDate.getOrPut(date, ::mutableListOf).add(id to source)
-    }
-    val dates = (catalogByDate.keys + remoteByDate.keys).sortedDescending()
-    for (date in dates) {
-        catalogByDate[date]?.forEach { id ->
-            if (entries.size >= limit) return entries
-            entries.putIfAbsent(id, date to catalogSource)
+
+    var carryDay: String? = null
+    var carryTs: Long? = null
+    for (i in items.indices.reversed()) {
+        val item = items[i]
+        val ct = carryTs
+        if (ct != null && !item.rawDate.isNullOrBlank() && item.rawDate == carryDay) {
+            val best = item.minTs?.let { maxOf(it, ct) } ?: ct
+            item.minTs = best
+            val d = java.time.Instant.ofEpochSecond(best).atZone(zone).toLocalDate().toString()
+            if (item.date.isNullOrBlank() || d > item.date!!) item.date = d
         }
-        remoteByDate[date]?.forEach { (id, source) ->
-            if (entries.size >= limit) return entries
-            entries.putIfAbsent(id, date to source)
+        val mt = item.minTs
+        if (mt != null) {
+            carryDay = item.rawDate
+            carryTs = mt
+        } else if (carryDay != item.rawDate) {
+            carryDay = null
+            carryTs = null
         }
     }
-    for ((id, source) in undated) {
-        if (entries.size >= limit) break
-        entries.putIfAbsent(id, null to source)
+
+    val effectiveCatalog = if (limit <= 20 && items.isNotEmpty()) {
+        catalog.sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy { it.first })
+            .take((limit / 2).coerceAtLeast(1))
+    } else {
+        catalog.sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy { it.first })
+    }
+    val catDates = effectiveCatalog.map { (id, ts) ->
+        Triple(id, ts, java.time.Instant.ofEpochSecond(ts).atZone(zone).toLocalDate().toString())
+    }
+
+    var ci = 0
+    var ri = 0
+    while (entries.size < limit && ci < catDates.size && ri < items.size) {
+        val (catId, catTs, catDate) = catDates[ci]
+        val rItem = items[ri]
+        val takeRemote = rItem.minTs?.let { it > catTs }
+            ?: (!rItem.date.isNullOrBlank() && rItem.date!! > catDate)
+        if (takeRemote) {
+            entries.putIfAbsent(rItem.id, rItem.date to rItem.source)
+            ri++
+        } else {
+            entries.putIfAbsent(catId, catDate to catalogSource)
+            ci++
+        }
+    }
+    while (entries.size < limit && ci < catDates.size) {
+        val (catId, _, catDate) = catDates[ci++]
+        entries.putIfAbsent(catId, catDate to catalogSource)
+    }
+    while (entries.size < limit && ri < items.size) {
+        val rItem = items[ri++]
+        entries.putIfAbsent(rItem.id, rItem.date to rItem.source)
     }
     return entries
 }
