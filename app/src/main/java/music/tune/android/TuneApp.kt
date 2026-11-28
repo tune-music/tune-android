@@ -57,6 +57,7 @@ internal class MusicStore(val context: Context) {
     private val updates = Mutex()
     private val syncMutex = Mutex()
     private val syncStateLock = Any()
+    private val lastSyncPullMs = java.util.concurrent.atomic.AtomicLong(0L)
     private var syncDirtyUid: String? = null
     private var syncJob: kotlinx.coroutines.Job? = null
     private val tuneCoverJpeg: ByteArray? by lazy {
@@ -234,7 +235,15 @@ internal class MusicStore(val context: Context) {
             activeUid = uid,
             catalogEnabled = { catalogEnabled },
             onSyncShards = if (triggerSync) ({ shardUid, shards -> onRemoteSyncShards(shardUid, shards) }) else null,
-            playTimes = { targetUid -> listening.recentTrackTimestamps(targetUid) },
+            playTimes = { targetUid ->
+                val merged = LinkedHashMap<String, Long>(listening.recentTrackTimestamps(targetUid))
+                catalogLibrary.remotePlayTimes(targetUid).forEach { (id, ts) ->
+                    val prev = merged[id]
+                    if (prev == null || ts > prev) merged[id] = ts
+                }
+                merged
+            },
+            shouldPullSyncBeforeHistory = if (triggerSync) ({ !offline && System.currentTimeMillis() - lastSyncPullMs.get() >= 15_000L }) else null,
         ) { type, id ->
             uid?.let { overrides.read(it, type, id) } ?: MetadataOverride()
         }
@@ -274,6 +283,7 @@ internal class MusicStore(val context: Context) {
 
     private fun onRemoteSyncShards(uid: String, shards: List<RemoteSyncShard>) {
         if (offline || profile.value?.uid != uid) return
+        lastSyncPullMs.set(System.currentTimeMillis())
         val (remoteData, partialOrCorrupted) = decodeRemoteShards(shards, uid)
         if (!partialOrCorrupted && remoteData != null) {
             val changed = catalogLibrary.applyMerged(uid) { local -> local.mergeWith(remoteData, uid) }
@@ -921,6 +931,10 @@ internal class MusicStore(val context: Context) {
         baseOwnPlaylists = read("ownPlaylists").filterNot { TuneSync.isSyncPlaylist(it.title, null) }
         baseSavedPlaylists = read("savedPlaylists").filterNot {
             it.owner == AlternateVersions.CATALOG_OWNER || TuneSync.isSyncPlaylist(it.title, null)
+        }
+        scope.launch(Dispatchers.IO) {
+            val existing = listening.recentTrackTimestamps(uid).filterKeys { !versions.isSyntheticTrackId(it) }
+            if (existing.isNotEmpty()) optional { catalogLibrary.seedRemotePlayTimes(uid, existing) }
         }
     }
 

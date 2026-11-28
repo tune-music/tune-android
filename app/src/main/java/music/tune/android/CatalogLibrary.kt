@@ -31,6 +31,7 @@ internal object TuneSync {
     const val TOMBSTONE_TTL_SEC = 2_592_000L // 30 days
     const val MAX_DESCRIPTION_LEN = 490
     const val MAX_HISTORY_ENTRIES = 100
+    const val MAX_REMOTE_PLAY_TIMES = 25
     const val TITLE_PRIMARY = "Tune Sync"
 
     private const val HEADER_PRIMARY =
@@ -156,6 +157,7 @@ internal data class CatalogLibraryData(
     val playlistTrackDates: MutableMap<String, MutableMap<String, Long>> = mutableMapOf(),
     val pins: MutableList<String> = mutableListOf(),
     val history: MutableMap<String, Long> = mutableMapOf(),
+    val remotePlayTimes: MutableMap<String, Long> = mutableMapOf(),
     val likedTracksSync: MutableMap<String, SyncEntry> = mutableMapOf(),
     val dislikedTracksSync: MutableMap<String, SyncEntry> = mutableMapOf(),
     val likedAlbumsSync: MutableMap<String, SyncEntry> = mutableMapOf(),
@@ -177,6 +179,7 @@ internal data class CatalogLibraryData(
         playlistTrackDates = playlistTrackDates.mapValues { (_, v) -> v.toMutableMap() }.toMutableMap(),
         pins = pins.toMutableList(),
         history = history.toMutableMap(),
+        remotePlayTimes = remotePlayTimes.toMutableMap(),
         likedTracksSync = likedTracksSync.toMutableMap(),
         dislikedTracksSync = dislikedTracksSync.toMutableMap(),
         likedAlbumsSync = likedAlbumsSync.toMutableMap(),
@@ -330,19 +333,46 @@ internal data class CatalogLibraryData(
         }
     }
 
+    fun latestHistoryTs(): Long? = history.values.maxOrNull()
+
     fun recordHistory(id: String, nowMs: Long = System.currentTimeMillis()) {
         val tsSec = nowMs / 1000L
         val prev = history[id]
         if (prev == null || tsSec > prev) {
             history[id] = tsSec
         }
-        trimHistoryMap(history)
+        trimTimestampMap(history, TuneSync.MAX_HISTORY_ENTRIES)
     }
 
-    fun historyEntries(): List<Pair<String, Long>> = history.entries
-        .sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
-        .take(TuneSync.MAX_HISTORY_ENTRIES)
-        .map { it.key to it.value }
+    fun historyEntries(): List<Pair<String, Long>> = sortedTimestampEntries(history, TuneSync.MAX_HISTORY_ENTRIES)
+
+    fun recordRemotePlayTime(id: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (id.isBlank()) return false
+        val tsSec = nowMs / 1000L
+        val prev = remotePlayTimes[id]
+        if (prev != null && prev >= tsSec) return false
+        remotePlayTimes[id] = tsSec
+        trimTimestampMap(remotePlayTimes, TuneSync.MAX_REMOTE_PLAY_TIMES)
+        return true
+    }
+
+    fun seedRemotePlayTimes(times: Map<String, Long>): Boolean {
+        var changed = false
+        sortedTimestampEntries(times, TuneSync.MAX_REMOTE_PLAY_TIMES).forEach { (id, tsSec) ->
+            if (id.isNotBlank() && tsSec > 0L) {
+                val prev = remotePlayTimes[id]
+                if (prev == null || tsSec > prev) {
+                    remotePlayTimes[id] = tsSec
+                    changed = true
+                }
+            }
+        }
+        if (changed) trimTimestampMap(remotePlayTimes, TuneSync.MAX_REMOTE_PLAY_TIMES)
+        return changed
+    }
+
+    fun remotePlayTimeEntries(): List<Pair<String, Long>> =
+        sortedTimestampEntries(remotePlayTimes, TuneSync.MAX_REMOTE_PLAY_TIMES)
 
     fun encodePayload(uid: String? = null, nowSec: Long = System.currentTimeMillis() / 1000L): String {
         val sections = mutableListOf<String>()
@@ -354,15 +384,17 @@ internal data class CatalogLibraryData(
         encodeSetSection("Q", likedPlaylistsSync, TuneSync.PLAYLIST_BASE, nowSec)?.let(sections::add)
         encodePlaylistSection(uid, nowSec)?.let(sections::add)
         encodePinSection(nowSec)?.let(sections::add)
-        encodeHistorySection()?.let(sections::add)
+        encodeTimestampSection("H", historyEntries())?.let(sections::add)
+        encodeTimestampSection("T", remotePlayTimeEntries())?.let(sections::add)
         return sections.joinToString(";")
     }
 
-    private fun encodeHistorySection(): String? {
-        val entries = historyEntries().map { (id, ts) ->
+    private fun encodeTimestampSection(code: String, entries: List<Pair<String, Long>>): String? {
+        if (entries.isEmpty()) return null
+        val encoded = entries.joinToString(",") { (id, ts) ->
             "${TuneSync.encodeId(id, TuneSync.TRACK_BASE)}@${TuneSync.encodeTs(ts)}"
         }
-        return if (entries.isEmpty()) null else "H:${entries.joinToString(",")}"
+        return "$code:$encoded"
     }
 
     private fun encodeSetSection(
@@ -483,13 +515,8 @@ internal data class CatalogLibraryData(
                 merged.playlistTrackDates[key] = dates
             }
         }
-        for ((id, ts) in history) {
-            merged.history[id] = maxOf(merged.history[id] ?: Long.MIN_VALUE, ts)
-        }
-        for ((id, ts) in remote.history) {
-            merged.history[id] = maxOf(merged.history[id] ?: Long.MIN_VALUE, ts)
-        }
-        trimHistoryMap(merged.history)
+        mergeTimestampMaps(history, remote.history, merged.history, TuneSync.MAX_HISTORY_ENTRIES)
+        mergeTimestampMaps(remotePlayTimes, remote.remotePlayTimes, merged.remotePlayTimes, TuneSync.MAX_REMOTE_PLAY_TIMES)
         return merged
     }
 
@@ -508,6 +535,8 @@ internal data class CatalogLibraryData(
         }
         val historyObj = JSONObject()
         history.forEach { (id, ts) -> historyObj.put(id, ts) }
+        val remotePlayObj = JSONObject()
+        remotePlayTimes.forEach { (id, ts) -> remotePlayObj.put(id, ts) }
         val syncObj = JSONObject()
             .put("L", encodeSyncMapJson(likedTracksSync))
             .put("D", encodeSyncMapJson(dislikedTracksSync))
@@ -530,18 +559,33 @@ internal data class CatalogLibraryData(
             .put("playlistTrackDates", plDatesObj)
             .put("pins", JSONArray(pins))
             .put("history", historyObj)
+            .put("remotePlayTimes", remotePlayObj)
             .put("sync", syncObj)
     }
 
     companion object {
-        private fun trimHistoryMap(map: MutableMap<String, Long>) {
-            if (map.size <= TuneSync.MAX_HISTORY_ENTRIES) return
-            val keep = map.entries
+        private fun sortedTimestampEntries(map: Map<String, Long>, limit: Int): List<Pair<String, Long>> =
+            map.entries
                 .sortedWith(compareByDescending<Map.Entry<String, Long>> { it.value }.thenBy { it.key })
-                .take(TuneSync.MAX_HISTORY_ENTRIES)
+                .take(limit)
                 .map { it.key to it.value }
+
+        private fun trimTimestampMap(map: MutableMap<String, Long>, limit: Int) {
+            if (map.size <= limit) return
+            val keep = sortedTimestampEntries(map, limit)
             map.clear()
             keep.forEach { (id, ts) -> map[id] = ts }
+        }
+
+        private fun mergeTimestampMaps(
+            a: Map<String, Long>,
+            b: Map<String, Long>,
+            out: MutableMap<String, Long>,
+            limit: Int,
+        ) {
+            for ((id, ts) in a) out[id] = maxOf(out[id] ?: Long.MIN_VALUE, ts)
+            for ((id, ts) in b) out[id] = maxOf(out[id] ?: Long.MIN_VALUE, ts)
+            trimTimestampMap(out, limit)
         }
         private fun pushFront(list: MutableList<String>, id: String) {
             list.removeAll { it == id }
@@ -677,7 +721,8 @@ internal data class CatalogLibraryData(
                     "Q" -> if (!parseSetSection(body, TuneSync.PLAYLIST_BASE, data.likedPlaylistsSync)) return null
                     "P" -> if (!parsePlaylistSection(body, uid, data.playlistSync, data.playlistTracks)) return null
                     "N" -> if (!parsePinSection(body, data.pinsSync)) return null
-                    "H" -> if (!parseHistorySection(body, data.history)) return null
+                    "H" -> if (!parseTimestampSection(body, data.history, TuneSync.MAX_HISTORY_ENTRIES)) return null
+                    "T" -> if (!parseTimestampSection(body, data.remotePlayTimes, TuneSync.MAX_REMOTE_PLAY_TIMES)) return null
                     else -> Unit // ignore unknown forward-compatible section codes
                 }
             }
@@ -691,11 +736,16 @@ internal data class CatalogLibraryData(
             for (id in data.likedTracks) {
                 data.likedTrackDates[id] = (data.likedTracksSync[id]?.ts ?: 0L) * 1000L
             }
-            trimHistoryMap(data.history)
+            trimTimestampMap(data.history, TuneSync.MAX_HISTORY_ENTRIES)
+            trimTimestampMap(data.remotePlayTimes, TuneSync.MAX_REMOTE_PLAY_TIMES)
             return data
         }
 
-        private fun parseHistorySection(body: String, out: MutableMap<String, Long>): Boolean {
+        private fun parseTimestampSection(
+            body: String,
+            out: MutableMap<String, Long>,
+            limit: Int,
+        ): Boolean {
             for (item in body.split(',')) {
                 if (item.isEmpty()) continue
                 val at = item.lastIndexOf('@')
@@ -707,7 +757,7 @@ internal data class CatalogLibraryData(
                 val prev = out[id]
                 if (prev == null || ts > prev) out[id] = ts
             }
-            trimHistoryMap(out)
+            trimTimestampMap(out, limit)
             return true
         }
 
@@ -835,7 +885,16 @@ internal data class CatalogLibraryData(
                     val ts = historyObj.optLong(id, -1L)
                     if (ts >= 0L) history[id] = ts
                 }
-                trimHistoryMap(history)
+                trimTimestampMap(history, TuneSync.MAX_HISTORY_ENTRIES)
+            }
+            val remotePlayObj = value.optJSONObject("remotePlayTimes")
+            val remotePlayTimes = mutableMapOf<String, Long>()
+            if (remotePlayObj != null) {
+                remotePlayObj.keys().forEach { id ->
+                    val ts = remotePlayObj.optLong(id, -1L)
+                    if (ts >= 0L) remotePlayTimes[id] = ts
+                }
+                trimTimestampMap(remotePlayTimes, TuneSync.MAX_REMOTE_PLAY_TIMES)
             }
 
             val syncObj = value.optJSONObject("sync")
@@ -882,6 +941,7 @@ internal data class CatalogLibraryData(
                 playlistTrackDates = playlistTrackDates,
                 pins = pins,
                 history = history,
+                remotePlayTimes = remotePlayTimes,
                 likedTracksSync = likedTracksSync,
                 dislikedTracksSync = dislikedTracksSync,
                 likedAlbumsSync = likedAlbumsSync,
@@ -897,6 +957,7 @@ internal data class CatalogLibraryData(
 
 internal class CatalogLibraryStore(private val directory: File) {
     private val cache = mutableMapOf<String, CatalogLibraryData>()
+    private val lastRemoteTimePushMs = java.util.concurrent.atomic.AtomicLong(0L)
     var onLocalMutate: ((String) -> Unit)? = null
 
     private fun fileFor(uid: String): File = File(directory, "catalog-library-${digest(uid)}.json")
@@ -990,4 +1051,43 @@ internal class CatalogLibraryStore(private val directory: File) {
     }
 
     fun historyEntries(uid: String): List<Pair<String, Long>> = snapshot(uid).historyEntries()
+
+    fun remotePlayTimes(uid: String): Map<String, Long> = snapshot(uid).remotePlayTimes
+
+    fun recordRemotePlayTime(uid: String, id: String, nowMs: Long = System.currentTimeMillis()) {
+        var shouldPush = false
+        val saved = synchronized(this) {
+            val data = loadLocked(uid)
+            val latestCat = data.latestHistoryTs()
+            val hadAbove = latestCat != null && data.remotePlayTimes.values.any { it > latestCat }
+            if (!data.recordRemotePlayTime(id, nowMs)) {
+                false
+            } else {
+                saveLocked(uid, data)
+                val tsSec = nowMs / 1000L
+                val isCrossing = latestCat != null && tsSec > latestCat && !hadAbove
+                val prevPush = lastRemoteTimePushMs.get()
+                if (isCrossing || nowMs - prevPush >= 60_000L) {
+                    lastRemoteTimePushMs.set(nowMs)
+                    shouldPush = true
+                }
+                true
+            }
+        }
+        if (saved && shouldPush) onLocalMutate?.invoke(uid)
+    }
+
+    fun seedRemotePlayTimes(uid: String, times: Map<String, Long>) {
+        if (times.isEmpty()) return
+        val changed = synchronized(this) {
+            val data = loadLocked(uid)
+            if (!data.seedRemotePlayTimes(times)) {
+                false
+            } else {
+                saveLocked(uid, data)
+                true
+            }
+        }
+        if (changed) onLocalMutate?.invoke(uid)
+    }
 }

@@ -499,6 +499,59 @@ class TuneCatalogTest {
         assertEquals(8, homeMerged.size)
         assertTrue(homeMerged.keys.first() == "1001")
         assertTrue(homeMerged.keys.any { !it.startsWith("900000") })
+
+        // Section T: encode/decode/merge/cap + JSON roundtrip
+        val rtData = CatalogLibraryData()
+        rtData.recordRemotePlayTime("100", nowMs = (tsSec - 10L) * 1000L)
+        rtData.recordRemotePlayTime("200", nowMs = tsSec * 1000L)
+        val rtWire = rtData.encodePayload(uid = "42", nowSec = tsSec)
+        assertEquals("T:~200@1l17w8,~100@1l17vy", rtWire)
+        val rtDecoded = requireNotNull(CatalogLibraryData.decodePayload(rtWire, uid = "42"))
+        assertEquals(mapOf("200" to tsSec, "100" to tsSec - 10L), rtDecoded.remotePlayTimes)
+
+        val rtOther = CatalogLibraryData()
+        rtOther.recordRemotePlayTime("200", nowMs = (tsSec - 30L) * 1000L)
+        rtOther.recordRemotePlayTime("300", nowMs = (tsSec + 5L) * 1000L)
+        val rtMerged = rtOther.mergeWith(rtDecoded, uid = "42", nowSec = tsSec)
+        assertEquals(tsSec, rtMerged.remotePlayTimes["200"])
+        assertEquals(tsSec + 5L, rtMerged.remotePlayTimes["300"])
+        assertEquals(tsSec - 10L, rtMerged.remotePlayTimes["100"])
+
+        val rtCapped = CatalogLibraryData()
+        for (i in 1..40) {
+            rtCapped.recordRemotePlayTime((10_000 + i).toString(), nowMs = (tsSec + i) * 1000L)
+        }
+        assertEquals(TuneSync.MAX_REMOTE_PLAY_TIMES, rtCapped.remotePlayTimes.size)
+        assertTrue("10040" in rtCapped.remotePlayTimes && "10016" in rtCapped.remotePlayTimes)
+        assertFalse("10015" in rtCapped.remotePlayTimes)
+        assertEquals(rtCapped.remotePlayTimes, CatalogLibraryData.fromJson(rtCapped.toJson()).remotePlayTimes)
+
+        // Replaced track in H: anchors remote Yandex tracks across midnight without duplicates + tie-breaker >=
+        val tz5 = java.time.ZoneOffset.ofHours(5)
+        val midnightTs = java.time.LocalDate.of(2026, 11, 29).atStartOfDay(tz5).toEpochSecond() + 3600L
+        val replacedMerged = mergeCatalogHistory(
+            remote = listOf(
+                Triple("100", "2026-11-28", "Поиск"),
+                Triple("555", "2026-11-28", "Поиск"),
+            ),
+            catalog = listOf("555" to (midnightTs + 120L), "9000000046" to midnightTs),
+            limit = 10,
+            catalogSource = "Каталог Tune",
+            zone = tz5,
+        )
+        assertEquals(listOf("100", "555", "9000000046"), replacedMerged.keys.toList())
+        assertEquals("2026-11-29" to "Поиск", replacedMerged["100"])
+        assertEquals("2026-11-29" to "Поиск", replacedMerged["555"])
+        assertEquals("2026-11-29" to "Каталог Tune", replacedMerged["9000000046"])
+
+        val sameDayTied = mergeCatalogHistory(
+            remote = listOf(Triple("100", "2026-11-28", "Поиск")),
+            catalog = listOf("9000000046" to day28Ts),
+            limit = 10,
+            catalogSource = "Каталог Tune",
+            zone = zone,
+        )
+        assertEquals(listOf("100", "9000000046"), sameDayTied.keys.toList())
     }
 
     @Test
