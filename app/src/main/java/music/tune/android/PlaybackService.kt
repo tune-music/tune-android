@@ -638,10 +638,12 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         listen = current
         activeUser?.let { uid ->
             val recorded = store.listening.recordStart(uid, track.id)
-            val isCatalog = store.catalogEnabled && (store.versions.isSyntheticTrackId(track.id) || store.versions.isCatalogTrack(track.id))
-            if (recorded || isCatalog) {
+            val isRemote = !store.versions.isSyntheticTrackId(track.id)
+            val isCatalog = store.catalogEnabled && (!isRemote || store.versions.isCatalogTrack(track.id))
+            if (recorded || isCatalog || isRemote) {
                 store.scope.launch(Dispatchers.IO) {
                     if (recorded) store.listening.flushPlayTimes()
+                    if (isRemote) optional { store.catalogLibrary.recordRemotePlayTime(uid, track.id) }
                     if (isCatalog) optional { store.catalogLibrary.mutate(uid) { it.recordHistory(track.id) } }
                 }
             }

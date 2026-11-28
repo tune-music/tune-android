@@ -94,6 +94,7 @@ internal class MusicApi(
     private val catalogEnabled: () -> Boolean = { true },
     private val onSyncShards: ((String, List<RemoteSyncShard>) -> Unit)? = null,
     private val playTimes: (String) -> Map<String, Long> = { emptyMap() },
+    private val shouldPullSyncBeforeHistory: ((String) -> Boolean)? = null,
     private val metadata: (String, String) -> MetadataOverride = { _, _ -> MetadataOverride() },
 ) {
     private fun request(
@@ -892,6 +893,11 @@ internal class MusicApi(
     }
 
     fun history(limit: Int = 200, includeSources: Boolean = limit > 20): List<Track> {
+        activeUid?.let { uid ->
+            if (includeSources && shouldPullSyncBeforeHistory?.invoke(uid) == true) {
+                optional { playlists(uid) }
+            }
+        }
         val catalogEntries = if (catalogEnabled()) activeUid?.let { catalogLibrary?.historyEntries(it) }.orEmpty() else emptyList()
         val remoteEntries = mutableListOf<Triple<String, String?, String?>>()
         val value = get("music-history", "fullModelsCount" to if (includeSources) limit.toString() else "0").objectValue()
@@ -1248,11 +1254,31 @@ internal fun mergeCatalogHistory(
         var minTs: Long?,
     )
 
+    val effectiveRemoteTimes = HashMap<String, Long>(remoteTimes)
+    val remoteRawDays = HashMap<String, MutableList<java.time.LocalDate?>>()
+    for ((id, rawDate, _) in remote) {
+        val rawParsed = rawDate?.takeIf { it.isNotBlank() }?.let { optional { java.time.LocalDate.parse(it) } }
+        remoteRawDays.getOrPut(id) { mutableListOf() }.add(rawParsed)
+    }
+    val matchedInRemote = HashSet<String>()
+    for ((catId, catTs) in catalog) {
+        val days = remoteRawDays[catId] ?: continue
+        val catLocalDate = java.time.Instant.ofEpochSecond(catTs).atZone(zone).toLocalDate()
+        val matchesDay = days.any { rd ->
+            rd == null || kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(rd, catLocalDate)) <= 1
+        }
+        if (matchesDay) {
+            matchedInRemote.add(catId)
+            val prev = effectiveRemoteTimes[catId]
+            if (prev == null || catTs > prev) effectiveRemoteTimes[catId] = catTs
+        }
+    }
+
     val usedTimes = HashSet<String>()
     val items = remote.map { (id, rawDate, source) ->
         val rawParsed = rawDate?.takeIf { it.isNotBlank() }?.let { optional { java.time.LocalDate.parse(it) } }
         val localTs = if (usedTimes.add(id)) {
-            remoteTimes[id]?.takeIf { ts ->
+            effectiveRemoteTimes[id]?.takeIf { ts ->
                 val localDate = java.time.Instant.ofEpochSecond(ts).atZone(zone).toLocalDate()
                 rawParsed == null || kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(rawParsed, localDate)) <= 1
             }
@@ -1284,11 +1310,12 @@ internal fun mergeCatalogHistory(
         }
     }
 
+    val unmatchedCatalog = catalog.filter { (id, _) -> id !in matchedInRemote }
+        .sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy { it.first })
     val effectiveCatalog = if (limit <= 20 && items.isNotEmpty()) {
-        catalog.sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy { it.first })
-            .take((limit / 2).coerceAtLeast(1))
+        unmatchedCatalog.take((limit / 2).coerceAtLeast(1))
     } else {
-        catalog.sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy { it.first })
+        unmatchedCatalog
     }
     val catDates = effectiveCatalog.map { (id, ts) ->
         Triple(id, ts, java.time.Instant.ofEpochSecond(ts).atZone(zone).toLocalDate().toString())
@@ -1300,7 +1327,7 @@ internal fun mergeCatalogHistory(
         val (catId, catTs, catDate) = catDates[ci]
         val rItem = items[ri]
         val takeRemote = rItem.minTs?.let { it > catTs }
-            ?: (!rItem.date.isNullOrBlank() && rItem.date!! > catDate)
+            ?: (!rItem.date.isNullOrBlank() && rItem.date!! >= catDate)
         if (takeRemote) {
             entries.putIfAbsent(rItem.id, rItem.date to rItem.source)
             ri++
