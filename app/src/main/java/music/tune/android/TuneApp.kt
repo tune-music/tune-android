@@ -234,6 +234,7 @@ internal class MusicStore(val context: Context) {
             activeUid = uid,
             catalogEnabled = { catalogEnabled },
             onSyncShards = if (triggerSync) ({ shardUid, shards -> onRemoteSyncShards(shardUid, shards) }) else null,
+            playTimes = { targetUid -> listening.recentTrackTimestamps(targetUid) },
         ) { type, id ->
             uid?.let { overrides.read(it, type, id) } ?: MetadataOverride()
         }

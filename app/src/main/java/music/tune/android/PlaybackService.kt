@@ -637,9 +637,12 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val current = Listen(track, QueueItems.context(item), optional { store.api() }, activeUser, position = player.currentPosition)
         listen = current
         activeUser?.let { uid ->
-            if (store.catalogEnabled && (store.versions.isSyntheticTrackId(track.id) || store.versions.isCatalogTrack(track.id))) {
+            val recorded = store.listening.recordStart(uid, track.id)
+            val isCatalog = store.catalogEnabled && (store.versions.isSyntheticTrackId(track.id) || store.versions.isCatalogTrack(track.id))
+            if (recorded || isCatalog) {
                 store.scope.launch(Dispatchers.IO) {
-                    optional { store.catalogLibrary.mutate(uid) { it.recordHistory(track.id) } }
+                    if (recorded) store.listening.flushPlayTimes()
+                    if (isCatalog) optional { store.catalogLibrary.mutate(uid) { it.recordHistory(track.id) } }
                 }
             }
         }
