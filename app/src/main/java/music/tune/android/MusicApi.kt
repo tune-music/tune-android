@@ -893,29 +893,25 @@ internal class MusicApi(
     fun history(limit: Int = 200, includeSources: Boolean = limit > 20): List<Track> {
         val catalogEntries = if (catalogEnabled()) activeUid?.let { catalogLibrary?.historyEntries(it) }.orEmpty() else emptyList()
         val remoteEntries = mutableListOf<Triple<String, String?, String?>>()
-        try {
-            val value = get("music-history", "fullModelsCount" to if (includeSources) limit.toString() else "0").objectValue()
-            for (tab in value.arr("historyTabs").objects()) {
-                val date = tab.text("date")?.take(10)
-                for (item in tab.arr("items").objects()) {
-                    val context = item.obj("context")
-                    val full = context.obj("data").obj("fullModel")
-                    val source = when (val kind = context.text("type")) {
-                        "wave", "playlist", "album" -> full.obj(kind).text("title") ?: when (kind) {
-                            "wave" -> "Моя волна"; "playlist" -> "Плейлист"; else -> "Альбом"
-                        }
-                        "artist" -> full.obj(kind).text("name") ?: "Исполнитель"
-                        "search" -> "Поиск"
-                        else -> null
+        val value = get("music-history", "fullModelsCount" to if (includeSources) limit.toString() else "0").objectValue()
+        for (tab in value.arr("historyTabs").objects()) {
+            val date = tab.text("date")?.take(10)
+            for (item in tab.arr("items").objects()) {
+                val context = item.obj("context")
+                val full = context.obj("data").obj("fullModel")
+                val source = when (val kind = context.text("type")) {
+                    "wave", "playlist", "album" -> full.obj(kind).text("title") ?: when (kind) {
+                        "wave" -> "Моя волна"; "playlist" -> "Плейлист"; else -> "Альбом"
                     }
-                    item.arr("tracks").objects().forEach { row ->
-                        val id = row.obj("data").obj("itemId").text("trackId") ?: return@forEach
-                        remoteEntries += Triple(id, date, source)
-                    }
+                    "artist" -> full.obj(kind).text("name") ?: "Исполнитель"
+                    "search" -> "Поиск"
+                    else -> null
+                }
+                item.arr("tracks").objects().forEach { row ->
+                    val id = row.obj("data").obj("itemId").text("trackId") ?: return@forEach
+                    remoteEntries += Triple(id, date, source)
                 }
             }
-        } catch (error: MusicError) {
-            if (error.status == 401 || catalogEntries.isEmpty()) throw error
         }
         val entries = mergeCatalogHistory(
             remote = remoteEntries,
@@ -1224,7 +1220,7 @@ internal fun mergeCatalogHistory(
     catalog: List<Pair<String, Long>>,
     limit: Int,
     catalogSource: String?,
-    zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+    zone: java.time.ZoneId = java.time.ZoneOffset.ofHours(3),
 ): LinkedHashMap<String, Pair<String?, String?>> {
     val entries = linkedMapOf<String, Pair<String?, String?>>()
     if (limit <= 0) return entries
@@ -1235,8 +1231,11 @@ internal fun mergeCatalogHistory(
         }
         return entries
     }
+    val effectiveCatalog = if (limit <= 20 && remote.isNotEmpty()) {
+        catalog.take((limit / 2).coerceAtLeast(1))
+    } else catalog
     val catalogByDate = linkedMapOf<String, MutableList<String>>()
-    for ((id, tsSec) in catalog) {
+    for ((id, tsSec) in effectiveCatalog) {
         val date = java.time.Instant.ofEpochSecond(tsSec).atZone(zone).toLocalDate().toString()
         catalogByDate.getOrPut(date, ::mutableListOf).add(id)
     }

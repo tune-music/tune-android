@@ -484,6 +484,17 @@ class TuneCatalogTest {
         assertEquals("2026-11-28" to "Каталог Tune", mergedHistory["9000000046"])
         assertEquals("2026-11-28" to "Каталог Tune", mergedHistory["200"])
         assertEquals("2026-11-28" to "Поиск", mergedHistory["100"])
+
+        val manyCatalog = (1..10).map { i -> "90000000%02d".format(i) to (day28Ts + i) }
+        val homeMerged = mergeCatalogHistory(
+            remote = (1..8).map { i -> Triple((1000 + i).toString(), "2026-11-28", "Моя волна") },
+            catalog = manyCatalog,
+            limit = 8,
+            catalogSource = null,
+            zone = zone,
+        )
+        assertEquals(8, homeMerged.size)
+        assertTrue(homeMerged.keys.any { !it.startsWith("900000") })
     }
 
     @Test

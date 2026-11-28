@@ -420,6 +420,7 @@ internal class AudioProfileStore(
 @OptIn(UnstableApi::class)
 internal class AudioProfileProcessor(
     private val store: AudioProfileStore,
+    private val scope: CoroutineScope,
     private val currentTrackId: () -> String?,
 ) : BaseAudioProcessor() {
     private var activeId: String? = null
@@ -434,25 +435,26 @@ internal class AudioProfileProcessor(
         val current = analyzer ?: return
         if (saved) return
         if (current.ready || (force && current.hasMinimum)) {
-            current.finalizeProfile()?.let {
-                store.put(id, it)
-                saved = true
-            }
+            val profile = current.finalizeProfile() ?: return
+            saved = true
+            scope.launch(Dispatchers.IO) { optional { store.put(id, profile) } }
         }
     }
 
     override fun onFlush() {
-        flushAnalyzer(force = true)
-        val id = currentTrackId()
-        activeId = id
-        saved = id != null && store.get(id) != null
-        analyzer = if (id != null && !saved && inputAudioFormat.channelCount > 0 && inputAudioFormat.sampleRate > 0) {
-            StreamingAudioAnalyzer(inputAudioFormat.channelCount, inputAudioFormat.sampleRate)
-        } else null
+        optional {
+            flushAnalyzer(force = true)
+            val id = currentTrackId()
+            activeId = id
+            saved = id != null && store.get(id) != null
+            analyzer = if (id != null && !saved && inputAudioFormat.channelCount > 0 && inputAudioFormat.sampleRate > 0) {
+                StreamingAudioAnalyzer(inputAudioFormat.channelCount, inputAudioFormat.sampleRate)
+            } else null
+        }
     }
 
     override fun onReset() {
-        flushAnalyzer(force = true)
+        optional { flushAnalyzer(force = true) }
         activeId = null
         analyzer = null
         saved = false
@@ -460,23 +462,25 @@ internal class AudioProfileProcessor(
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         if (!inputBuffer.hasRemaining()) return
-        val cur = currentTrackId()
-        if (cur != activeId) {
-            flushAnalyzer(force = true)
-            activeId = cur
-            saved = cur != null && store.get(cur) != null
-            analyzer = if (cur != null && !saved && inputAudioFormat.channelCount > 0 && inputAudioFormat.sampleRate > 0) {
-                StreamingAudioAnalyzer(inputAudioFormat.channelCount, inputAudioFormat.sampleRate)
-            } else null
-        }
-        val a = analyzer
-        if (a != null && !saved) {
-            val dup = inputBuffer.duplicate().order(ByteOrder.nativeOrder())
-            while (dup.remaining() >= 2) {
-                a.pushSample(dup.short / 32768f)
-                if (a.ready) {
-                    flushAnalyzer(force = false)
-                    break
+        optional {
+            val cur = currentTrackId()
+            if (cur != activeId) {
+                flushAnalyzer(force = true)
+                activeId = cur
+                saved = cur != null && store.get(cur) != null
+                analyzer = if (cur != null && !saved && inputAudioFormat.channelCount > 0 && inputAudioFormat.sampleRate > 0) {
+                    StreamingAudioAnalyzer(inputAudioFormat.channelCount, inputAudioFormat.sampleRate)
+                } else null
+            }
+            val a = analyzer
+            if (a != null && !saved) {
+                val dup = inputBuffer.duplicate().order(ByteOrder.nativeOrder())
+                while (dup.remaining() >= 2) {
+                    a.pushSample(dup.short / 32768f)
+                    if (a.ready) {
+                        flushAnalyzer(force = false)
+                        break
+                    }
                 }
             }
         }
