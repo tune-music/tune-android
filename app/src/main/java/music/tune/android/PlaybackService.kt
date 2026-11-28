@@ -126,6 +126,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
     }
     @Volatile private var forceFile: String? = null
+    @Volatile private var activeTrackId: String? = null
 
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when {
@@ -192,6 +193,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 pendingWave = null
                 snapshot?.cancel()
                 activeUser = null
+                activeTrackId = null
                 player.stop()
                 player.clearMediaItems()
                 activeUser = user?.uid
@@ -435,6 +437,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        activeTrackId = mediaItem?.mediaId
         val automatic = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ||
             crossfade?.transitioning == true
@@ -480,6 +483,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        activeTrackId = player.currentMediaItem?.mediaId
         NowPlayingWidget.update(this, QueueItems.track(player.currentMediaItem), isPlaying)
         if (isPlaying) beginListen()
         else {
@@ -563,7 +567,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 .setEnableFloatOutput(false)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(arrayOf(
-                    AudioProfileProcessor(store.audioProfiles) { QueueItems.track(player.currentMediaItem)?.id },
+                    AudioProfileProcessor(store.audioProfiles, store.scope) { activeTrackId },
                     SoundProcessor { effects },
                 ))
                 .build()
@@ -709,6 +713,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val index = store.preferences.getInt("queueIndex:$uid", 0).coerceIn(items.indices)
         val position = store.preferences.getLong("queuePosition:$uid", 0)
         player.setMediaItems(items, index, position)
+        activeTrackId = items[index].mediaId
         player.prepare()
     }
 
