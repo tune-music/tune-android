@@ -21,8 +21,8 @@ android {
         applicationId = "music.tune.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.2.26"
+        versionCode = 29
+        versionName = "0.2.27"
         buildConfigField("String", "UPDATE_FEED_URL", "\"$updateFeedUrl\"")
     }
 
