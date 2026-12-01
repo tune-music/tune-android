@@ -33,6 +33,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import androidx.media3.common.Player
 import androidx.media3.session.SessionCommand
+import com.example.liquidglass.LiquidGlassView
 import androidx.core.animation.doOnEnd
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.Insets
@@ -154,22 +155,49 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private var recenterLyrics = false
     private var queueAdapter: BaseAdapter? = null
     private var currentId: String? = null
+    internal val backdropLayer = View(activity).apply { background = backdrop }
+    private val playerGlassViews = mutableListOf<LiquidGlassView>()
+
+    private fun glassCircleButton(symbol: Symbol, label: String, click: () -> Unit): View {
+        val icon = ui.icon(symbol, label, click = click).apply { iconSize = 18 }
+        if (!activity.liquidGlass) {
+            icon.background = ui.touch(0x32ffffff, 30)
+            return icon
+        }
+        icon.background = null
+        icon.setOnClickListener(null)
+        icon.isClickable = false
+        icon.isFocusable = false
+        return ui.glassContainer(
+            GlassKind.CIRCLE_BUTTON,
+            backdrop = backdropLayer,
+            dynamic = true,
+            tintColor = Color.WHITE,
+            tintAlpha = .14f,
+            darkOverride = true,
+        ).apply {
+            playerGlassViews += this
+            contentDescription = label
+            tooltipText = label
+            isFocusable = true
+            setOnClickListener { click() }
+            addView(icon, FrameLayout.LayoutParams(-1, -1))
+        }
+    }
 
     private val toolbar = ui.row().apply {
-        addView(ui.icon(Symbol.DOWN, "Свернуть плеер") { activity.closePlayer(animate = true) }.apply {
-            background = ui.touch(0x32ffffff, 30)
-            iconSize = 18
-        }, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+        clipChildren = false
+        clipToPadding = false
+        addView(glassCircleButton(Symbol.DOWN, "Свернуть плеер") { activity.closePlayer(animate = true) },
+            LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
         addView(ui.column().apply {
             gravity = Gravity.CENTER
             addView(sourceKind)
             addView(ui.space(3))
             addView(source)
         }, ui.weight())
-        addView(ui.icon(Symbol.MORE, "Ещё") { showTrackActions() }.apply {
-            background = ui.touch(0x32ffffff, 30)
-            iconSize = 18
-        }, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+        addView(glassCircleButton(Symbol.MORE, "Ещё") { showTrackActions() },
+            LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
     }
 
     private val layout = ScrollView(activity).apply {
@@ -230,13 +258,31 @@ internal class PlayerPanel(private val activity: MainActivity) {
             addView(repeat)
         }, ui.full(90))
         controls.addView(ui.space(11))
-        controls.addView(ui.row().apply {
+        val bottomActions = ui.row().apply {
             listOf<View>(lyricButton, ui.icon(Symbol.OUTPUT, "Устройство вывода", click = ::output),
                 soundButton, sleepButton, downloadSlot, ui.icon(Symbol.QUEUE, "Очередь", click = ::showQueue)).forEach { item ->
                 (item as? IconView)?.iconSize = 21
                 addView(item, LinearLayout.LayoutParams(0, ui.dp(44), 1f))
             }
-        }, ui.full(44))
+        }
+        if (activity.liquidGlass) {
+            val dock = ui.glassContainer(
+                GlassKind.PILL_BUTTON,
+                backdrop = backdropLayer,
+                dynamic = true,
+                tintColor = Color.WHITE,
+                tintAlpha = .08f,
+                darkOverride = true,
+            ).apply {
+                enablePressEffect = false
+                setPadding(ui.dp(6), 0, ui.dp(6), 0)
+                playerGlassViews += this
+                addView(bottomActions, FrameLayout.LayoutParams(-1, ui.dp(44), Gravity.CENTER_VERTICAL))
+            }
+            controls.addView(dock, ui.full(50))
+        } else {
+            controls.addView(bottomActions, ui.full(44))
+        }
         body.addView(controls, ui.full())
         addView(body, ViewGroup.LayoutParams(-1, -2))
     }
@@ -251,8 +297,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
     }
 
     val view: FrameLayout = PlayerSurface().apply {
-        background = backdrop
         isClickable = true
+        addView(backdropLayer, FrameLayout.LayoutParams(-1, -1))
         addView(container, FrameLayout.LayoutParams(-1, -1))
     }
 
@@ -266,6 +312,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
         if (!ValueAnimator.areAnimatorsEnabled() || !view.isAttachedToWindow) {
             topTone = target
             backdrop.setColors(target, 0xff0d0d0d.toInt())
+            backdropLayer.invalidate()
+            playerGlassViews.forEach { it.invalidate() }
             return
         }
         val start = topTone
@@ -274,6 +322,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
             addUpdateListener {
                 topTone = it.animatedValue as Int
                 backdrop.setColors(topTone, 0xff0d0d0d.toInt())
+                backdropLayer.invalidate()
+                playerGlassViews.forEach { glass -> glass.invalidate() }
             }
             start()
         }
