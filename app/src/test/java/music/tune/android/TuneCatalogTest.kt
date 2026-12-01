@@ -802,4 +802,97 @@ class TuneCatalogTest {
         val (clearedArtists, clearedGenres) = taste.sessionRepelled()
         assertTrue(clearedArtists.isEmpty() && clearedGenres.isEmpty())
     }
+
+    @Test
+    fun resolvesSyntheticWaveSeedsAndRefreshesDownloadedMetadata() {
+        val fckRoot = JSONObject(
+            """
+            {
+              "sources": [{
+                "tracks": { "9000000002": { "title": "Old" } },
+                "tracksStorages": [{
+                  "urlTemplate": "https://fck.example.org/%%.mp3",
+                  "trackIds": ["9000000002"]
+                }]
+              }]
+            }
+            """.trimIndent()
+        )
+        val catRoot = JSONObject(
+            """
+            {
+              "sources": [{
+                "tracks": {
+                  "9000000002": {
+                    "title": "Real Artist Track",
+                    "artists": [{ "id": 453589, "name": "Валентин Стрыкало" }]
+                  },
+                  "9000000003": {
+                    "title": "Similar Artist Track",
+                    "artists": [{ "id": 90000001, "name": "Syn Artist" }],
+                    "similarArtists": ["5399221"]
+                  },
+                  "9000000004": {
+                    "title": "Genre Only Track",
+                    "artists": [{ "id": 90000001, "name": "Syn Artist" }],
+                    "genres": ["local-indie"],
+                    "language": "russian",
+                    "audioProfile": { "energy": 0.85, "bass": 0.75, "brightness": 0.55, "tempo": 128, "pulse": 0.72, "mood": "active" }
+                  }
+                },
+                "albums": {
+                  "900000001": {
+                    "title": "Syn Album",
+                    "artists": [{ "id": 90000001, "name": "Syn Artist" }],
+                    "volumes": [["9000000004"]]
+                  }
+                },
+                "artists": { "90000001": { "name": "Syn Artist" } },
+                "artistsInsertions": {
+                  "90000001": { "tracks": ["9000000003"], "albums": ["900000001"] }
+                },
+                "tracksStorages": [{
+                  "urlTemplate": "https://cat.example.org/%%.mp3",
+                  "trackIds": ["9000000002", "9000000003", "9000000004"]
+                }]
+              }]
+            }
+            """.trimIndent()
+        )
+        val merged = AlternateVersions.mergeCatalogs(catRoot, fckRoot)!!
+        val t1 = AlternateVersions.resolveWaveSeeds(merged, listOf("track:9000000002"))
+        assertTrue(t1.synthetic)
+        assertEquals(listOf("artist:453589"), t1.yandexSeeds)
+        assertEquals("9000000002", t1.leadingTrackId)
+
+        val t2 = AlternateVersions.resolveWaveSeeds(merged, listOf("track:9000000003"))
+        assertEquals(listOf("artist:5399221"), t2.yandexSeeds)
+        assertEquals("9000000003", t2.leadingTrackId)
+
+        val t3 = AlternateVersions.resolveWaveSeeds(merged, listOf("track:9000000004"))
+        assertEquals(listOf("genre:local-indie"), t3.yandexSeeds)
+        assertTrue("user:onyourwave" in t3.fallbackSeeds && "settingMoodEnergy:active" in t3.fallbackSeeds && "settingLanguage:russian" in t3.fallbackSeeds)
+
+        val alb = AlternateVersions.resolveWaveSeeds(merged, listOf("album:900000001"))
+        assertEquals(listOf("genre:local-indie"), alb.yandexSeeds)
+        assertEquals("9000000004", alb.leadingTrackId)
+
+        val art = AlternateVersions.resolveWaveSeeds(merged, listOf("artist:90000001"))
+        assertEquals(listOf("artist:5399221"), art.yandexSeeds)
+        assertEquals("9000000003", art.leadingTrackId)
+
+        val real = AlternateVersions.resolveWaveSeeds(merged, listOf("track:12345"))
+        assertFalse(real.synthetic)
+        assertEquals(listOf("track:12345"), real.yandexSeeds)
+
+        // Canonical URL prefers Tune Catalog over FckCensor
+        assertEquals("https://cat.example.org/9000000002.mp3", merged.audio["9000000002"])
+
+        // Refresh metadata updates downloaded track while preserving addedAt
+        val oldDownloaded = Track(id = "9000000002", title = "Stale", addedAt = 123456L, alternate = true, catalog = false)
+        val refreshed = AlternateVersions.refreshTrackMetadata(merged, oldDownloaded, isCatalog = true, isFck = false)
+        assertEquals("Real Artist Track", refreshed.title)
+        assertEquals(123456L, refreshed.addedAt)
+        assertTrue(refreshed.catalog && !refreshed.alternate)
+    }
 }

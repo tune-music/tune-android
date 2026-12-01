@@ -71,6 +71,7 @@ internal class MusicFiles(private val store: MusicStore) {
     private val pending = linkedMapOf<String, Track>()
     private val downloadAssets = Semaphore(2)
     private val activeAssets = mutableSetOf<Pair<String, String>>()
+    private val forcedReplace = ConcurrentHashMap.newKeySet<String>()
     private val streamCache = ConcurrentHashMap<String, Pair<Long, Stream>>()
     @Volatile private var coverIndexUid: String? = null
     @Volatile private var coverFolder: File? = null
@@ -225,12 +226,73 @@ internal class MusicFiles(private val store: MusicStore) {
         return AudioEdition.entries.firstOrNull { it.name == value }
     }
 
-    private fun updateIndex(uid: String, track: Track, edition: AudioEdition?) = synchronized(this) {
+    private fun updateIndex(uid: String, track: Track, edition: AudioEdition?, sourceUrl: String? = null) = synchronized(this) {
         val others = downloadEntries(uid).filterNot { it.text("id") == track.id }
-        val tracks = if (edition == null) others else listOf(track.stored().put("audioEdition", edition.name)) + others
+        val tracks = if (edition == null) others else {
+            val row = track.stored().put("audioEdition", edition.name)
+            if (sourceUrl != null) row.put("audioSourceUrl", sourceUrl)
+            listOf(row) + others
+        }
         val assets = if (edition == null) pendingAssets(uid) - track.id else pendingAssets(uid) + track.id
         store.preferences.edit().putString("downloads:$uid", JSONArray(tracks).toString())
             .putStringSet("downloadAssets:$uid", assets).apply()
+    }
+
+    fun syncReplacements() {
+        val uid = user ?: store.profile.value?.uid ?: return
+        var metaChanged = false
+        var queued = false
+        synchronized(this) {
+            val entries = downloadEntries(uid)
+            if (entries.isEmpty()) return
+            val updatedRows = ArrayList<JSONObject>(entries.size)
+            for (row in entries) {
+                val track = Track.parse(row)
+                if (track == null) {
+                    updatedRows.add(row)
+                    continue
+                }
+                val wasCatalog = track.catalog
+                val refreshed = store.versions.refreshTrackMetadata(track)
+                val nextRow = if (refreshed != track) {
+                    metaChanged = true
+                    refreshed.stored().apply {
+                        row.text("audioEdition")?.let { put("audioEdition", it) }
+                        row.text("audioSourceUrl")?.let { put("audioSourceUrl", it) }
+                    }
+                } else row
+                val currentUrl = store.versions.canonicalAudioUrl(track.id)
+                val allowed = currentUrl != null && store.allowsPluginAudio(uid, track.id) &&
+                    selectedVersion(uid, track.id) == "auto" && local(uid, track.id) == null
+                if (allowed && currentUrl != null) {
+                    val savedEdition = row.text("audioEdition")
+                    val savedUrl = row.text("audioSourceUrl")
+                    val needsAudio = savedEdition != AudioEdition.ALTERNATE.name ||
+                        (savedUrl != null && savedUrl != currentUrl) ||
+                        (savedUrl == null && store.versions.isCatalogTrack(track.id) && !wasCatalog)
+                    if (needsAudio) {
+                        existing(streamDirectory(uid), key(track.id, "alternate"))?.delete()
+                        if (!store.offline && forcedReplace.add(track.id)) {
+                            pending.putIfAbsent(track.id, refreshed)
+                            setStatus(refreshed, null)
+                            queued = true
+                        }
+                    } else if (savedEdition == AudioEdition.ALTERNATE.name && savedUrl == null) {
+                        nextRow.put("audioSourceUrl", currentUrl)
+                        metaChanged = true
+                    }
+                }
+                updatedRows.add(nextRow)
+            }
+            if (metaChanged) {
+                store.preferences.edit().putString("downloads:$uid", JSONArray(updatedRows).toString()).apply()
+            }
+        }
+        if (metaChanged) _revision.value++
+        if (queued) {
+            saveQueue()
+            startQueue()
+        }
     }
 
     fun enqueue(tracks: List<Track>) {
@@ -276,6 +338,7 @@ internal class MusicFiles(private val store: MusicStore) {
                 }
             }
             startQueue()
+            store.scope.launch(Dispatchers.IO) { syncReplacements() }
         }
     }
 
@@ -290,11 +353,13 @@ internal class MusicFiles(private val store: MusicStore) {
         if (!store.offline) {
             startQueue()
             resumeDownloadAssets()
+            store.scope.launch(Dispatchers.IO) { syncReplacements() }
         }
     }
 
     fun resumeForegroundQueue() {
         resumeDownloadAssets()
+        syncReplacements()
         if (pending.isEmpty() || _paused.value || store.offline) return
         if (job?.isActive == true) startDownloadService() else startQueue()
     }
@@ -312,7 +377,7 @@ internal class MusicFiles(private val store: MusicStore) {
             previous?.join()
             while (isActive && user == uid && pending.isNotEmpty()) {
                 val track = pending.values.first()
-                if (downloaded(uid, track.id) != null) {
+                if (downloaded(uid, track.id) != null && track.id !in forcedReplace) {
                     pending.remove(track.id)
                     _status.value = _status.value - track.id
                     saveQueue()
@@ -326,6 +391,7 @@ internal class MusicFiles(private val store: MusicStore) {
                     delay(2_000)
                     continue
                 }
+                var updatedTrack = track
                 try {
                     setStatus(track, 0)
                     val quality = store.downloadQuality
@@ -349,12 +415,17 @@ internal class MusicFiles(private val store: MusicStore) {
                                 setStatus(track, percent)
                             }
                         }
+                        existing(streamDirectory(uid), key(track.id, "alternate"))?.delete()
+                        existing(streamDirectory(uid), key(track.id, quality))?.delete()
+                        updatedTrack = store.versions.refreshTrackMetadata(track)
+                        val canonUrl = if (edition == AudioEdition.ALTERNATE) store.versions.canonicalAudioUrl(track.id) else null
                         // Keep a complete file and its index entry even if cancellation races with the final move.
-                        updateIndex(uid, track, edition)
+                        updateIndex(uid, updatedTrack, edition, canonUrl)
                     }
+                    forcedReplace.remove(track.id)
                     _status.value = _status.value - track.id
                     _revision.value++
-                    prepareDownloadAssets(uid, track)
+                    prepareDownloadAssets(uid, updatedTrack)
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
                     val wait = if (error is IOException) downloadConnection().wait else null
@@ -363,6 +434,7 @@ internal class MusicFiles(private val store: MusicStore) {
                         setStatus(track, null)
                         continue
                     }
+                    forcedReplace.remove(track.id)
                     setStatus(track, null, error.message ?: "Не удалось скачать трек")
                 }
                 pending.remove(track.id)
