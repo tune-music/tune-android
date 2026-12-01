@@ -1050,10 +1050,29 @@ internal class MusicApi(
     }.filterNot { it.unavailable }
 
     fun startWave(seeds: List<String>): Wave {
-        val value = json("rotor/session/new", JSONObject().put("seeds", JSONArray(seeds))
-            .put("includeTracksInResponse", true).put("allowExplicit", true)).objectValue()
-        val session = value.text("radioSessionId") ?: throw MusicError("Не удалось запустить волну")
-        return Wave(session, sequence(value))
+        val resolved = versions.resolveWaveSeeds(seeds)
+        fun fetch(asked: List<String>): Wave {
+            val value = json("rotor/session/new", JSONObject().put("seeds", JSONArray(asked))
+                .put("includeTracksInResponse", true).put("allowExplicit", true)).objectValue()
+            val session = value.text("radioSessionId") ?: throw MusicError("Не удалось запустить волну")
+            return Wave(session, sequence(value))
+        }
+        var wave = try {
+            val first = fetch(resolved.yandexSeeds)
+            if (resolved.synthetic && first.tracks.isEmpty() && resolved.fallbackSeeds != resolved.yandexSeeds) {
+                optional { fetch(resolved.fallbackSeeds) } ?: first
+            } else first
+        } catch (error: MusicError) {
+            if (!resolved.synthetic || error.status == 401) throw error
+            try { fetch(resolved.fallbackSeeds) } catch (_: MusicError) { fetch(listOf("user:onyourwave")) }
+        }
+        if (resolved.synthetic && resolved.leadingTrackId != null) {
+            val lead = versions.synthetic(resolved.leadingTrackId)
+            if (lead != null && wave.tracks.none { it.id == lead.id }) {
+                wave = wave.copy(tracks = listOf(lead.copy(batch = null)) + wave.tracks)
+            }
+        }
+        return wave
     }
 
     fun waveRooms() = get("wave/rooms").objectList().mapNotNull(WaveRoom::parse)

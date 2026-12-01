@@ -2789,10 +2789,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     if (liked) ui.palette.accent else ui.palette.text) { action { store.save(card) } })
                 gap(this, 14)
                 addView(playPill({ activeChipTracks()?.let { ids -> page.tracks.filter { it.id in ids } } ?: page.tracks }, readyContext))
-                if (!store.versions.isSyntheticArtistId(card.id)) {
-                    gap(this, 14)
-                    addView(roundIcon(Symbol.WAVE, "Волна исполнителя") { startWave(listOf("artist:${card.id}"), card.title) })
-                }
+                gap(this, 14)
+                addView(roundIcon(Symbol.WAVE, "Волна исполнителя") { startWave(listOf("artist:${card.id}"), card.title) })
             } else addTrackControls(this, page.tracks, readyContext) { visibleTracks(page.tracks) }
         }, ui.full())
     }
@@ -4268,6 +4266,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
             options += MenuAction(title, icon, destructive, run)
         }
         if (card.kind != Kind.ARTIST) item("Сортировка и фильтры", Symbol.SORT) { trackListMenu(page, anchor) }
+        if (card.kind == Kind.ALBUM && !card.isPodcast) item("Волна по альбому", Symbol.WAVE) {
+            startWave(listOf("album:${card.id}"), "Волна по альбому «${card.title}»")
+        }
+        if (card.kind == Kind.PLAYLIST) item("Волна по плейлисту", Symbol.WAVE) {
+            startWave(listOf("playlist:${card.owner}_${card.id}"), "Волна по плейлисту «${card.title}»")
+        }
         if (card.kind in setOf(Kind.ARTIST, Kind.ALBUM)) item("Подменить ${if (card.kind == Kind.ARTIST) "исполнителя" else "альбом"}", Symbol.EDIT) {
             openReplacement(ReplacementTarget(card.kind.name.lowercase(Locale.ROOT), card.id, card.title))
         }
@@ -4354,6 +4358,19 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun cardMenu(card: Card, anchor: View) {
         val items = buildList {
             add(MenuAction("Открыть", Symbol.LIBRARY) { openCard(card) })
+            if (card.kind == Kind.ALBUM && !card.isPodcast) {
+                add(MenuAction("Волна по альбому", Symbol.WAVE) {
+                    startWave(listOf("album:${card.id}"), "Волна по альбому «${card.title}»")
+                })
+            } else if (card.kind == Kind.ARTIST) {
+                add(MenuAction("Волна по исполнителю", Symbol.WAVE) {
+                    startWave(listOf("artist:${card.id}"), card.title)
+                })
+            } else if (card.kind == Kind.PLAYLIST) {
+                add(MenuAction("Волна по плейлисту", Symbol.WAVE) {
+                    startWave(listOf("playlist:${card.owner}_${card.id}"), "Волна по плейлисту «${card.title}»")
+                })
+            }
             card.url?.let { url -> add(MenuAction("Поделиться", Symbol.SHARE) { share(url) }) }
             if (card.kind in setOf(Kind.ALBUM, Kind.ARTIST, Kind.PLAYLIST) && card.owner != userId) {
                 val saved = card.key in store.savedCards.value
@@ -4406,11 +4423,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             }
         }
-        if (!store.versions.isSyntheticTrackId(track.id)) {
-            item("Волна по треку", Symbol.WAVE) {
-                closePlayer()
-                startWave(listOf("track:${track.id}"), "Волна по треку «${track.title}»")
-            }
+        item("Волна по треку", Symbol.WAVE) {
+            closePlayer()
+            startWave(listOf("track:${track.id}"), "Волна по треку «${track.title}»")
         }
         item("Поделиться", Symbol.SHARE) { share(track.url) }
         store.files.extension(track)?.let { ext ->

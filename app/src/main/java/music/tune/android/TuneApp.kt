@@ -162,6 +162,7 @@ internal class MusicStore(val context: Context) {
             if (value == alternateEnabled) return
             preferences.edit().putBoolean("alternate", value).apply()
             _catalogVersion.value++
+            scope.launch(Dispatchers.IO) { files.syncReplacements() }
         }
 
     var catalogEnabled: Boolean
@@ -171,6 +172,7 @@ internal class MusicStore(val context: Context) {
             preferences.edit().putBoolean("catalog", value).apply()
             profile.value?.uid?.let(::applyCatalogLibraryOverlay)
             _catalogVersion.value++
+            scope.launch(Dispatchers.IO) { files.syncReplacements() }
         }
 
     var wifiOnly: Boolean
@@ -204,6 +206,7 @@ internal class MusicStore(val context: Context) {
             profile.value?.uid?.let(::applyCatalogLibraryOverlay)
             _catalogVersion.value++
         }
+        files.syncReplacements()
         ready
     }
 
@@ -213,6 +216,7 @@ internal class MusicStore(val context: Context) {
         if (changed) {
             profile.value?.uid?.let(::applyCatalogLibraryOverlay)
             _catalogVersion.value++
+            files.syncReplacements()
         }
     }
 
