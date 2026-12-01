@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -652,5 +653,153 @@ class TuneCatalogTest {
                 likedArtistIds = emptyList(),
             )
         )
+    }
+
+    @Test
+    fun waveTasteMatchesGenresLanguageEpochAndExcludesLiveYandexFromCatalogPool() {
+        val rockProfile = AudioProfile(
+            energy = 0.68f,
+            bass = 0.54f,
+            brightness = 0.48f,
+            tempo = 126f,
+            pulse = 0.62f,
+            mood = AudioMood.ACTIVE,
+            vocal = 0.62f,
+            timbre = FloatArray(12) { 0.288f },
+        )
+        val recentTrack = Track(
+            id = "100",
+            title = "Wave",
+            genres = listOf("rusrock"),
+            waveBpm = 128f,
+            waveEnergy = 0.70f,
+        )
+        val ctx = WaveContext.fromSeeds(
+            seeds = listOf("genre:rusrock", "settingLanguage:russian", "epoch:twenty-tens"),
+            recentProfiles = listOf(rockProfile),
+            recentTracks = listOf(recentTrack, recentTrack, recentTrack),
+        )
+        val dir = Files.createTempDirectory("tune-wave-yandex").toFile()
+        val taste = WaveTaste(dir)
+
+        val pass = taste.scoreWaveCandidateLocked(
+            at = 10_000L,
+            trackId = "9000000002",
+            artistIdList = listOf("453589"),
+            artistNameList = listOf("Валентин Стрыкало"),
+            likedTrack = false,
+            inHistory = false,
+            isUgc = false,
+            profile = rockProfile,
+            ctx = ctx,
+            recentArtistIds = setOf("3315646"),
+            recentArtistNames = emptySet(),
+            likedArtistIds = emptyList(),
+            genres = listOf("rusrock"),
+            language = "russian",
+            year = 2013,
+            similarArtists = listOf("3315646"),
+        )
+        assertTrue("Expected Yandex-aligned track to pass, got $pass", (pass ?: 0.0) >= WaveTaste.WAVE_PASS)
+
+        // Wrong genre is filtered out
+        assertNull(
+            taste.scoreWaveCandidateLocked(
+                at = 10_000L,
+                trackId = "9000000003",
+                artistIdList = listOf("4443004"),
+                artistNameList = listOf("PHARAOH"),
+                likedTrack = true,
+                inHistory = false,
+                isUgc = false,
+                profile = rockProfile,
+                ctx = ctx,
+                recentArtistIds = setOf("3315646"),
+                recentArtistNames = emptySet(),
+                likedArtistIds = emptyList(),
+                genres = listOf("rusrap"),
+                language = "russian",
+                year = 2016,
+            )
+        )
+
+        // Real Yandex IDs are never treated as synthetic catalog wave IDs
+        assertFalse(AlternateVersions.isSyntheticTrackId("29863097"))
+        assertTrue(AlternateVersions.isSyntheticTrackId("9000000002"))
+
+        // settingLanguage:without-words allows instrumental tracks and blocks vocal tracks
+        val instCtx = WaveContext.fromSeeds(listOf("settingLanguage:without-words"), emptyList())
+        assertFalse(instCtx.blockedWave)
+        val instProfile = rockProfile.copy(vocal = 0.10f)
+        assertNotNull(
+            taste.scoreWaveCandidateLocked(
+                at = 10_000L,
+                trackId = "9000000010",
+                artistIdList = listOf("453589"),
+                artistNameList = listOf("Artist"),
+                likedTrack = true,
+                inHistory = false,
+                isUgc = false,
+                profile = instProfile,
+                ctx = instCtx,
+                recentArtistIds = emptySet(),
+                recentArtistNames = emptySet(),
+                likedArtistIds = emptyList(),
+                genres = listOf("electronics"),
+                language = "instrumental",
+            )
+        )
+        assertNull(
+            taste.scoreWaveCandidateLocked(
+                at = 10_000L,
+                trackId = "9000000011",
+                artistIdList = listOf("453589"),
+                artistNameList = listOf("Artist"),
+                likedTrack = true,
+                inHistory = false,
+                isUgc = false,
+                profile = rockProfile.copy(vocal = 0.85f),
+                ctx = instCtx,
+                recentArtistIds = emptySet(),
+                recentArtistNames = emptySet(),
+                likedArtistIds = emptyList(),
+                genres = listOf("rusrock"),
+                language = "russian",
+            )
+        )
+
+        // Fast skip repels artist and genre in current session, resetWaveSession clears them
+        val skippedTrack = Track(
+            id = "9000000020",
+            title = "Skip Me",
+            artists = listOf(Card(Kind.ARTIST, "4443004", "PHARAOH")),
+            duration = 180_000L,
+            genres = listOf("rusrap"),
+        )
+        taste.react("skip", skippedTrack, 5.0)
+        val (repArtists, repGenres) = taste.sessionRepelled()
+        assertTrue("4443004" in repArtists && "pharaoh" in repArtists)
+        assertTrue("rusrap" in repGenres)
+        val repCtx = WaveContext.fromSeeds(emptyList(), emptyList(), emptyList(), repArtists, repGenres)
+        assertNull(
+            taste.scoreWaveCandidateLocked(
+                at = 10_000L,
+                trackId = "9000000021",
+                artistIdList = listOf("4443004"),
+                artistNameList = listOf("PHARAOH"),
+                likedTrack = true,
+                inHistory = false,
+                isUgc = false,
+                profile = rockProfile,
+                ctx = repCtx,
+                recentArtistIds = emptySet(),
+                recentArtistNames = emptySet(),
+                likedArtistIds = emptyList(),
+                genres = listOf("rusrap"),
+            )
+        )
+        taste.resetWaveSession()
+        val (clearedArtists, clearedGenres) = taste.sessionRepelled()
+        assertTrue(clearedArtists.isEmpty() && clearedGenres.isEmpty())
     }
 }

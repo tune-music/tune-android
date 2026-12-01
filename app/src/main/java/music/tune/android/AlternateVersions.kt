@@ -348,9 +348,10 @@ internal class AlternateVersions(
     fun searchPlaylists(query: String): List<Pair<String, JSONObject>> = catalogOnly()?.let { searchCatalogPlaylists(it, query) }.orEmpty()
 
     fun catalogWaveTrackIds(): List<String> =
-        catalogOnly()?.audio?.keys?.toList().orEmpty()
+        catalogOnly()?.audio?.keys?.filter(::isSyntheticTrackId).orEmpty()
 
     fun catalogAudioProfile(id: String): AudioProfile? {
+        if (!isSyntheticTrackId(id)) return null
         val cat = catalogOnly() ?: return null
         return AudioProfile.fromJson(cat.tracks[id]?.optJSONObject("audioProfile"))
     }
