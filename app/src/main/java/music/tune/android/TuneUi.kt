@@ -331,13 +331,109 @@ internal class IconView(context: Context, var symbol: Symbol, var tint: Int) : V
         super.onDraw(canvas)
         val side = minOf(width.toFloat(), height.toFloat(), iconSize * resources.displayMetrics.density)
         if (side <= 0) return
+        val color = if (!ValueAnimator.areAnimatorsEnabled() && isPressed && isClickable) {
+            ColorUtils.setAlphaComponent(tint, (Color.alpha(tint) * .75f).toInt())
+        } else tint
+        drawSymbol(canvas, symbol, width, height, side, color, paint, path, rounded, glyphScale)
+    }
+}
+
+internal class SymbolDrawable(
+    private val context: Context,
+    val symbol: Symbol,
+    sizeDp: Int = 22,
+) : Drawable() {
+    private val sizePx = (sizeDp * context.resources.displayMetrics.density + .5f).toInt().coerceAtLeast(1)
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeWidth = 1.8f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val path = Path()
+    private val rounded = CornerPathEffect(1.8f)
+    private var tintList: ColorStateList? = null
+    private var tintColor = Color.WHITE
+    private var alphaValue = 255
+
+    override fun getIntrinsicWidth(): Int = sizePx
+    override fun getIntrinsicHeight(): Int = sizePx
+
+    override fun isStateful(): Boolean = tintList?.isStateful == true
+
+    override fun onStateChange(state: IntArray): Boolean {
+        val list = tintList ?: return false
+        val next = list.getColorForState(state, list.defaultColor)
+        if (next != tintColor) {
+            tintColor = next
+            invalidateSelf()
+            return true
+        }
+        return false
+    }
+
+    override fun setTint(tint: Int) {
+        tintList = null
+        if (tintColor != tint) {
+            tintColor = tint
+            invalidateSelf()
+        }
+    }
+
+    override fun setTintList(tint: ColorStateList?) {
+        tintList = tint
+        val next = tint?.getColorForState(state, tint.defaultColor) ?: Color.WHITE
+        if (tintColor != next) {
+            tintColor = next
+            invalidateSelf()
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {
+        val clamped = alpha.coerceIn(0, 255)
+        if (alphaValue != clamped) {
+            alphaValue = clamped
+            invalidateSelf()
+        }
+    }
+
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+        paint.colorFilter = colorFilter
+        invalidateSelf()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+
+    override fun draw(canvas: Canvas) {
+        val w = bounds.width()
+        val h = bounds.height()
+        val side = minOf(w.toFloat(), h.toFloat(), sizePx.toFloat())
+        if (side <= 0f) return
+        val color = ColorUtils.setAlphaComponent(tintColor, (Color.alpha(tintColor) * alphaValue) / 255)
+        canvas.save()
+        canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
+        drawSymbol(canvas, symbol, w, h, side, color, paint, path, rounded)
+        canvas.restore()
+    }
+}
+
+internal fun drawSymbol(
+    canvas: Canvas,
+    symbol: Symbol,
+    width: Int,
+    height: Int,
+    side: Float,
+    tint: Int,
+    paint: Paint,
+    path: Path,
+    rounded: CornerPathEffect,
+    glyphScale: Float = 1f,
+) {
         canvas.save()
         canvas.translate((width - side) / 2, (height - side) / 2)
         canvas.scale(side / 24f, side / 24f)
         canvas.scale(glyphScale, glyphScale, 12f, 12f)
-        paint.color = if (!ValueAnimator.areAnimatorsEnabled() && isPressed && isClickable) {
-            ColorUtils.setAlphaComponent(tint, (Color.alpha(tint) * .75f).toInt())
-        } else tint
+        paint.color = tint
         paint.style = Paint.Style.STROKE
         paint.pathEffect = null
         fun line(x: Number, y: Number, x2: Number, y2: Number) = canvas.drawLine(x.toFloat(), y.toFloat(), x2.toFloat(), y2.toFloat(), paint)
@@ -621,7 +717,6 @@ internal class IconView(context: Context, var symbol: Symbol, var tint: Int) : V
             }
         }
         canvas.restore()
-    }
 }
 
 internal class PlayingBars(context: MainActivity, color: Int) : View(context) {

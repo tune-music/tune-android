@@ -70,6 +70,7 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("io.coil-kt:coil:2.7.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.github.QWEA0:liquidglass:v2.0.11")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }
