@@ -18,6 +18,7 @@ internal class WaveMix(private val store: MusicStore) {
         if (session != source.wave) {
             session = source.wave
             untilInsert = Random.nextInt(10, 16)
+            store.waveTaste.resetWaveSession()
         }
         if (incoming.size < untilInsert) {
             untilInsert -= incoming.size
@@ -43,7 +44,14 @@ internal class WaveMix(private val store: MusicStore) {
             preferences.getStringSet("waveSettings", emptySet()).orEmpty()
         } else emptySet()
         val recentProfiles = recent.takeLast(12).mapNotNull { store.audioProfiles.get(it.id) }
-        val ctx = WaveContext.fromSeeds(baseSeeds + settings, recentProfiles)
+        val (repelledArtists, repelledGenres) = store.waveTaste.sessionRepelled()
+        val ctx = WaveContext.fromSeeds(
+            baseSeeds + settings,
+            recentProfiles,
+            recent.takeLast(8),
+            repelledArtists,
+            repelledGenres,
+        )
         if (ctx.blockedWave) return incoming
 
         val simSeeds = (listOfNotNull(ctx.focusArtist) + likedArtists.take(4)).distinct()
@@ -73,6 +81,9 @@ internal class WaveMix(private val store: MusicStore) {
                             store.allowsPluginAudio(uid, it)
                     }
                     .mapNotNull { store.versions.synthetic(it) }
+                    .filter { tr ->
+                        store.versions.isSyntheticTrackId(tr.id) || tr.originalAvailable == false
+                    }
                     .take(150).toList()
             } else emptyList()
 

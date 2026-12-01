@@ -37,6 +37,12 @@ internal data class Track(
     val addedAt: Long? = null,
     val uploaded: Boolean = false,
     val catalog: Boolean = false,
+    val genres: List<String> = emptyList(),
+    val year: Int? = null,
+    val language: String? = null,
+    val waveBpm: Float? = null,
+    val waveEnergy: Float? = null,
+    val similarArtists: List<String> = emptyList(),
 ) {
     val artistText get() = artists.joinToString(", ") { it.title }
     val isPodcastEpisode get() = mediaType == "podcast_episode" || album?.isPodcast == true
@@ -57,6 +63,10 @@ internal data class Track(
         .put("historyDate", historyDate).put("historySource", historySource)
         .put("addedAt", addedAt)
         .put("trackSource", if (uploaded) "UGC" else null)
+        .put("genres", if (genres.isNotEmpty()) JSONArray(genres) else null)
+        .put("year", year)
+        .put("language", language)
+        .put("similarArtists", if (similarArtists.isNotEmpty()) JSONArray(similarArtists) else null)
         .put("artists", JSONArray(artists.map { it.stored() }))
         .put("albums", JSONArray(listOfNotNull(album?.stored())))
 
@@ -69,8 +79,22 @@ internal data class Track(
         ): Track? {
             val id = data.text("id") ?: return null
             val name = data.text("title") ?: return null
-            val album = data.arr("albums").optJSONObject(0)?.let { Card.album(it, requireTitle = false) }
+            val firstAlbum = data.arr("albums").optJSONObject(0)
+            val album = firstAlbum?.let { Card.album(it, requireTitle = false) }
             val version = data.text("version")
+            val genresList = buildList {
+                data.arr("genres").items().mapNotNull { it as? String }.forEach { g ->
+                    val code = g.trim().lowercase(Locale.ROOT)
+                    if (code.isNotEmpty() && code !in this) add(code)
+                }
+                firstAlbum?.text("genre")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }?.let { g ->
+                    if (g !in this) add(g)
+                }
+            }
+            val year = data.optInt("year", 0).takeIf { it > 0 }
+                ?: firstAlbum?.optInt("year", 0)?.takeIf { it > 0 }
+            val language = data.text("language")?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+            val similarArtists = data.arr("similarArtists").items().mapNotNull { it.asId() }
             return Track(
                 id, if (version == null) name else "$name ($version)",
                 data.arr("artists").objects().mapNotNull(Card::artist),
@@ -84,6 +108,10 @@ internal data class Track(
                 data.optLong("addedAt", 0).takeIf { it > 0 },
                 data.text("trackSource")?.let { it == "UGC" } ?: id.any { !it.isDigit() },
                 catalog = catalog,
+                genres = genresList,
+                year = year,
+                language = language,
+                similarArtists = similarArtists,
             )
         }
     }

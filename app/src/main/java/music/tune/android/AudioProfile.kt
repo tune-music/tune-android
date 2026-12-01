@@ -12,6 +12,7 @@ import androidx.media3.common.util.UnstableApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
@@ -20,8 +21,11 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.log10
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -49,17 +53,27 @@ internal data class AudioProfile(
     val tempo: Float,
     val pulse: Float,
     val mood: AudioMood,
+    val vocal: Float? = null,
+    val timbre: FloatArray? = null,
 ) {
     fun toJson(): JSONObject {
         val round3 = { x: Float -> (x.coerceIn(0f, 1f) * 1000f).roundToInt() / 1000.0 }
+        val round3s = { x: Float -> (x * 1000f).roundToInt() / 1000.0 }
         val t = (tempo.coerceIn(40f, 220f) * 10f).roundToInt() / 10.0
         return JSONObject()
+            .put("v", 2)
             .put("energy", round3(energy))
             .put("bass", round3(bass))
             .put("brightness", round3(brightness))
             .put("tempo", t)
             .put("pulse", round3(pulse))
             .put("mood", mood.wire)
+            .apply {
+                vocal?.let { put("vocal", round3(it)) }
+                timbre?.takeIf { it.size == 12 }?.let { arr ->
+                    put("timbre", JSONArray(arr.map { round3s(it) }))
+                }
+            }
     }
 
     fun moodAffinity(target: AudioMood): Float {
@@ -80,12 +94,52 @@ internal data class AudioProfile(
     fun bestMood(): AudioMood =
         AudioMood.entries.maxByOrNull { moodAffinity(it) } ?: AudioMood.CALM
 
+    fun timbreSimilarity(other: AudioProfile): Float? {
+        val a = timbre ?: return null
+        val b = other.timbre ?: return null
+        if (a.size != 12 || b.size != 12) return null
+        var dot = 0f
+        var na = 0f
+        var nb = 0f
+        for (i in 0 until 12) {
+            dot += a[i] * b[i]
+            na += a[i] * a[i]
+            nb += b[i] * b[i]
+        }
+        val denom = sqrt(na) * sqrt(nb)
+        if (denom < 1e-6f) return null
+        return (dot / denom).coerceIn(-1f, 1f)
+    }
+
     fun distance(other: AudioProfile): Float {
         val de = abs(energy - other.energy) * .36f
         val db = abs(bass - other.bass) * .34f
         val dp = abs(pulse - other.pulse) * .16f
         val dbr = abs(brightness - other.brightness) * .14f
-        return (de + db + dp + dbr).coerceIn(0f, 1f)
+        val scalar = (de + db + dp + dbr).coerceIn(0f, 1f)
+        val sim = timbreSimilarity(other) ?: return scalar
+        val timbreDist = ((1f - sim) * .5f).coerceIn(0f, 1f)
+        return (.70f * scalar + .30f * timbreDist).coerceIn(0f, 1f)
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is AudioProfile) return false
+        return energy == other.energy && bass == other.bass && brightness == other.brightness &&
+            tempo == other.tempo && pulse == other.pulse && mood == other.mood &&
+            vocal == other.vocal && (timbre contentEquals other.timbre)
+    }
+
+    override fun hashCode(): Int {
+        var result = energy.hashCode()
+        result = 31 * result + bass.hashCode()
+        result = 31 * result + brightness.hashCode()
+        result = 31 * result + tempo.hashCode()
+        result = 31 * result + pulse.hashCode()
+        result = 31 * result + mood.hashCode()
+        result = 31 * result + (vocal?.hashCode() ?: 0)
+        result = 31 * result + (timbre?.contentHashCode() ?: 0)
+        return result
     }
 
     companion object {
@@ -98,7 +152,17 @@ internal data class AudioProfile(
             val brightness = obj.optDouble("brightness", 0.5).toFloat().let { if (it.isFinite()) it else .5f }.coerceIn(0f, 1f)
             val tempo = obj.optDouble("tempo", 110.0).toFloat().let { if (it.isFinite()) it else 110f }.coerceIn(40f, 220f)
             val pulse = obj.optDouble("pulse", 0.35).toFloat().let { if (it.isFinite()) it else .35f }.coerceIn(0f, 1f)
-            val raw = AudioProfile(energy.coerceIn(0f, 1f), bass.coerceIn(0f, 1f), brightness, tempo, pulse, AudioMood.CALM)
+            val vocal = if (obj.has("vocal")) {
+                obj.optDouble("vocal", Double.NaN).toFloat().takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+            } else null
+            val timbre = obj.optJSONArray("timbre")?.takeIf { it.length() == 12 }?.let { arr ->
+                FloatArray(12) { i ->
+                    val d = arr.optDouble(i, Double.NaN)
+                    if (!d.isFinite()) return@let null
+                    d.toFloat()
+                }
+            }
+            val raw = AudioProfile(energy.coerceIn(0f, 1f), bass.coerceIn(0f, 1f), brightness, tempo, pulse, AudioMood.CALM, vocal, timbre)
             val mood = AudioMood.fromWire(obj.optString("mood", "")) ?: raw.bestMood()
             return raw.copy(mood = mood)
         }
@@ -106,6 +170,17 @@ internal data class AudioProfile(
         fun average(list: List<AudioProfile>): AudioProfile? {
             if (list.isEmpty()) return null
             val n = list.size.toFloat()
+            val vocals = list.mapNotNull { it.vocal }
+            val avgVocal = if (vocals.isNotEmpty()) vocals.sum() / vocals.size else null
+            val timbres = list.mapNotNull { it.timbre?.takeIf { t -> t.size == 12 } }
+            val avgTimbre = if (timbres.isNotEmpty()) {
+                val sum = FloatArray(12)
+                for (t in timbres) {
+                    for (i in 0 until 12) sum[i] += t[i]
+                }
+                val norm = sqrt(sum.sumOf { (it * it).toDouble() }).toFloat()
+                if (norm > 1e-6f) FloatArray(12) { sum[it] / norm } else null
+            } else null
             val tmp = AudioProfile(
                 energy = list.sumOf { it.energy.toDouble() }.toFloat() / n,
                 bass = list.sumOf { it.bass.toDouble() }.toFloat() / n,
@@ -113,6 +188,8 @@ internal data class AudioProfile(
                 tempo = list.sumOf { it.tempo.toDouble() }.toFloat() / n,
                 pulse = list.sumOf { it.pulse.toDouble() }.toFloat() / n,
                 mood = AudioMood.CALM,
+                vocal = avgVocal,
+                timbre = avgTimbre,
             )
             return tmp.copy(mood = tmp.bestMood())
         }
@@ -123,6 +200,7 @@ private data class FrameStat(
     val rms: Float,
     val bassRms: Float,
     val highRms: Float,
+    val vocalRms: Float,
     val zcrHz: Float,
 )
 
@@ -132,17 +210,35 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
     private val frameSamples = (rate / FRAMES_PER_SEC).coerceAtLeast(1)
     private val alphaLp = (1.0 - exp(-2.0 * PI * 180.0 / rate)).toFloat()
     private val alphaHp = (1.0 - exp(-2.0 * PI * 2000.0 / rate)).toFloat()
+    private val alphaVHp = (1.0 - exp(-2.0 * PI * 300.0 / rate)).toFloat()
+    private val alphaVLp = (1.0 - exp(-2.0 * PI * 3400.0 / rate)).toFloat()
+
+    private val timbreHann = FloatArray(TIMBRE_WIN) { i ->
+        (0.5 * (1.0 - cos(2.0 * PI * i / (TIMBRE_WIN - 1)))).toFloat()
+    }
+    private val timbreCoeffs = FloatArray(12) { i ->
+        val hz = TIMBRE_BANDS[i].coerceAtMost(rate * 0.47f)
+        val k = kotlin.math.round(TIMBRE_WIN * hz / rate.toDouble())
+        (2.0 * cos(2.0 * PI * k / TIMBRE_WIN)).toFloat()
+    }
+    private val timbreBuf = FloatArray(TIMBRE_WIN)
+    private var timbrePos = 0
+    private val timbreSums = DoubleArray(12)
+    private var timbreBlocks = 0
 
     private var chAccum = 0f
     private var chIdx = 0
     private var lp1 = 0f
     private var lp2 = 0f
     private var lpHi = 0f
+    private var vHpLp = 0f
+    private var vLp = 0f
     private var prevX = 0f
     private var curCount = 0
     private var sumSq = 0f
     private var bassSq = 0f
     private var highSq = 0f
+    private var vocalSq = 0f
     private var zcrCount = 0
     private val frames = ArrayList<FrameStat>(1800)
 
@@ -162,13 +258,42 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
         lpHi += alphaHp * (x - lpHi)
         val high = x - lpHi
 
+        vHpLp += alphaVHp * (x - vHpLp)
+        val vAfterHp = x - vHpLp
+        vLp += alphaVLp * (vAfterHp - vLp)
+        val vocal = vLp
+
         if ((prevX < 0f) != (x < 0f)) zcrCount++
         prevX = x
 
         sumSq += x * x
         bassSq += bass * bass
         highSq += high * high
+        vocalSq += vocal * vocal
         curCount++
+
+        timbreBuf[timbrePos++] = x
+        if (timbrePos >= TIMBRE_WIN) {
+            var blockSq = 0f
+            for (s in timbreBuf) blockSq += s * s
+            val blockRms = sqrt(blockSq / TIMBRE_WIN)
+            if (blockRms > 0.003f) {
+                for (b in 0 until 12) {
+                    val coeff = timbreCoeffs[b]
+                    var s1 = 0f
+                    var s2 = 0f
+                    for (i in 0 until TIMBRE_WIN) {
+                        val s0 = (timbreBuf[i] * timbreHann[i]) + coeff * s1 - s2
+                        s2 = s1
+                        s1 = s0
+                    }
+                    val power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).coerceAtLeast(0f) / TIMBRE_WIN
+                    timbreSums[b] += log10(power.toDouble() + 1e-8)
+                }
+                timbreBlocks++
+            }
+            timbrePos = 0
+        }
 
         if (curCount >= frameSamples) {
             val n = curCount.toFloat()
@@ -178,6 +303,7 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
                     rms = sqrt(sumSq / n),
                     bassRms = sqrt(bassSq / n),
                     highRms = sqrt(highSq / n),
+                    vocalRms = sqrt(vocalSq / n),
                     zcrHz = (zcrCount / secs) * .5f,
                 )
             )
@@ -185,12 +311,23 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
             sumSq = 0f
             bassSq = 0f
             highSq = 0f
+            vocalSq = 0f
             zcrCount = 0
         }
     }
 
     val ready: Boolean get() = frames.size >= TARGET_READY_FRAMES
     val hasMinimum: Boolean get() = frames.size >= MIN_FINALIZE_FRAMES
+
+    private fun finalizeTimbre(): FloatArray? {
+        if (timbreBlocks < 8) return null
+        val vec = DoubleArray(12) { timbreSums[it] / timbreBlocks }
+        val mean = vec.sum() / 12.0
+        for (i in 0 until 12) vec[i] -= mean
+        val norm = sqrt(vec.sumOf { it * it })
+        if (norm < 1e-6) return null
+        return FloatArray(12) { (vec[it] / norm).toFloat() }
+    }
 
     fun finalizeProfile(): AudioProfile? {
         val active = frames.filter { it.rms > .003f }
@@ -200,10 +337,11 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
         val bassP85 = percentile(active.map { it.bassRms }, .85f)
         val bassRatioP75 = percentile(active.map { it.bassRms / it.rms.coerceAtLeast(1e-6f) }, .75f)
         val highRatioP50 = percentile(active.map { it.highRms / it.rms.coerceAtLeast(1e-6f) }, .50f)
+        val vocalRatioP50 = percentile(active.map { it.vocalRms / it.rms.coerceAtLeast(1e-6f) }, .50f)
         val zcrP50 = percentile(active.map { it.zcrHz }, .50f)
 
         val rmsDb = 20f * log10(rmsP75.coerceAtLeast(1e-6f))
-        val rmsScore = ((rmsDb + 26f) / 19f).coerceIn(0f, 1f)
+        val loudnessScore = ((rmsDb + 26f) / 21f).coerceIn(0f, 1f).toDouble().pow(1.15).toFloat()
 
         val bassDb = 20f * log10(bassP85.coerceAtLeast(1e-6f))
         val bassLevel = ((bassDb + 26f) / 18f).coerceIn(0f, 1f)
@@ -214,10 +352,24 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
         val zcrScore = ((zcrP50 - 180f) / 1800f).coerceIn(0f, 1f)
         val brightness = (.65f * highScore + .35f * zcrScore).coerceIn(0f, 1f)
 
-        val (tempo, pulse) = estimateTempo(frames)
-        val energy = (.60f * rmsScore + .25f * pulse + .15f * bass).coerceIn(0f, 1f)
+        val (tempo, pulse, meanOnset) = estimateTempo(frames)
+        val onsetNorm = (meanOnset / rmsP75.coerceAtLeast(1e-4f)).coerceIn(0f, 1f)
+        val onsetScore = ((onsetNorm - .04f) / .24f).coerceIn(0f, 1f)
+        val energy = (.40f * loudnessScore + .25f * onsetScore + .20f * pulse + .15f * bass).coerceIn(0f, 1f)
 
-        val base = AudioProfile(energy, bass, brightness, tempo, pulse, AudioMood.CALM)
+        val modVals = if (active.size >= 5) {
+            (0..active.size - 5).map { i ->
+                val a = active[i].vocalRms
+                val b = active[i + 4].vocalRms
+                abs(b - a) / (a + b + 1e-4f)
+            }
+        } else emptyList()
+        val modP75 = percentile(modVals, .75f)
+        val modScore = ((modP75 - .05f) / .28f).coerceIn(0f, 1f)
+        val vocalRatioScore = ((vocalRatioP50 - .15f) / .45f).coerceIn(0f, 1f)
+        val vocal = (vocalRatioScore * (.20f + .80f * modScore)).coerceIn(0f, 1f)
+
+        val base = AudioProfile(energy, bass, brightness, tempo, pulse, AudioMood.CALM, vocal, finalizeTimbre())
         return base.copy(mood = base.bestMood())
     }
 
@@ -228,8 +380,8 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
         return sorted[idx]
     }
 
-    private fun estimateTempo(all: List<FrameStat>): Pair<Float, Float> {
-        if (all.size < 4 * FRAMES_PER_SEC) return 100f to 0f
+    private fun estimateTempo(all: List<FrameStat>): Triple<Float, Float, Float> {
+        if (all.size < 4 * FRAMES_PER_SEC) return Triple(100f, 0f, 0f)
         val onsets = FloatArray(all.size - 1)
         var sum = 0f
         for (i in onsets.indices) {
@@ -245,22 +397,27 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
             onsets[i] = centered
             denom += centered * centered
         }
-        if (denom < 1e-6f) return 90f to 0f
+        if (denom < 1e-6f) return Triple(90f, 0f, mean)
         var bestLag = 20
+        var bestWeighted = 0f
         var bestCorr = 0f
         val maxLag = minOf(40, onsets.size / 2)
         for (lag in 12..maxLag) {
             var num = 0f
             for (i in 0 until onsets.size - lag) num += onsets[i] * onsets[i + lag]
-            val corr = num / denom
-            if (corr > bestCorr) {
+            val corr = (num / denom).coerceIn(0f, 1f)
+            val bpm = FRAMES_PER_SEC * 60f / lag
+            val prior = exp(-0.5 * (ln((bpm / 118f).toDouble()) / 0.38).pow(2)).toFloat()
+            val weighted = corr * prior
+            if (weighted > bestWeighted) {
+                bestWeighted = weighted
                 bestCorr = corr
                 bestLag = lag
             }
         }
         val tempo = (FRAMES_PER_SEC * 60f / bestLag).coerceIn(60f, 200f)
         val pulse = (bestCorr * 1.45f).coerceIn(0f, 1f)
-        return tempo to pulse
+        return Triple(tempo, pulse, mean)
     }
 
     companion object {
@@ -268,6 +425,10 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
         private const val MIN_FINALIZE_FRAMES = 10 * FRAMES_PER_SEC
         private const val TARGET_READY_FRAMES = 45 * FRAMES_PER_SEC
         private const val MAX_FRAMES = 90 * FRAMES_PER_SEC
+        private const val TIMBRE_WIN = 512
+        private val TIMBRE_BANDS = floatArrayOf(
+            55f, 85f, 130f, 200f, 310f, 480f, 740f, 1150f, 1780f, 2750f, 4200f, 5100f
+        )
     }
 }
 
@@ -491,6 +652,30 @@ internal class AudioProfileProcessor(
 }
 
 internal enum class WaveDiversity { ANY, FAVORITE, DISCOVER, POPULAR }
+internal enum class WaveLanguage {
+    RUSSIAN, FOREIGN, INSTRUMENTAL;
+    companion object {
+        fun fromWire(value: String?): WaveLanguage? = when (value?.trim()?.lowercase(Locale.ROOT)) {
+            "russian" -> RUSSIAN
+            "foreign" -> FOREIGN
+            "instrumental" -> INSTRUMENTAL
+            else -> null
+        }
+    }
+}
+
+internal fun waveGenreFamily(code: String): String = when (code.trim().lowercase(Locale.ROOT)) {
+    "rusrock", "rock", "allrock", "punk", "indie", "local-indie", "metal", "alternative",
+    "postpunk", "grunge", "hardrock", "hard-rock", "progrock", "folkrock", "newwave", "stonerrock" -> "rock"
+    "rap", "rusrap", "foreignrap", "hiphop", "hip-hop", "trap", "phonk" -> "rap"
+    "pop", "ruspop", "dance", "disco", "kpop", "estrada", "rusestrada", "shanson" -> "pop"
+    "electronics", "electronic", "house", "techno", "edm", "dnb", "trance", "dubstep",
+    "ambient", "lofi", "lo-fi", "synthpop", "idm", "breakbeat" -> "electronic"
+    "jazz", "blues", "soul", "rnb", "funk" -> "jazz_soul"
+    "classical", "neoclassical", "soundtrack", "instrumental", "classic" -> "classical"
+    "folk", "rusfolk", "ethnic", "bard" -> "folk"
+    else -> "other"
+}
 
 internal data class WaveContext(
     val targetMood: AudioMood? = null,
@@ -498,13 +683,31 @@ internal data class WaveContext(
     val focusArtist: String? = null,
     val blockedWave: Boolean = false,
     val centroid: AudioProfile? = null,
+    val targetGenres: Set<String> = emptySet(),
+    val targetLanguage: WaveLanguage? = null,
+    val targetEpoch: IntRange? = null,
+    val recentGenres: Map<String, Float> = emptyMap(),
+    val recentGenreTracks: Int = 0,
+    val yandexEnergy: Float? = null,
+    val yandexBpm: Float? = null,
+    val repelledArtists: Set<String> = emptySet(),
+    val repelledGenres: Set<String> = emptySet(),
 ) {
     companion object {
-        fun fromSeeds(seeds: List<String>, recentProfiles: List<AudioProfile>): WaveContext {
+        fun fromSeeds(
+            seeds: List<String>,
+            recentProfiles: List<AudioProfile>,
+            recentTracks: List<Track> = emptyList(),
+            repelledArtists: Set<String> = emptySet(),
+            repelledGenres: Set<String> = emptySet(),
+        ): WaveContext {
             var mood: AudioMood? = null
             var diversity = WaveDiversity.ANY
             var focusArtist: String? = null
             var blocked = false
+            val targetGenres = linkedSetOf<String>()
+            var targetLanguage: WaveLanguage? = null
+            var targetEpoch: IntRange? = null
             for (seed in seeds) {
                 when (seed) {
                     "settingMoodEnergy:sad", "mood:sad" -> mood = AudioMood.SAD
@@ -514,9 +717,19 @@ internal data class WaveContext(
                     "settingDiversity:favorite" -> diversity = WaveDiversity.FAVORITE
                     "settingDiversity:discover" -> diversity = WaveDiversity.DISCOVER
                     "settingDiversity:popular" -> diversity = WaveDiversity.POPULAR
-                    "settingLanguage:without-words" -> blocked = true
+                    "settingLanguage:russian" -> targetLanguage = WaveLanguage.RUSSIAN
+                    "settingLanguage:not-russian" -> targetLanguage = WaveLanguage.FOREIGN
+                    "settingLanguage:without-words" -> targetLanguage = WaveLanguage.INSTRUMENTAL
+                    "epoch:seventies" -> targetEpoch = 1970..1979
+                    "epoch:eighties" -> targetEpoch = 1980..1989
+                    "epoch:nineties" -> targetEpoch = 1990..1999
+                    "epoch:twothousands" -> targetEpoch = 2000..2009
+                    "epoch:twenty-tens" -> targetEpoch = 2010..2019
+                    "epoch:twenty-twenties" -> targetEpoch = 2020..2029
+                    "epoch:new" -> targetEpoch = 2023..2100
                     else -> when {
                         seed.startsWith("artist:") -> focusArtist = seed.removePrefix("artist:").takeIf(String::isNotBlank)
+                        seed.startsWith("genre:") -> seed.removePrefix("genre:").trim().lowercase(Locale.ROOT).takeIf(String::isNotEmpty)?.let(targetGenres::add)
                         seed.contains("children") || seed.contains("podcast") || seed.contains("audiobook") -> blocked = true
                         seed.startsWith("mix-by-mood:") -> {
                             val part = seed.removePrefix("mix-by-mood:")
@@ -530,7 +743,40 @@ internal data class WaveContext(
                     }
                 }
             }
-            return WaveContext(mood, diversity, focusArtist, blocked, AudioProfile.average(recentProfiles))
+            val recentGenres = linkedMapOf<String, Float>()
+            var recentGenreTracks = 0
+            var eSum = 0f
+            var eCnt = 0
+            var bSum = 0f
+            var bCnt = 0
+            recentTracks.forEachIndexed { idx, t ->
+                val recency = 0.6f + 0.4f * ((idx + 1).toFloat() / recentTracks.size.coerceAtLeast(1))
+                if (t.genres.isNotEmpty()) {
+                    recentGenreTracks++
+                    for (g in t.genres) {
+                        val code = g.trim().lowercase(Locale.ROOT)
+                        if (code.isNotEmpty()) recentGenres[code] = (recentGenres[code] ?: 0f) + recency
+                    }
+                }
+                t.waveEnergy?.takeIf { it.isFinite() }?.let { eSum += it; eCnt++ }
+                t.waveBpm?.takeIf { it in 30f..240f }?.let { bSum += it; bCnt++ }
+            }
+            return WaveContext(
+                targetMood = mood,
+                diversity = diversity,
+                focusArtist = focusArtist,
+                blockedWave = blocked,
+                centroid = AudioProfile.average(recentProfiles),
+                targetGenres = targetGenres,
+                targetLanguage = targetLanguage,
+                targetEpoch = targetEpoch,
+                recentGenres = recentGenres,
+                recentGenreTracks = recentGenreTracks,
+                yandexEnergy = if (eCnt > 0) (eSum / eCnt).coerceIn(0f, 1f) else null,
+                yandexBpm = if (bCnt > 0) (bSum / bCnt) else null,
+                repelledArtists = repelledArtists,
+                repelledGenres = repelledGenres,
+            )
         }
     }
 }
@@ -557,6 +803,19 @@ internal class WaveTaste(filesDir: File) {
     private val trackScores = mutableMapOf<String, Pair<Double, Long>>()
     private val similar = mutableMapOf<String, Pair<Long, Set<String>>>()
     private val simBusy = AtomicBoolean(false)
+    private val sessionRepelledArtists = mutableSetOf<String>()
+    private val sessionRepelledGenres = mutableSetOf<String>()
+
+    fun resetWaveSession() {
+        synchronized(lock) {
+            sessionRepelledArtists.clear()
+            sessionRepelledGenres.clear()
+        }
+    }
+
+    fun sessionRepelled(): Pair<Set<String>, Set<String>> = synchronized(lock) {
+        sessionRepelledArtists.toSet() to sessionRepelledGenres.toSet()
+    }
 
     private fun ensureLoadedLocked() {
         if (loaded) return
@@ -640,9 +899,21 @@ internal class WaveTaste(filesDir: File) {
         }
         if (aDelta == 0.0 && tDelta == 0.0) return
         val ids = track.artists.map { it.id }.filter { it.isNotBlank() && !AlternateVersions.isSyntheticArtistId(it) }
+        val allArtistIds = track.artists.map { it.id }.filter(String::isNotBlank)
         val names = track.artists.map { normName(it.title) }.filter(String::isNotEmpty)
+        val trackGenres = track.genres.map { it.trim().lowercase(Locale.ROOT) }.filter(String::isNotEmpty)
+        val isFastSkip = kind == "skip" && playedSec != null && playedSec < 30.0
         synchronized(lock) {
             ensureLoadedLocked()
+            if (kind == "dislike" || isFastSkip) {
+                sessionRepelledArtists.addAll(allArtistIds)
+                sessionRepelledArtists.addAll(names)
+                sessionRepelledGenres.addAll(trackGenres)
+            } else if (kind == "like" || kind == "undislike") {
+                sessionRepelledArtists.removeAll(allArtistIds)
+                sessionRepelledArtists.removeAll(names)
+                sessionRepelledGenres.removeAll(trackGenres)
+            }
             val at = nowSec()
             if (aDelta != 0.0) {
                 ids.forEach { bump(artistIds, it, aDelta, at) }
@@ -715,6 +986,10 @@ internal class WaveTaste(filesDir: File) {
             recentArtistIds = recentArtistIds,
             recentArtistNames = recentArtistNames,
             likedArtistIds = likedArtistIds,
+            genres = track.genres,
+            language = track.language,
+            year = track.year,
+            similarArtists = track.similarArtists,
         )
     }
 
@@ -725,6 +1000,16 @@ internal class WaveTaste(filesDir: File) {
             trackId?.let { trackScores[it] = score to at }
             artistId?.let { artistIds[it] = score to at }
             artistName?.let { artistNames[normName(it)] = score to at }
+        }
+    }
+
+    private fun genresMatchTarget(candGenres: List<String>, targetGenres: Set<String>): Boolean {
+        if (candGenres.isEmpty()) return false
+        return candGenres.any { g ->
+            val code = g.trim().lowercase(Locale.ROOT)
+            if (code in targetGenres) return@any true
+            val fam = waveGenreFamily(code)
+            fam != "other" && targetGenres.any { waveGenreFamily(it) == fam }
         }
     }
 
@@ -741,14 +1026,35 @@ internal class WaveTaste(filesDir: File) {
         recentArtistIds: Set<String>,
         recentArtistNames: Set<String>,
         likedArtistIds: List<String>,
+        genres: List<String> = emptyList(),
+        language: String? = null,
+        year: Int? = null,
+        similarArtists: List<String> = emptyList(),
     ): Double? {
         if (ctx.blockedWave) return null
         if (ctx.diversity == WaveDiversity.FAVORITE && !likedTrack && !inHistory) return null
         if (ctx.diversity == WaveDiversity.DISCOVER && (likedTrack || inHistory)) return null
         ctx.focusArtist?.let { focus ->
             val direct = focus in artistIdList
-            val sim = similar[focus]?.second?.any { it in artistIdList } == true
+            val sim = similar[focus]?.second?.any { it in artistIdList } == true || focus in similarArtists
             if (!direct && !sim) return null
+        }
+        if (ctx.targetGenres.isNotEmpty() && !genresMatchTarget(genres, ctx.targetGenres)) return null
+        ctx.targetLanguage?.let { targetLang ->
+            val candLang = WaveLanguage.fromWire(language)
+            when (targetLang) {
+                WaveLanguage.INSTRUMENTAL -> {
+                    val acousticInst = profile?.vocal?.let { it < 0.22f } == true
+                    if (candLang != WaveLanguage.INSTRUMENTAL && !acousticInst) return null
+                }
+                WaveLanguage.RUSSIAN, WaveLanguage.FOREIGN -> {
+                    if (candLang != targetLang) return null
+                }
+            }
+        }
+        ctx.targetEpoch?.let { range ->
+            val y = year ?: return null
+            if (y !in range) return null
         }
 
         val trTaste = trackScores[trackId]?.let { (s, since) -> decay(s, since, at) } ?: 0.0
@@ -760,6 +1066,10 @@ internal class WaveTaste(filesDir: File) {
         val normNames = artistNameList.map(::normName).filter(String::isNotEmpty)
         val nameTastes = normNames.map { n -> artistNames[n]?.let { (s, since) -> decay(s, since, at) } ?: 0.0 }
         if (nameTastes.any { it <= TASTE_BLOCK }) return null
+
+        if (artistIdList.any { it in ctx.repelledArtists } || normNames.any { it in ctx.repelledArtists }) {
+            return null
+        }
 
         var moodBonus = 0.0
         ctx.targetMood?.let { target ->
@@ -773,6 +1083,19 @@ internal class WaveTaste(filesDir: File) {
             if (aff < .45f) return null
             moodBonus += (aff - .45f) * 4.0
         }
+        ctx.yandexEnergy?.let { ye ->
+            if (profile != null) {
+                if ((ye < .40f && profile.energy > .72f) || (ye > .76f && profile.energy < .25f)) return null
+                val eClose = (1f - abs(profile.energy - ye) / .45f).coerceIn(0f, 1f)
+                moodBonus += eClose * .8
+                ctx.yandexBpm?.let { ybpm ->
+                    val diff = minOf(abs(profile.tempo - ybpm), minOf(abs(profile.tempo - ybpm * .5f), abs(profile.tempo * .5f - ybpm)))
+                    moodBonus += (1f - diff / 35f).coerceIn(0f, 1f) * .4
+                }
+            } else if (ye < .38f) {
+                return null
+            }
+        }
         ctx.centroid?.let { centroid ->
             if (profile != null) {
                 val dist = profile.distance(centroid)
@@ -780,8 +1103,45 @@ internal class WaveTaste(filesDir: File) {
                     return null
                 }
                 moodBonus += (1f - (dist / .46f)).coerceIn(0f, 1f) * 1.5
+                profile.timbreSimilarity(centroid)?.let { sim ->
+                    moodBonus += sim.coerceIn(0f, 1f) * .8
+                }
             } else if (centroid.energy < .42f && centroid.bass < .42f) {
                 return null
+            }
+        }
+
+        val sameRecentArtist = artistIdList.any { it in recentArtistIds } || normNames.any { it in recentArtistNames }
+        fun similarTo(seed: String) = similar[seed]?.second?.any { it in artistIdList } == true
+        val simRecentCount = recentArtistIds.count(::similarTo) + similarArtists.count { it in recentArtistIds }
+        val simLikedCount = likedArtistIds.count(::similarTo) + similarArtists.count { it in likedArtistIds }
+
+        var genreBonus = 0.0
+        if (ctx.recentGenres.isNotEmpty() && genres.isNotEmpty()) {
+            val totalW = ctx.recentGenres.values.sum().coerceAtLeast(1e-3f)
+            var exactW = 0f
+            var famW = 0f
+            for (g in genres) {
+                val code = g.trim().lowercase(Locale.ROOT)
+                exactW += ctx.recentGenres[code] ?: 0f
+                val fam = waveGenreFamily(code)
+                if (fam != "other") {
+                    ctx.recentGenres.forEach { (rg, rw) -> if (waveGenreFamily(rg) == fam) famW += rw }
+                }
+            }
+            if (exactW == 0f && famW == 0f && ctx.recentGenreTracks >= 3 && !sameRecentArtist && simRecentCount == 0 && !likedTrack) {
+                return null
+            }
+            genreBonus += (exactW / totalW).coerceIn(0f, 1f) * 1.8 + (famW / totalW).coerceIn(0f, 1f) * 0.9
+        }
+        if (ctx.repelledGenres.isNotEmpty() && genres.isNotEmpty()) {
+            val repelledFams = ctx.repelledGenres.map(::waveGenreFamily).filter { it != "other" }.toSet()
+            val normGenres = genres.map { it.trim().lowercase(Locale.ROOT) }.filter(String::isNotEmpty)
+            fun isRepelled(code: String) = code in ctx.repelledGenres || waveGenreFamily(code) in repelledFams
+            if (normGenres.isNotEmpty() && normGenres.all(::isRepelled) && !likedTrack) {
+                return null
+            } else if (normGenres.any(::isRepelled)) {
+                genreBonus -= 1.2
             }
         }
 
@@ -791,7 +1151,7 @@ internal class WaveTaste(filesDir: File) {
         if (isUgc && likedTrack && ctx.targetMood == null && ctx.centroid == null) total += 0.5
         total += trTaste.coerceIn(-3.0, 3.0)
 
-        if (artistIdList.any { it in recentArtistIds } || normNames.any { it in recentArtistNames }) {
+        if (sameRecentArtist) {
             total += 2.0
         }
         val bestIdTaste = idTastes.maxOrNull() ?: Double.NEGATIVE_INFINITY
@@ -799,10 +1159,9 @@ internal class WaveTaste(filesDir: File) {
         val bestArtistTaste = maxOf(bestIdTaste, bestNameTaste)
         if (bestArtistTaste.isFinite()) total += bestArtistTaste.coerceIn(-2.0, 3.0)
 
-        fun similarTo(seed: String) = similar[seed]?.second?.any { it in artistIdList } == true
-        val simScore = likedArtistIds.count(::similarTo) * 2.0 + recentArtistIds.count(::similarTo)
-        total += minOf(simScore, 2.0)
-        total += moodBonus
+        val simScore = simLikedCount * 2.0 + simRecentCount
+        total += minOf(simScore, 2.5)
+        total += moodBonus + genreBonus
         return total
     }
 

@@ -1041,8 +1041,12 @@ internal class MusicApi(
         id to name
     }.distinctBy { it.first }
 
-    private fun sequence(value: JSONObject) = value.arr("sequence").objects().mapNotNull {
-        track(it.obj("track"), value.text("batchId"))
+    private fun sequence(value: JSONObject) = value.arr("sequence").objects().mapNotNull { row ->
+        val parsed = track(row.obj("track"), value.text("batchId")) ?: return@mapNotNull null
+        val tp = row.optJSONObject("trackParameters")
+        val bpm = tp?.optDouble("bpm", Double.NaN)?.toFloat()?.takeIf { it.isFinite() && it > 0f }
+        val energy = tp?.optDouble("energy", Double.NaN)?.toFloat()?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+        if (bpm != null || energy != null) parsed.copy(waveBpm = bpm, waveEnergy = energy) else parsed
     }.filterNot { it.unavailable }
 
     fun startWave(seeds: List<String>): Wave {
