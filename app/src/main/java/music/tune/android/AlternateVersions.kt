@@ -180,7 +180,7 @@ internal class AlternateVersions(
         val now = System.currentTimeMillis()
         if (network && enabled() && now >= retryAfter && (fckCatalog == null || now - refreshedAt !in 0L until FCK_REFRESH_MS)) {
             val fetched = fetchSource(
-                mirrors = fckMirrorsInOrder(),
+                mirrors = MIRRORS,
                 bustCache = false,
                 validate = { parse(it) },
             )
@@ -216,7 +216,7 @@ internal class AlternateVersions(
         val due = force || catalogRefreshedAt == 0L || now - catalogRefreshedAt !in 0L until CATALOG_REFRESH_MS
         if (!due || (!force && now < catalogRetryAfter)) return
         val fetched = fetchSource(
-            mirrors = catalogMirrorsInOrder(),
+            mirrors = CATALOG_MIRRORS,
             bustCache = true,
             validate = { parseCatalog(it) },
         )
@@ -249,7 +249,11 @@ internal class AlternateVersions(
                 val raw = try {
                     connection.connectTimeout = 5_000
                     connection.readTimeout = 8_000
-                    if (bustCache) connection.setRequestProperty("Cache-Control", "no-cache")
+                    if (bustCache) {
+                        connection.useCaches = false
+                        connection.setRequestProperty("Cache-Control", "no-cache")
+                        connection.setRequestProperty("Pragma", "no-cache")
+                    }
                     if (connection.responseCode != 200) continue
                     connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                 } finally {
