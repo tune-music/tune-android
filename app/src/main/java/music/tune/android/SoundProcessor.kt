@@ -104,13 +104,16 @@ internal object AudioMeter {
 
 @OptIn(UnstableApi::class)
 internal class SoundProcessor(
-    private val hapticsSink: ((HapticFrame) -> Unit)? = null,
+    private val inputTimestampUs: (() -> Long)? = null,
+    private val onHapticBeat: ((Long, Float, Float, Boolean) -> Unit)? = null,
+    private val onHapticBass: ((Long, Float) -> Unit)? = null,
     private val onHapticsFlush: (() -> Unit)? = null,
     private val tuning: () -> PcmTuning,
 ) : BaseAudioProcessor() {
     private var renderer: SoundDsp? = null
     private var hapticAnalyzer: HapticBeatAnalyzer? = null
     private var frame = FloatArray(0)
+    private var streamMediaUs: Long = C.TIME_UNSET
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat =
         if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) inputAudioFormat else AudioFormat.NOT_SET
@@ -118,8 +121,9 @@ internal class SoundProcessor(
     override fun onFlush() {
         val size = inputAudioFormat.channelCount.coerceAtLeast(0)
         frame = FloatArray(size)
+        streamMediaUs = C.TIME_UNSET
         renderer = if (size > 0 && inputAudioFormat.sampleRate > 0) SoundDsp(inputAudioFormat.sampleRate, size) else null
-        hapticAnalyzer = if (size > 0 && inputAudioFormat.sampleRate > 0 && hapticsSink != null) {
+        hapticAnalyzer = if (size > 0 && inputAudioFormat.sampleRate > 0 && (onHapticBeat != null || onHapticBass != null)) {
             HapticBeatAnalyzer(inputAudioFormat.sampleRate)
         } else {
             null
@@ -131,6 +135,7 @@ internal class SoundProcessor(
         renderer = null
         hapticAnalyzer = null
         frame = FloatArray(0)
+        streamMediaUs = C.TIME_UNSET
         onHapticsFlush?.invoke()
     }
 
@@ -152,16 +157,31 @@ internal class SoundProcessor(
             if (inputBuffer.hasRemaining()) output.put(inputBuffer)
         }
         output.flip()
-        AudioMeter.sample(output, inputAudioFormat.channelCount)
-        val sink = hapticsSink
-        if (options.haptics && sink != null) {
-            val analyzer = hapticAnalyzer ?: (if (inputAudioFormat.sampleRate > 0) {
-                HapticBeatAnalyzer(inputAudioFormat.sampleRate).also { hapticAnalyzer = it }
-            } else null)
-            if (analyzer != null) {
-                sink(analyzer.analyzePcm16(output, inputAudioFormat.channelCount, options.hapticsMode, options.hapticsSensitivity))
+        val channels = inputAudioFormat.channelCount
+        AudioMeter.sample(output, channels)
+        val beatSink = onHapticBeat
+        val bassSink = onHapticBass
+        val rate = inputAudioFormat.sampleRate
+        if (options.haptics && (beatSink != null || bassSink != null) && channels > 0 && rate > 0) {
+            val hintUs = inputTimestampUs?.invoke() ?: C.TIME_UNSET
+            if (hintUs != C.TIME_UNSET && (streamMediaUs == C.TIME_UNSET || abs(hintUs - streamMediaUs) > 80_000L)) {
+                streamMediaUs = hintUs
             }
+            val startUs = if (streamMediaUs == C.TIME_UNSET) 0L else streamMediaUs
+            val analyzer = hapticAnalyzer ?: HapticBeatAnalyzer(rate).also { hapticAnalyzer = it }
+            analyzer.analyzePcm16(
+                buffer = output,
+                channels = channels,
+                bufferStartMediaUs = startUs,
+                mode = options.hapticsMode,
+                sensitivity = options.hapticsSensitivity,
+                onBeat = beatSink,
+                onBass = bassSink,
+            )
+            val totalFrames = output.remaining() / (channels * 2)
+            streamMediaUs = startUs + totalFrames.toLong() * 1_000_000L / rate
         } else {
+            streamMediaUs = C.TIME_UNSET
             hapticAnalyzer?.reset()
         }
     }

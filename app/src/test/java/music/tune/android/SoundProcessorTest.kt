@@ -121,77 +121,118 @@ class SoundProcessorTest {
     @Test
     fun hapticAnalyzerIgnoresSilence() {
         val analyzer = HapticBeatAnalyzer(44100)
-        val silence = pcm(4096).apply {
+        val silence = pcm(4410 * 2).apply {
             while (hasRemaining()) putShort(0)
             flip()
         }
-        val frame = analyzer.analyzePcm16(silence, 2, HapticMode.COMBO, sensitivity = .75f)
-        assertEquals(0f, frame.beatStrength, .0001f)
-        assertEquals(0f, frame.bassLevel, .0001f)
+        var beats = 0
+        var maxBass = 0f
+        analyzer.analyzePcm16(silence, 2, 0L, HapticMode.COMBO, 0.75f,
+            onBeat = { _, _, _, _ -> beats++ },
+            onBass = { _, b -> maxBass = maxOf(maxBass, b) })
+        assertEquals(0, beats)
+        assertEquals(0f, maxBass, .0001f)
     }
 
     @Test
-    fun hapticAnalyzerDetectsBassKicksAndRespectsCooldown() {
+    fun hapticAnalyzerRejectsMidrangeVocals() {
         val rate = 44100
         val analyzer = HapticBeatAnalyzer(rate)
         val chunkFrames = 1024
-        val detectedBeats = mutableListOf<Int>()
-        val totalChunks = 45
-        for (chunk in 0 until totalChunks) {
+        var beats = 0
+        var maxBass = 0f
+        for (chunk in 0 until 80) {
             val buffer = pcm(chunkFrames * 2)
             for (i in 0 until chunkFrames) {
-                val globalFrame = chunk * chunkFrames + i
-                val posInBeat = globalFrame % (rate * 4 / 10)
-                val env = if (posInBeat < rate / 10) {
-                    1f - (posInBeat.toFloat() / (rate / 10))
-                } else {
-                    0f
-                }
-                val sample = (sin(globalFrame * 2 * PI * 75 / rate) * 26000 * env).roundToInt()
+                val frame = chunk * chunkFrames + i
+                // Syllabic vocal-like phrasing at 750 Hz with sharp amplitude modulation
+                val phrase = ((frame % (rate / 3)) < (rate / 5)).let { if (it) 1f else 0.1f }
+                val sample = (sin(frame * 2 * PI * 750 / rate) * 20000 * phrase).roundToInt()
                     .coerceIn(-32768, 32767).toShort()
                 buffer.putShort(sample)
                 buffer.putShort(sample)
             }
             buffer.flip()
-            val frame = analyzer.analyzePcm16(buffer, 2, HapticMode.BEATS, sensitivity = .8f)
-            if (frame.beatStrength > 0f) detectedBeats.add(chunk)
-            assertEquals(0f, frame.bassLevel, .0001f)
+            val startUs = chunk.toLong() * chunkFrames * 1_000_000L / rate
+            analyzer.analyzePcm16(buffer, 2, startUs, HapticMode.COMBO, 0.75f,
+                onBeat = { _, _, _, _ -> beats++ },
+                onBass = { _, b -> maxBass = maxOf(maxBass, b) })
         }
-        assertTrue("Expected at least 2 beats, got $detectedBeats", detectedBeats.size >= 2)
-        for (i in 1 until detectedBeats.size) {
-            val gapMs = (detectedBeats[i] - detectedBeats[i - 1]) * chunkFrames * 1000f / rate
-            assertTrue("Cooldown violated: gap=${gapMs}ms", gapMs >= 110f)
-        }
+        assertTrue("Expected vocal rejection, got $beats beats", beats <= 1)
+        assertTrue("Expected zero bass on midrange vocals, got $maxBass", maxBass < 0.05f)
     }
 
     @Test
-    fun hapticAnalyzerTracksSustainedBassAndLeavesDryPcmUntouched() {
-        val framesOut = mutableListOf<HapticFrame>()
+    fun hapticAnalyzerLocksOntoRhythmAndSeparatesKicksFromSnares() {
+        val rate = 44100
+        val analyzer = HapticBeatAnalyzer(rate)
+        val chunkFrames = 1024
+        var kickBeats = 0
+        var snareBeats = 0
+        var maxBass = 0f
+        val halfBeatSamples = rate / 4 // 120 BPM (500 ms beat, 250 ms alternating kick / snare)
+        for (chunk in 0 until 140) {
+            val buffer = pcm(chunkFrames * 2)
+            for (i in 0 until chunkFrames) {
+                val frame = chunk * chunkFrames + i
+                val slot = frame / halfBeatSamples
+                val pos = frame % halfBeatSamples
+                val signal = if (pos < rate / 22) {
+                    val env = 1f - pos.toFloat() / (rate / 22)
+                    if (slot % 2 == 0) {
+                        sin(frame * 2 * PI * 65 / rate) * 24000 * env
+                    } else {
+                        sin(frame * 2 * PI * 3500 / rate) * 18000 * env
+                    }
+                } else {
+                    0.0
+                }
+                val sample = signal.roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = chunk.toLong() * chunkFrames * 1_000_000L / rate
+            analyzer.analyzePcm16(buffer, 2, startUs, HapticMode.COMBO, 0.75f,
+                onBeat = { _, _, _, isKick -> if (isKick) kickBeats++ else snareBeats++ },
+                onBass = { _, b -> maxBass = maxOf(maxBass, b) })
+        }
+        assertTrue("Expected kick beats, got $kickBeats", kickBeats >= 3)
+        assertTrue("Expected snare/high rhythm accents, got $snareBeats", snareBeats >= 2)
+        assertTrue("Short dry kicks should not produce heavy continuous rumble, got $maxBass", maxBass < 0.45f)
+    }
+
+    @Test
+    fun hapticAnalyzerTracksSustainedSubBassAndLeavesDryPcmUntouched() {
+        val bassSamples = mutableListOf<Float>()
         val processor = SoundProcessor(
+            onHapticBass = { _, bass -> bassSamples.add(bass) },
             tuning = { PcmTuning(haptics = true, hapticsMode = HapticMode.BASS, hapticsSensitivity = .7f) },
-            hapticsSink = { framesOut.add(it) },
         )
         processor.configure(AudioFormat(44100, 2, C.ENCODING_PCM_16BIT))
         processor.flush()
 
-        val input = pcm(4096)
-        val expected = ShortArray(4096)
-        for (i in 0 until 2048) {
-            val sample = (sin(i * 2 * PI * 70 / 44100) * 20000).roundToInt().toShort()
-            expected[i * 2] = sample
-            expected[i * 2 + 1] = sample
-            input.putShort(sample)
-            input.putShort(sample)
+        val chunkFrames = 2048
+        repeat(8) { chunk ->
+            val input = pcm(chunkFrames * 2)
+            val expected = ShortArray(chunkFrames * 2)
+            for (i in 0 until chunkFrames) {
+                val globalFrame = chunk * chunkFrames + i
+                val sample = (sin(globalFrame * 2 * PI * 55 / 44100) * 20000).roundToInt().toShort()
+                expected[i * 2] = sample
+                expected[i * 2 + 1] = sample
+                input.putShort(sample)
+                input.putShort(sample)
+            }
+            input.flip()
+            processor.queueInput(input)
+            val output = processor.output
+            assertEquals(chunkFrames * 4, output.remaining())
+            for (value in expected) assertEquals(value, output.short)
         }
-        input.flip()
-        processor.queueInput(input)
-        val output = processor.output
-        assertEquals(4096 * 2, output.remaining())
-        for (value in expected) assertEquals(value, output.short)
-        assertTrue(framesOut.isNotEmpty())
-        val last = framesOut.last()
-        assertEquals(0f, last.beatStrength, .0001f)
-        assertTrue("Expected elevated bass level, got ${last.bassLevel}", last.bassLevel > .2f)
+        assertTrue(bassSamples.isNotEmpty())
+        val lastBass = bassSamples.last()
+        assertTrue("Expected elevated sustained sub-bass, got $lastBass", lastBass > .3f)
     }
 
     private fun pcm(samples: Int) = ByteBuffer.allocateDirect(samples * 2).order(ByteOrder.nativeOrder())
