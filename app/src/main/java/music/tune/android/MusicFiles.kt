@@ -545,6 +545,38 @@ internal class MusicFiles(private val store: MusicStore) {
         return DownloadConnection(wait = if (hasInternet) null else DownloadWait.INTERNET)
     }
 
+    fun reconcileCatalogLifecycle(activeTrackIds: Set<String>, trackRedirects: Map<String, String>): List<String> {
+        val uid = user ?: store.profile.value?.uid ?: return emptyList()
+        val toDownload = mutableListOf<String>()
+        var changed = false
+        synchronized(this) {
+            val entries = downloadEntries(uid)
+            if (entries.isEmpty()) return emptyList()
+            val allIds = entries.mapNotNull { it.text("id") }.toSet()
+            for (row in entries) {
+                val track = Track.parse(row) ?: continue
+                val id = track.id
+                if (local(uid, id) != null) continue
+                val newId = trackRedirects[id]
+                val orphanedSynthetic = newId == null && store.versions.isSyntheticTrackId(id) && id !in activeTrackIds
+                if (newId == null && !orphanedSynthetic) continue
+                downloaded(uid, id)?.delete()
+                deleteAlternateStreamCache(uid, id)
+                words(uid, id).delete()
+                updateIndex(uid, track, edition = null)
+                pending.remove(id)
+                forcedReplace.remove(id)
+                _status.update { it - id }
+                changed = true
+                if (newId != null && newId !in allIds && newId !in toDownload) {
+                    toDownload.add(newId)
+                }
+            }
+        }
+        if (changed) _revision.value++
+        return toDownload
+    }
+
     suspend fun remove(track: Track) {
         val uid = store.requireUser().uid
         withContext(Dispatchers.IO) {

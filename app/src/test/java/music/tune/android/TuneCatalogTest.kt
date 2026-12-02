@@ -966,4 +966,67 @@ class TuneCatalogTest {
         assertEquals(90419L, cat2.audioDurations["9000000048"])
         assertNotEquals(cat1.signature, cat2.signature)
     }
+
+    @Test
+    fun trackRedirectsAndLifecycleReconciliationPruneDeadSyntheticAndMigrateLikes() {
+        val json = JSONObject(
+            """
+            {
+              "trackRedirects": {
+                "9000000051": "29863102",
+                "9000000050": "29863097",
+                "9000000099": "9000000100"
+              },
+              "sources": [{
+                "tracks": {
+                  "9000000050": { "title": "Крипипасты" }
+                },
+                "albums": { "900000007": { "title": "Альбом", "volumes": [["9000000050"]] } },
+                "artists": { "90000001": { "name": "Исполнитель" } },
+                "playlists": { "9000001": { "title": "Плейлист", "tracks": ["9000000050"] } },
+                "tracksStorages": [{
+                  "urlTemplate": "https://cat.example.org/%%.mp3",
+                  "tracks": { "9000000050": { "url": "9000000050", "durationMs": 136803 } }
+                }]
+              }]
+            }
+            """.trimIndent()
+        )
+        val cat = AlternateVersions.parseCatalog(json)
+        // Active 9000000050 must NOT redirect; dangling synthetic target 9000000100 must NOT parse;
+        // 9000000051 -> native 29863102 MUST parse.
+        assertEquals(mapOf("9000000051" to "29863102"), cat.trackRedirects)
+
+        val lib = CatalogLibraryData().apply {
+            setTrackLiked("9000000051", true, nowMs = 1_750_000_000_000L) // redirected to native Yandex
+            setTrackLiked("9000000050", true, nowMs = 1_750_000_000_000L) // active synthetic
+            setTrackLiked("9000000099", true, nowMs = 1_750_000_000_000L) // permanently deleted synthetic
+            setAlbumLiked("900000999", true, nowMs = 1_750_000_000_000L)  // dead album
+            setArtistLiked("90000099", true, nowMs = 1_750_000_000_000L)  // dead artist
+            setPlaylistLiked("9000999", true, nowMs = 1_750_000_000_000L) // dead playlist
+            addPlaylistTracks("user1:3", listOf("9000000051", "9000000099", "9000000050"), nowMs = 1_750_000_000_000L)
+            setPin("track:9000000099", true, nowMs = 1_750_000_000_000L)
+            recordHistory("9000000099", nowMs = 1_750_000_000_000L)
+        }
+        val res = lib.reconcileWithCatalog(
+            activeTrackIds = cat.tracks.keys + cat.audio.keys,
+            activeAlbumIds = cat.albums.keys,
+            activeArtistIds = cat.artists.keys,
+            activePlaylistIds = cat.playlists.keys,
+            trackRedirects = cat.trackRedirects,
+            nowMs = 1_750_000_100_000L,
+        )
+        assertTrue(res.changed)
+        assertEquals(listOf("29863102"), res.redirectedYandexLikes)
+        assertEquals(listOf("29863102"), res.redirectedYandexPlaylistTracks["user1:3"])
+        assertEquals(listOf("9000000050"), lib.likedTracks)
+        assertFalse(lib.likedTracksSync["9000000051"]?.active ?: true)
+        assertFalse(lib.likedTracksSync["9000000099"]?.active ?: true)
+        assertTrue(lib.likedAlbums.isEmpty())
+        assertTrue(lib.likedArtists.isEmpty())
+        assertTrue(lib.likedPlaylists.isEmpty())
+        assertTrue(lib.pins.isEmpty())
+        assertTrue("9000000099" !in lib.history)
+        assertEquals(listOf("9000000050"), lib.playlistTracks["user1:3"])
+    }
 }

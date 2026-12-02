@@ -44,6 +44,7 @@ internal class AlternateVersions(
         val playlists: Map<String, JSONObject> = emptyMap(),
         val audioRev: Map<String, String> = emptyMap(),
         val audioDurations: Map<String, Long> = emptyMap(),
+        val trackRedirects: Map<String, String> = emptyMap(),
     )
 
     @Volatile private var fckRaw: JSONObject? = null
@@ -60,6 +61,7 @@ internal class AlternateVersions(
     @Volatile private var refreshedAt = 0L
     @Volatile private var catalogRetryAfter = 0L
     @Volatile private var catalogRefreshedAt = 0L
+    @Volatile private var catalogNetworkLoaded = false
 
     @Volatile private var restored: Map<String, Track>? = null
     @Volatile private var restoredSignature: String? = null
@@ -68,6 +70,13 @@ internal class AlternateVersions(
 
     fun hasFckLoaded(): Boolean = fckCatalog != null
     fun hasCatalogLoaded(): Boolean = tuneCatalog != null
+    fun isCatalogNetworkLoaded(): Boolean = catalogEnabled() && catalogNetworkLoaded && tuneCatalog != null
+
+    fun activeCatalogSnapshot(): Catalog? = tuneCatalog?.takeIf {
+        catalogEnabled() && catalogNetworkLoaded && it.tracks.isNotEmpty() && it.audio.isNotEmpty()
+    }
+
+    fun refreshCatalogIfDue(): Pair<Boolean, Boolean> = refreshCatalog(network = true, force = false)
 
     fun catalogSignature(): String = buildString {
         if (enabled()) append(fckCatalog?.signature.orEmpty())
@@ -227,6 +236,7 @@ internal class AlternateVersions(
             tuneRaw = fetched.second
             catalogRefreshedAt = System.currentTimeMillis()
             catalogRetryAfter = 0L
+            catalogNetworkLoaded = true
             optional { catalogCache.writeText(fetched.third) }
             rebuildLists()
         } else {
@@ -757,8 +767,18 @@ internal class AlternateVersions(
             val durations = mutableMapOf<String, Long>()
             val insertions = mutableMapOf<String, Pair<MutableList<String>, MutableList<String>>>()
             val trackAlbums = mutableMapOf<String, JSONObject>()
+            val rawRedirects = linkedMapOf<String, String>()
 
             for (root in metadataRoots) {
+                val redirectsObj = root.optJSONObject("trackRedirects")
+                if (redirectsObj != null) {
+                    redirectsObj.keys().forEach { oldId ->
+                        val newId = redirectsObj.opt(oldId).asId() ?: return@forEach
+                        if (oldId != newId && oldId.matches(ID) && newId.matches(ID) && oldId !in rawRedirects) {
+                            rawRedirects[oldId] = newId
+                        }
+                    }
+                }
                 val sources = root.optJSONArray("sources") ?: throw org.json.JSONException("Missing sources")
                 for (source in sources.objects()) {
                     val artistsIns = source.obj("artistsInsertions")
@@ -848,6 +868,13 @@ internal class AlternateVersions(
                 artistTracks[artistId]?.toList().orEmpty() to artistAlbums[artistId]?.toList().orEmpty()
             }
             val frozenInsertions = insertions.mapValues { (_, pair) -> pair.first.toList() to pair.second.toList() }
+            val validRedirects = LinkedHashMap<String, String>()
+            for ((oldId, newId) in rawRedirects) {
+                if (oldId in tracks || oldId in audio) continue
+                if (!isSyntheticTrackId(newId) || newId in tracks || newId in audio) {
+                    validRedirects[oldId] = newId
+                }
+            }
             val signature = digest(buildString {
                 append(audio.keys.sorted().joinToString(","))
                 append('|')
@@ -857,6 +884,10 @@ internal class AlternateVersions(
                 append('|')
                 durations.keys.sorted().forEach { id ->
                     append(id).append(':').append(durations.getValue(id)).append(';')
+                }
+                append('|')
+                validRedirects.keys.sorted().forEach { id ->
+                    append(id).append("->").append(validRedirects.getValue(id)).append(';')
                 }
                 append('|')
                 tracks.keys.sorted().forEach { id ->
@@ -883,6 +914,7 @@ internal class AlternateVersions(
                 playlists = playlists,
                 audioRev = audioRev,
                 audioDurations = durations,
+                trackRedirects = validRedirects,
             )
         }
 
