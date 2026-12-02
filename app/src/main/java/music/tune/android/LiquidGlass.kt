@@ -201,7 +201,7 @@ internal class TuneGlassTabBar(
         val minX = barPaddingPx.toFloat()
         val maxX = (width - barPaddingPx - tab.width).toFloat().coerceAtLeast(minX)
         settleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 250
+            duration = 190
             interpolator = overshoot
             addUpdateListener { anim ->
                 val f = anim.animatedValue as Float
