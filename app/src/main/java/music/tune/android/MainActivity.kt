@@ -50,9 +50,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
-import com.example.liquidglass.LiquidGlassTabBar
 import com.example.liquidglass.LiquidGlassView
-import com.example.liquidglass.ScrollEdgeBlurView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -257,7 +255,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var settingsStorageJob: Job? = null
     private lateinit var root: FrameLayout
     private var stage: FrameLayout? = null
-    private var bottomEdgeBlur: ScrollEdgeBlurView? = null
+    private var bottomEdgeBlur: View? = null
     private var bottomDock: LinearLayout? = null
     private lateinit var content: LinearLayout
     private lateinit var mini: ViewGroup
@@ -268,8 +266,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private lateinit var miniProgress: ProgressBar
     private lateinit var navigation: View
     private var glassNav: TuneGlassTabBar? = null
-    private var syncGlassTab = false
     private var selectionGlass: LiquidGlassView? = null
+    private var searchGlass: LiquidGlassView? = null
+    private var filterGlass: LiquidGlassView? = null
+    private val homeGlassViews = mutableListOf<LiquidGlassView>()
     private var playerPanel: PlayerPanel? = null
     private var closingPlayer: View? = null
     private var videoPanel: ClipPanel? = null
@@ -752,6 +752,21 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
+    private fun invalidateDockGlass() {
+        if (!liquidGlass) return
+        glassNav?.takeIf { it.isAttachedToWindow && it.visibility == View.VISIBLE }?.invalidate()
+        miniGlass?.takeIf { it.isAttachedToWindow && it.visibility == View.VISIBLE }?.invalidate()
+        selectionGlass?.takeIf { it.isAttachedToWindow && it.visibility == View.VISIBLE }?.invalidate()
+        searchGlass?.takeIf { it.isAttachedToWindow && it.visibility == View.VISIBLE }?.invalidate()
+        filterGlass?.takeIf { it.isAttachedToWindow && it.visibility == View.VISIBLE }?.invalidate()
+    }
+
+    private fun invalidateHomeGlass() {
+        if (!liquidGlass) return
+        homeGlassViews.forEach { if (it.isAttachedToWindow && it.visibility == View.VISIBLE) it.invalidate() }
+        waveHead?.invalidateGlass()
+    }
+
     private fun showLogin(connecting: Boolean = false) {
         root.removeAllViews()
         stage = null
@@ -760,6 +775,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         glassNav = null
         miniGlass = null
         selectionGlass = null
+        searchGlass = null
+        filterGlass = null
+        homeGlassViews.clear()
         selectionBar = null
         toastHost = null
         toastPill = null
@@ -914,6 +932,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         selectedTrackChip = current.chipId
         filterField = null
         filterBar = null
+        filterGlass = null
+        searchGlass = null
+        homeGlassViews.clear()
         selecting = false
         selectedTracks.clear()
         if (!liquidGlass || stage == null) selectionBar = null
@@ -947,9 +968,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (stage == null) {
                 root.removeAllViews()
                 stage = FrameLayout(this).also { root.addView(it, FrameLayout.LayoutParams(-1, -1)) }
-                bottomEdgeBlur = ScrollEdgeBlurView(this).apply {
-                    edge = ScrollEdgeBlurView.Edge.BOTTOM
-                    maxBlurRadius = ui.dp(34).toFloat()
+                val fadeColor = ColorUtils.setAlphaComponent(ui.palette.background, if (ui.palette.light) 190 else 210)
+                bottomEdgeBlur = View(this).apply {
+                    background = GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, intArrayOf(fadeColor, Color.TRANSPARENT))
+                    isClickable = false
+                    isFocusable = false
                 }
                 bottomDock = ui.column().apply {
                     clipChildren = false
@@ -958,7 +981,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     root.addView(dock, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
                 }
                 val selBar = ui.row()
-                val selGlass = ui.glassContainer(GlassKind.DOCK_BAR, dynamic = true).apply {
+                val selGlass = ui.glassContainer(GlassKind.DOCK_BAR).apply {
                     visibility = View.GONE
                     addView(selBar, FrameLayout.LayoutParams(-1, ui.dp(60)))
                 }
@@ -997,7 +1020,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 clipToPadding = false
                 val backdrop = WaveBackdrop(this@MainActivity, ui.palette.light).apply {
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    if (glassShell) setBackgroundColor(ui.palette.background)
+                    if (glassShell) {
+                        setBackgroundColor(ui.palette.background)
+                        onFrame = { invalidateHomeGlass() }
+                    }
                 }
                 homeWaveBackdrop = backdrop
                 addView(backdrop, FrameLayout.LayoutParams(-1, ui.dp(540), Gravity.TOP))
@@ -1005,7 +1031,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         } else null
         var searchStage: FrameLayout? = null
         var searchBackdropContainer: FrameLayout? = null
-        var searchTopBlur: ScrollEdgeBlurView? = null
+        var searchTopBlur: View? = null
         val topBar = if (current.screen == Screen.SEARCH) {
             content.isFocusableInTouchMode = true
             content.requestFocus()
@@ -1019,9 +1045,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }.also {
                     searchStage.addView(it, FrameLayout.LayoutParams(-1, -1))
                 }
-                searchTopBlur = ScrollEdgeBlurView(this).apply {
-                    edge = ScrollEdgeBlurView.Edge.TOP
-                    maxBlurRadius = ui.dp(24).toFloat()
+                val fadeColor = ColorUtils.setAlphaComponent(ui.palette.background, if (ui.palette.light) 190 else 210)
+                searchTopBlur = View(this).apply {
+                    background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(fadeColor, Color.TRANSPARENT))
+                    isClickable = false
+                    isFocusable = false
                 }
                 val searchHeader = ui.column().apply {
                     clipChildren = false
@@ -1049,6 +1077,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 overScrollMode = View.OVER_SCROLL_NEVER
                 clipToPadding = false
                 isNestedScrollingEnabled = true
+                if (glassShell) setOnScrollChangeListener { _, _, _, _, _ -> invalidateDockGlass() }
                 addView(body, FrameLayout.LayoutParams(-1, -2))
             }
             list = null
@@ -1074,26 +1103,28 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 clipToPadding = false
                 if (current.screen == Screen.HOME) clipChildren = false
                 isNestedScrollingEnabled = true
-                if (current.screen == Screen.HOME) setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
-                    override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) = Unit
-                    override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
-                        syncHomeWaveBackdrop()
-                    }
-                })
-                if (current.screen in HEADER_FADE_SCREENS) setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
-                    override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) = Unit
-                    override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
-                        updateHeaderTitle(current, view, first)
-                        if (current.screen in TONE_CHROME_SCREENS) updateDetailChrome()
-                    }
-                })
-                if (current.screen == Screen.SEARCH) setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
-                    override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) {
-                        if (state == android.widget.AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL &&
-                            searchField?.hasFocus() == true) hideKeyboard()
-                    }
-                    override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) = Unit
-                })
+                if (glassShell || current.screen == Screen.HOME || current.screen in HEADER_FADE_SCREENS || current.screen == Screen.SEARCH) {
+                    setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+                        override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) {
+                            if (current.screen == Screen.SEARCH &&
+                                state == android.widget.AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL &&
+                                searchField?.hasFocus() == true) {
+                                hideKeyboard()
+                            }
+                        }
+                        override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
+                            if (current.screen == Screen.HOME) {
+                                syncHomeWaveBackdrop()
+                                if (glassShell) invalidateHomeGlass()
+                            }
+                            if (current.screen in HEADER_FADE_SCREENS) {
+                                updateHeaderTitle(current, view, first)
+                                if (current.screen in TONE_CHROME_SCREENS) updateDetailChrome()
+                            }
+                            if (glassShell) invalidateDockGlass()
+                        }
+                    })
+                }
             }
             list = pageList
             adapter = pageAdapter
@@ -1102,7 +1133,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     ui,
                     pageList,
                     { !reordering && !selecting },
-                    onPullOffset = if (current.screen == Screen.HOME) ({ syncHomeWaveBackdrop() }) else null,
+                    onPullOffset = if (current.screen == Screen.HOME) ({
+                        syncHomeWaveBackdrop()
+                        if (glassShell) invalidateHomeGlass()
+                    }) else null,
                     onRefresh = ::refreshCurrentPage,
                 ).apply {
                     if (current.screen == Screen.HOME) {
@@ -1124,7 +1158,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 searchBackdropContainer.addView(pageContainer, FrameLayout.LayoutParams(-1, -1))
                 searchTopBlur?.let { blur ->
                     searchBackdropContainer.addView(blur, FrameLayout.LayoutParams(-1, ui.dp(74), Gravity.TOP))
-                    blur.bindScrollView(pageList)
                 }
             } else {
                 content.addView(pageContainer, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -1141,15 +1174,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (glassShell) {
             bottomEdgeBlur?.let { blur ->
                 stage!!.addView(blur, FrameLayout.LayoutParams(-1, ui.dp(150), Gravity.BOTTOM))
-                (settingsScroll ?: list)?.let { blur.bindScrollView(it) }
             }
             glassNav?.let { nav ->
                 nav.backdropSource = content
-                if (nav.selectedIndex != tab.ordinal) {
-                    syncGlassTab = true
-                    nav.selectedIndex = tab.ordinal
-                    syncGlassTab = false
-                }
+                if (nav.selectedIndex != tab.ordinal) nav.setSelectedQuietly(tab.ordinal)
             }
             miniGlass?.backdropSource = content
             selectionGlass?.backdropSource = content
@@ -1177,6 +1205,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         load(current)
         reattachToast()
+        if (glassShell) root.post {
+            invalidateDockGlass()
+            if (current.screen == Screen.HOME) invalidateHomeGlass()
+        }
     }
 
     private fun toolbar(current: Route): View = if (current.screen == Screen.SETTINGS) {
@@ -1199,7 +1231,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 devicesButton.isClickable = false
                 devicesButton.isFocusable = false
                 devicesButton.iconSize = 20
-                addView(ui.glassContainer(GlassKind.CIRCLE_BUTTON, backdrop = homeWaveBackdrop, dynamic = true).apply {
+                addView(ui.glassContainer(GlassKind.CIRCLE_BUTTON, backdrop = homeWaveBackdrop).apply {
+                    homeGlassViews += this
                     contentDescription = "Устройства Яндекс Музыки"
                     tooltipText = "Устройства Яндекс Музыки"
                     isFocusable = true
@@ -1231,7 +1264,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             Screen.HOME -> {
                 if (liquidGlass) {
                     val accountIcon = IconView(this@MainActivity, Symbol.ACCOUNT, ui.palette.text).apply { iconSize = 21 }
-                    addView(ui.glassContainer(GlassKind.CIRCLE_BUTTON, backdrop = homeWaveBackdrop, dynamic = true).apply {
+                    addView(ui.glassContainer(GlassKind.CIRCLE_BUTTON, backdrop = homeWaveBackdrop).apply {
+                        homeGlassViews += this
                         contentDescription = "Настройки и аккаунт"
                         tooltipText = "Настройки и аккаунт"
                         isFocusable = true
@@ -1334,7 +1368,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         var surface: GradientDrawable? = null
         var glassHost: LiquidGlassView? = null
         if (glass) {
-            glassHost = miniUi.glassContainer(GlassKind.MINI_PLAYER, dynamic = true).apply {
+            glassHost = miniUi.glassContainer(GlassKind.MINI_PLAYER).apply {
                 visibility = View.GONE
                 addView(inner, FrameLayout.LayoutParams(-1, -2))
             }
@@ -1348,7 +1382,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             inner.background = surface
             mini = inner
         }
-        var tint = if (glass) 0xff1a1a1a.toInt() else miniUi.palette.panel
+        var tint = if (glass) 0xff161616.toInt() else miniUi.palette.panel
         var tintMotion: android.animation.ValueAnimator? = null
         val bar = miniUi.row().apply { setPadding(0, 0, miniUi.dp(2), 0) }
         miniPager = MiniTrackPager(miniUi, { tone ->
@@ -1359,13 +1393,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     duration = 300
                     addUpdateListener {
                         tint = it.animatedValue as Int
-                        if (glass) glassHost?.setGlassTint(tint, .62f) else surface?.setColor(tint)
+                        if (glass) glassHost?.setGlassTint(tint, .30f) else surface?.setColor(tint)
                     }
                     start()
                 }
             } else {
                 tint = target
-                if (glass) glassHost?.setGlassTint(tint, .62f) else surface?.setColor(tint)
+                if (glass) glassHost?.setGlassTint(tint, .30f) else surface?.setColor(tint)
             }
         }, ::showPlayer, ::previousTrack, ::next) { true }
         bar.addView(miniPager, LinearLayout.LayoutParams(0, -1, 1f))
@@ -1393,16 +1427,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun addNavigation() {
         if (liquidGlass) {
             val tabBar = TuneGlassTabBar(this, ui.palette.light).apply {
-                applyTuneGlass(ui, GlassKind.DOCK_BAR, dynamic = true)
+                applyTuneGlass(ui, GlassKind.DOCK_BAR)
                 selectedTintColor = ui.palette.accentText
-                bindTuneTabs(Tab.entries.map {
-                    LiquidGlassTabBar.TabItem(it.label, SymbolDrawable(this@MainActivity, it.symbol, 22))
-                })
-                syncGlassTab = true
-                selectedIndex = tab.ordinal
-                syncGlassTab = false
+                setTabs(Tab.entries.map { it.label to it.symbol })
+                setSelectedQuietly(tab.ordinal)
                 onTabSelected = { idx ->
-                    if (!syncGlassTab) Tab.entries.getOrNull(idx)?.let(::switchTab)
+                    Tab.entries.getOrNull(idx)?.let(::switchTab)
                 }
                 onTabReselected = { idx ->
                     Tab.entries.getOrNull(idx)?.let(::switchTab)
@@ -1508,7 +1538,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             addView(clear, LinearLayout.LayoutParams(ui.dp(36), -1))
         }
         if (liquidGlass) {
-            val pill = ui.glassContainer(GlassKind.SEARCH_PILL, backdrop = backdrop, dynamic = true).apply {
+            val pill = ui.glassContainer(GlassKind.SEARCH_PILL, backdrop = backdrop).apply {
+                searchGlass = this
                 addView(inputRow, FrameLayout.LayoutParams(-1, -1))
             }
             addView(pill, LinearLayout.LayoutParams(0, ui.dp(46), 1f))
@@ -2166,7 +2197,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     LinearLayout.LayoutParams(-2, -2).apply { marginStart = ui.dp(7) })
             }
             if (liquidGlass) {
-                ui.glassContainer(GlassKind.PILL_BUTTON, backdrop = homeWaveBackdrop, dynamic = true).apply {
+                ui.glassContainer(GlassKind.PILL_BUTTON, backdrop = homeWaveBackdrop).apply {
                     tuneGlass = this
                     contentDescription = "Настроить"
                     isFocusable = true
@@ -2236,6 +2267,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
         fun bindBackdrop(backdrop: View?) {
             tuneGlass?.backdropSource = backdrop
+        }
+        fun invalidateGlass() {
+            tuneGlass?.takeIf { it.isAttachedToWindow }?.invalidate()
         }
         fun resumeGlow() = homeWaveBackdrop?.resumeIfPlaying()
         fun refreshVolume() = homeWaveBackdrop?.refreshVolume()
@@ -3437,7 +3471,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (liquidGlass) {
                 clipChildren = false
                 clipToPadding = false
-                val glass = ui.glassContainer(GlassKind.SEARCH_PILL, backdrop = refreshLayout ?: list, dynamic = true).apply {
+                val glass = ui.glassContainer(GlassKind.SEARCH_PILL, backdrop = refreshLayout ?: list).apply {
+                    filterGlass = this
                     addView(field, FrameLayout.LayoutParams(-1, -1))
                 }
                 addView(glass, LinearLayout.LayoutParams(0, ui.dp(42), 1f))
@@ -3460,6 +3495,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         filterBar?.let(content::removeView)
         filterBar = null
         filterField = null
+        filterGlass = null
         trackFilter = ""
         updateTrackFilter()
     }
@@ -3524,6 +3560,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (liquidGlass) {
             selectionGlass?.visibility = if (selecting) View.VISIBLE else View.GONE
             updateDockInsets()
+            if (selecting) root.post { selectionGlass?.invalidate() }
         } else {
             bar.visibility = if (selecting) View.VISIBLE else View.GONE
         }
@@ -4191,6 +4228,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         } else list.setSelection(0)
         if (route.screen == Screen.HOME) list.post { syncHomeWaveBackdrop() }
         if (selecting) updateSelectionBar()
+        if (liquidGlass) root.post {
+            invalidateDockGlass()
+            if (route.screen == Screen.HOME) invalidateHomeGlass()
+        }
     }
 
     private fun loadRows(
@@ -4296,7 +4337,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 ui,
                 GlassKind.TOAST,
                 backdrop = playerPanel?.backdropLayer ?: content,
-                dynamic = true,
                 darkOverride = darkPill,
             )
         } else {
@@ -4341,7 +4381,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
             ui.glassContainer(
                 GlassKind.TOAST,
                 backdrop = playerPanel?.backdropLayer ?: content,
-                dynamic = true,
                 darkOverride = darkPill,
             ).apply {
                 addView(pill, FrameLayout.LayoutParams(-2, -2))
@@ -5981,7 +6020,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val track = currentTrack()
         val wasVisible = mini.visibility == View.VISIBLE
         mini.visibility = if (track == null) View.GONE else View.VISIBLE
-        if (liquidGlass && wasVisible != (track != null)) updateDockInsets()
+        if (liquidGlass) {
+            if (wasVisible != (track != null)) updateDockInsets()
+            root.post { invalidateDockGlass() }
+        }
         if (track != null) {
             val player = controller
             fun adjacent(index: Int?): Track? =
@@ -6056,6 +6098,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 head.bindHero()
                 head.bindWheel()
                 updateWordCard()
+                if (liquidGlass) head.view.post { head.invalidateGlass() }
             }.view
         }
     }

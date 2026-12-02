@@ -183,6 +183,8 @@ internal class WaveBackdrop(
 
     private var phase = 0.0
     private var lastFrameMs: Long? = null
+    private var lastFrameCallbackMs = 0L
+    var onFrame: (() -> Unit)? = null
     private var stateInitialized = false
     private var lastVolumePollMs = 0L
     private var systemVolume = 0.5f
@@ -524,7 +526,17 @@ internal class WaveBackdrop(
         }
         sparkPaint.shader = null
 
-        if (animated) postInvalidateOnAnimation()
+        if (animated) {
+            postInvalidateOnAnimation()
+            val callback = onFrame
+            if (callback != null) {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastFrameCallbackMs >= 120L) {
+                    lastFrameCallbackMs = now
+                    post(callback)
+                }
+            }
+        }
     }
 
     private fun drawContour(

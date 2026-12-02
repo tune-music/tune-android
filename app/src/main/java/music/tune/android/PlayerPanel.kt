@@ -171,9 +171,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
         return ui.glassContainer(
             GlassKind.CIRCLE_BUTTON,
             backdrop = backdropLayer,
-            dynamic = true,
             tintColor = Color.WHITE,
-            tintAlpha = .14f,
+            tintAlpha = .08f,
             darkOverride = true,
         ).apply {
             playerGlassViews += this
@@ -269,9 +268,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
             val dock = ui.glassContainer(
                 GlassKind.PILL_BUTTON,
                 backdrop = backdropLayer,
-                dynamic = true,
                 tintColor = Color.WHITE,
-                tintAlpha = .08f,
+                tintAlpha = .06f,
                 darkOverride = true,
             ).apply {
                 enablePressEffect = false
@@ -433,6 +431,9 @@ internal class PlayerPanel(private val activity: MainActivity) {
         updateStatusIcons()
         queueAdapter?.notifyDataSetChanged()
         progress()
+        if (playerGlassViews.isNotEmpty()) {
+            view.post { playerGlassViews.forEach { it.invalidate() } }
+        }
     }
 
     fun updateDownload() {
