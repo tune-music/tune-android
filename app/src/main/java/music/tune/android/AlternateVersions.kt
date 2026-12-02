@@ -8,11 +8,18 @@ import java.io.File
 import java.io.IOException
 import java.net.URI
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.random.Random
 
 internal data class ResolvedWaveSeeds(
     val yandexSeeds: List<String>,
+    val simpleSeeds: List<String>,
     val fallbackSeeds: List<String>,
-    val leadingTrackId: String?,
+    val excludedTrackIds: Set<String>,
+    val targetEnergy: Float?,
+    val targetBpm: Float?,
     val synthetic: Boolean,
 )
 
@@ -444,7 +451,11 @@ internal class AlternateVersions(
             )
         }
 
-        internal fun resolveWaveSeeds(list: Catalog?, seeds: List<String>): ResolvedWaveSeeds {
+        internal fun resolveWaveSeeds(
+            list: Catalog?,
+            seeds: List<String>,
+            randomInt: (Int) -> Int = { upper -> Random.nextInt(upper) },
+        ): ResolvedWaveSeeds {
             fun syntheticSeedKind(seed: String): Pair<String, String>? {
                 if (seed.startsWith("track:")) {
                     val id = seed.removePrefix("track:")
@@ -472,16 +483,48 @@ internal class AlternateVersions(
 
             val matched = seeds.mapNotNull(::syntheticSeedKind)
             if (matched.isEmpty()) {
-                return ResolvedWaveSeeds(seeds, listOf("user:onyourwave"), leadingTrackId = null, synthetic = false)
+                return ResolvedWaveSeeds(
+                    yandexSeeds = seeds,
+                    simpleSeeds = seeds,
+                    fallbackSeeds = listOf("user:onyourwave"),
+                    excludedTrackIds = emptySet(),
+                    targetEnergy = null,
+                    targetBpm = null,
+                    synthetic = false,
+                )
             }
             val extras = seeds.filter { syntheticSeedKind(it) == null }
             val realTrackIds = linkedSetOf<String>()
             val realArtistIds = linkedSetOf<String>()
             val similarArtistIds = linkedSetOf<String>()
             val genres = linkedSetOf<String>()
-            var leadId: String? = null
+            val excludedTrackIds = linkedSetOf<String>()
             var moodHint: AudioMood? = null
+            var moodMixed = false
             var langHint: WaveLanguage? = null
+            var langMixed = false
+            var targetEnergy: Float? = null
+            var targetBpm: Float? = null
+
+            fun sampleDistinct(pool: List<String>, count: Int): List<String> {
+                if (count <= 0 || pool.isEmpty()) return emptyList()
+                if (pool.size <= count) return pool
+                val remaining = pool.toMutableList()
+                val picked = ArrayList<String>(count)
+                if (count >= 2 && remaining.size >= 4) {
+                    val half = remaining.size / 2
+                    val idx1 = randomInt(half).coerceIn(0, half - 1)
+                    picked.add(remaining.removeAt(idx1))
+                    val tailCount = maxOf(1, remaining.size - maxOf(0, half - 1))
+                    val idx2 = (maxOf(0, half - 1) + randomInt(tailCount)).coerceIn(0, remaining.size - 1)
+                    picked.add(remaining.removeAt(idx2))
+                }
+                while (picked.size < count && remaining.isNotEmpty()) {
+                    val idx = randomInt(remaining.size).coerceIn(0, remaining.size - 1)
+                    picked.add(remaining.removeAt(idx))
+                }
+                return picked
+            }
 
             fun collectRealArtists(raw: JSONArray?) {
                 raw?.objects()?.forEach { obj ->
@@ -490,7 +533,7 @@ internal class AlternateVersions(
                 }
             }
 
-            fun inspectTrack(tid: String) {
+            fun inspectTrack(tid: String, recordProfile: Boolean) {
                 if (!isSyntheticTrackId(tid) && tid.matches(ID)) realTrackIds.add(tid)
                 val cat = list ?: return
                 val fields = cat.tracks[tid]
@@ -505,20 +548,25 @@ internal class AlternateVersions(
                     if (code.isNotEmpty()) genres.add(code)
                 }
                 albumFields?.text("genre")?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotEmpty)?.let(genres::add)
-                if (moodHint == null) {
-                    val prof = AudioProfile.fromJson(fields?.optJSONObject("audioProfile"))
-                    if (prof != null) moodHint = prof.mood
+                val prof = AudioProfile.fromJson(fields?.optJSONObject("audioProfile"))
+                if (prof != null) {
+                    if (recordProfile && targetEnergy == null) {
+                        targetEnergy = prof.energy
+                        if (prof.tempo in 30f..240f) targetBpm = prof.tempo
+                    }
+                    if (moodHint != null && moodHint != prof.mood) moodMixed = true else moodHint = prof.mood
                 }
-                if (langHint == null) {
-                    langHint = WaveLanguage.fromWire(fields?.text("language"))
+                val lang = WaveLanguage.fromWire(fields?.text("language"))
+                if (lang != null) {
+                    if (langHint != null && langHint != lang) langMixed = true else langHint = lang
                 }
             }
 
             for ((kind, id) in matched) {
                 when (kind) {
                     "track" -> {
-                        if (leadId == null && list?.audio?.containsKey(id) == true) leadId = id
-                        inspectTrack(id)
+                        excludedTrackIds.add(id)
+                        inspectTrack(id, recordProfile = true)
                     }
                     "album" -> {
                         val cat = list ?: continue
@@ -527,20 +575,14 @@ internal class AlternateVersions(
                         album.text("genre")?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotEmpty)?.let(genres::add)
                         val tids = album.arr("volumes").items().filterIsInstance<JSONArray>()
                             .flatMap { disk -> disk.items().mapNotNull(::idOf) }
-                        for (tid in tids) {
-                            if (leadId == null && isSyntheticTrackId(tid) && cat.audio.containsKey(tid)) leadId = tid
-                            inspectTrack(tid)
-                        }
+                        for (tid in tids) inspectTrack(tid, recordProfile = false)
                     }
                     "artist" -> {
                         val cat = list ?: continue
                         val ins = cat.artistInsertions[id] ?: (emptyList<String>() to emptyList())
                         val by = cat.byArtist[id] ?: (emptyList<String>() to emptyList())
                         val tids = (ins.first + by.first).distinct()
-                        for (tid in tids) {
-                            if (leadId == null && cat.audio.containsKey(tid)) leadId = tid
-                            inspectTrack(tid)
-                        }
+                        for (tid in tids) inspectTrack(tid, recordProfile = false)
                         for (aid in (ins.second + by.second).distinct()) {
                             val album = cat.albums[aid] ?: continue
                             collectRealArtists(album.arr("artists"))
@@ -551,34 +593,122 @@ internal class AlternateVersions(
                         val cat = list ?: continue
                         val fields = cat.playlists[id] ?: continue
                         val tids = fields.arr("tracks").items().mapNotNull(::idOf)
-                        for (tid in tids) {
-                            if (leadId == null && isSyntheticTrackId(tid) && cat.audio.containsKey(tid)) leadId = tid
-                            inspectTrack(tid)
-                        }
+                        for (tid in tids) inspectTrack(tid, recordProfile = false)
                     }
                 }
             }
 
-            val base = when {
-                realTrackIds.isNotEmpty() -> listOf("track:${realTrackIds.first()}")
-                realArtistIds.isNotEmpty() -> listOf("artist:${realArtistIds.first()}")
-                similarArtistIds.isNotEmpty() -> listOf("artist:${similarArtistIds.first()}")
-                genres.isNotEmpty() -> listOf("genre:${genres.first()}")
-                else -> listOf("user:onyourwave")
-            }
-            val yandexSeeds = (base + extras).distinct()
-            val fallback = buildList {
-                add("user:onyourwave")
-                moodHint?.let { add("settingMoodEnergy:${it.wire}") }
-                when (langHint) {
-                    WaveLanguage.RUSSIAN -> add("settingLanguage:russian")
-                    WaveLanguage.FOREIGN -> add("settingLanguage:not-russian")
-                    WaveLanguage.INSTRUMENTAL -> add("settingLanguage:without-words")
-                    null -> Unit
+            val effectiveMood = moodHint.takeUnless { moodMixed }
+            val effectiveLang = langHint.takeUnless { langMixed }
+            val settingSeeds = buildList {
+                if (effectiveMood != null && extras.none { it.startsWith("settingMoodEnergy:") }) {
+                    add("settingMoodEnergy:${effectiveMood.wire}")
                 }
-                extras.forEach { if (it !in this) add(it) }
+                if (effectiveLang != null && extras.none { it.startsWith("settingLanguage:") }) {
+                    when (effectiveLang) {
+                        WaveLanguage.RUSSIAN -> add("settingLanguage:russian")
+                        WaveLanguage.FOREIGN -> add("settingLanguage:not-russian")
+                        WaveLanguage.INSTRUMENTAL -> add("settingLanguage:without-words")
+                    }
+                }
             }
-            return ResolvedWaveSeeds(yandexSeeds, fallback, leadingTrackId = leadId, synthetic = true)
+
+            val realTracksList = realTrackIds.toList()
+            val realArtistsList = realArtistIds.toList()
+            val simArtistsList = similarArtistIds.toList()
+
+            val simpleBase: List<String>
+            val primary = linkedSetOf<String>()
+            when {
+                realTracksList.isNotEmpty() -> {
+                    sampleDistinct(realTracksList, min(5, realTracksList.size)).forEach { primary.add("track:$it") }
+                    simpleBase = listOf("track:${realTracksList.first()}")
+                }
+                realArtistsList.isNotEmpty() -> {
+                    val mainArtist = realArtistsList.first()
+                    primary.add("artist:$mainArtist")
+                    realArtistsList.drop(1).take(1).forEach { primary.add("artist:$it") }
+                    val simPool = simArtistsList.filterNot { it in realArtistIds }
+                    sampleDistinct(simPool, max(0, 3 - primary.size)).forEach { primary.add("artist:$it") }
+                    simpleBase = listOf("artist:$mainArtist")
+                }
+                simArtistsList.isNotEmpty() -> {
+                    sampleDistinct(simArtistsList, 3).forEach { primary.add("artist:$it") }
+                    simpleBase = listOf("artist:${simArtistsList.first()}")
+                }
+                genres.isNotEmpty() -> {
+                    val g = genres.first()
+                    primary.add("genre:$g")
+                    simpleBase = listOf("genre:$g")
+                }
+                else -> {
+                    primary.add("user:onyourwave")
+                    simpleBase = listOf("user:onyourwave")
+                }
+            }
+            if (primary != setOf("user:onyourwave")) {
+                primary.addAll(settingSeeds)
+            }
+            primary.addAll(extras)
+
+            val simpleSeeds = (simpleBase + extras).distinct()
+            val fallback = (listOf("user:onyourwave") + settingSeeds + extras).distinct()
+            return ResolvedWaveSeeds(
+                yandexSeeds = primary.toList(),
+                simpleSeeds = simpleSeeds,
+                fallbackSeeds = fallback,
+                excludedTrackIds = excludedTrackIds,
+                targetEnergy = targetEnergy,
+                targetBpm = targetBpm,
+                synthetic = true,
+            )
+        }
+
+        internal fun shapeSyntheticWaveTracks(
+            tracks: List<Track>,
+            targetEnergy: Float?,
+            targetBpm: Float?,
+            excludedIds: Set<String>,
+            jitter: () -> Float = { (Random.nextFloat() * 2f - 1f) * 0.35f },
+        ): List<Track> {
+            val seen = HashSet<String>(tracks.size)
+            val filtered = tracks.filter { it.id !in excludedIds && seen.add(it.id) }
+            if (filtered.size < 3) return filtered
+
+            val n = filtered.size.toFloat()
+            val ranked = filtered.mapIndexed { idx, track ->
+                var score = ((n - idx) / n) * 0.25f + jitter()
+                val te = targetEnergy
+                val e = track.waveEnergy
+                if (te != null && e != null && e.isFinite()) {
+                    score += max(0f, 1f - abs(e - te) * 2.2f) * 0.65f
+                }
+                val tb = targetBpm
+                val b = track.waveBpm
+                if (tb != null && tb >= 30f && b != null && b >= 30f) {
+                    val bDiff = minOf(abs(b - tb), abs(b - tb * 0.5f), abs(b - tb * 2.0f))
+                    score += max(0f, 1f - bDiff / 45f) * 0.25f
+                }
+                track to score
+            }.sortedByDescending { it.second }.map { it.first }.toMutableList()
+
+            fun primaryArtistKey(t: Track): String {
+                val first = t.artists.firstOrNull()
+                if (first != null && first.id.isNotBlank()) return "id:${first.id}"
+                val name = first?.title.orEmpty().trim().lowercase(Locale.ROOT)
+                return if (name.isEmpty()) "" else "name:$name"
+            }
+
+            val out = ArrayList<Track>(ranked.size)
+            while (ranked.isNotEmpty()) {
+                val lastKey = out.lastOrNull()?.let(::primaryArtistKey).orEmpty()
+                val idx = ranked.indexOfFirst { tr ->
+                    val key = primaryArtistKey(tr)
+                    lastKey.isEmpty() || key.isEmpty() || key != lastKey
+                }.let { if (it >= 0) it else 0 }
+                out.add(ranked.removeAt(idx))
+            }
+            return out
         }
 
         internal fun parse(root: JSONObject): Catalog =

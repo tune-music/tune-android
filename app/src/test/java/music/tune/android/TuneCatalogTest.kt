@@ -825,12 +825,16 @@ class TuneCatalogTest {
                 "tracks": {
                   "9000000002": {
                     "title": "Real Artist Track",
-                    "artists": [{ "id": 453589, "name": "Валентин Стрыкало" }]
+                    "artists": [{ "id": 453589, "name": "Валентин Стрыкало" }],
+                    "similarArtists": ["5399221", "6721519", "2419090", "6371054"],
+                    "genres": ["local-indie"],
+                    "language": "russian",
+                    "audioProfile": { "energy": 0.35, "bass": 0.25, "brightness": 0.3, "tempo": 92, "pulse": 0.3, "mood": "sad" }
                   },
                   "9000000003": {
                     "title": "Similar Artist Track",
                     "artists": [{ "id": 90000001, "name": "Syn Artist" }],
-                    "similarArtists": ["5399221"]
+                    "similarArtists": ["5399221", "6721519"]
                   },
                   "9000000004": {
                     "title": "Genre Only Track",
@@ -860,30 +864,56 @@ class TuneCatalogTest {
             """.trimIndent()
         )
         val merged = AlternateVersions.mergeCatalogs(catRoot, fckRoot)!!
-        val t1 = AlternateVersions.resolveWaveSeeds(merged, listOf("track:9000000002"))
+        val t1 = AlternateVersions.resolveWaveSeeds(merged, listOf("track:9000000002"), randomInt = { 0 })
         assertTrue(t1.synthetic)
-        assertEquals(listOf("artist:453589"), t1.yandexSeeds)
-        assertEquals("9000000002", t1.leadingTrackId)
+        assertTrue("artist:453589" in t1.yandexSeeds)
+        assertTrue("settingMoodEnergy:sad" in t1.yandexSeeds)
+        assertTrue("settingLanguage:russian" in t1.yandexSeeds)
+        assertEquals(3, t1.yandexSeeds.count { it.startsWith("artist:") })
+        assertEquals(listOf("artist:453589"), t1.simpleSeeds)
+        assertEquals(setOf("9000000002"), t1.excludedTrackIds)
+        assertEquals(0.35f, t1.targetEnergy)
 
-        val t2 = AlternateVersions.resolveWaveSeeds(merged, listOf("track:9000000003"))
-        assertEquals(listOf("artist:5399221"), t2.yandexSeeds)
-        assertEquals("9000000003", t2.leadingTrackId)
+        val t2 = AlternateVersions.resolveWaveSeeds(merged, listOf("track:9000000003"), randomInt = { 0 })
+        assertTrue("artist:5399221" in t2.yandexSeeds)
+        assertEquals(setOf("9000000003"), t2.excludedTrackIds)
 
-        val t3 = AlternateVersions.resolveWaveSeeds(merged, listOf("track:9000000004"))
-        assertEquals(listOf("genre:local-indie"), t3.yandexSeeds)
-        assertTrue("user:onyourwave" in t3.fallbackSeeds && "settingMoodEnergy:active" in t3.fallbackSeeds && "settingLanguage:russian" in t3.fallbackSeeds)
+        val t3 = AlternateVersions.resolveWaveSeeds(merged, listOf("track:9000000004"), randomInt = { 0 })
+        assertTrue("genre:local-indie" in t3.yandexSeeds)
+        assertTrue("settingMoodEnergy:active" in t3.yandexSeeds)
+        assertTrue("settingLanguage:russian" in t3.yandexSeeds)
+        assertTrue("user:onyourwave" in t3.fallbackSeeds)
 
-        val alb = AlternateVersions.resolveWaveSeeds(merged, listOf("album:900000001"))
-        assertEquals(listOf("genre:local-indie"), alb.yandexSeeds)
-        assertEquals("9000000004", alb.leadingTrackId)
+        val alb = AlternateVersions.resolveWaveSeeds(merged, listOf("album:900000001"), randomInt = { 0 })
+        assertTrue("genre:local-indie" in alb.yandexSeeds)
+        assertTrue(alb.excludedTrackIds.isEmpty())
 
-        val art = AlternateVersions.resolveWaveSeeds(merged, listOf("artist:90000001"))
-        assertEquals(listOf("artist:5399221"), art.yandexSeeds)
-        assertEquals("9000000003", art.leadingTrackId)
+        val art = AlternateVersions.resolveWaveSeeds(merged, listOf("artist:90000001"), randomInt = { 0 })
+        assertTrue("artist:5399221" in art.yandexSeeds)
+        assertTrue(art.excludedTrackIds.isEmpty())
 
         val real = AlternateVersions.resolveWaveSeeds(merged, listOf("track:12345"))
         assertFalse(real.synthetic)
         assertEquals(listOf("track:12345"), real.yandexSeeds)
+        assertTrue(real.excludedTrackIds.isEmpty())
+
+        val shaped = AlternateVersions.shapeSyntheticWaveTracks(
+            listOf(
+                Track(id = "9000000002", title = "Seed", artists = listOf(Card(kind = Kind.ARTIST, id = "1", title = "A")), waveEnergy = 0.35f),
+                Track(id = "101", title = "Loud", artists = listOf(Card(kind = Kind.ARTIST, id = "10", title = "B")), waveEnergy = 0.90f),
+                Track(id = "102", title = "Match1", artists = listOf(Card(kind = Kind.ARTIST, id = "20", title = "C")), waveEnergy = 0.34f),
+                Track(id = "103", title = "Match2", artists = listOf(Card(kind = Kind.ARTIST, id = "20", title = "C")), waveEnergy = 0.36f),
+                Track(id = "104", title = "Match3", artists = listOf(Card(kind = Kind.ARTIST, id = "30", title = "D")), waveEnergy = 0.37f),
+            ),
+            targetEnergy = 0.35f,
+            targetBpm = null,
+            excludedIds = setOf("9000000002"),
+            jitter = { 0f },
+        )
+        assertFalse(shaped.any { it.id == "9000000002" })
+        assertEquals(4, shaped.size)
+        assertEquals("102", shaped[0].id)
+        assertNotEquals(shaped[0].artists.firstOrNull()?.id, shaped[1].artists.firstOrNull()?.id)
 
         // Canonical URL prefers Tune Catalog over FckCensor
         assertEquals("https://cat.example.org/9000000002.mp3", merged.audio["9000000002"])
