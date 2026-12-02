@@ -1012,13 +1012,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 clipChildren = false
                 clipToPadding = false
                 addView(searchBar(), ui.full())
-                addView(ui.column().also { searchFilters = it }, ui.full())
-                addView(ui.column().also { suggestions = it }, ui.full())
             }
             searchHeaderView = searchHeader
             searchStage.addView(searchHeader, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-            updateSearchFilters()
-            updateSuggestions(searchText)
             null
         } else {
             toolbar(current).also { bar ->
@@ -1044,6 +1040,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val pageAdapter = PageAdapter()
             val pageList = (if (current.screen == Screen.DETAILS && current.card?.kind == Kind.PLAYLIST)
                 PlaylistTrackList(this, ui) else ListView(this)).apply {
+                if (current.screen == Screen.SEARCH) {
+                    val searchScrollHeader = ui.column().apply {
+                        layoutParams = android.widget.AbsListView.LayoutParams(-1, -2)
+                        addView(ui.column().also { suggestions = it }, ui.full())
+                        addView(ui.column().also { searchFilters = it }, ui.full())
+                    }
+                    addHeaderView(searchScrollHeader, null, false)
+                }
                 adapter = pageAdapter
                 divider = null
                 selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
@@ -1051,7 +1055,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 cacheColorHint = if (current.screen == Screen.HOME) Color.TRANSPARENT else ui.palette.background
                 val topPad = when {
                     current.screen == Screen.HOME -> ui.dp(48)
-                    current.screen == Screen.SEARCH -> ui.dp(108)
+                    current.screen == Screen.SEARCH -> ui.dp(58)
                     else -> 0
                 }
                 setPadding(0, topPad, 0, ui.dp(8))
@@ -1103,8 +1107,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
             } else if (searchBackdropContainer != null) {
                 searchBackdropContainer.addView(pageContainer, FrameLayout.LayoutParams(-1, -1))
                 searchTopBlur?.let { blur ->
-                    searchBackdropContainer.addView(blur, FrameLayout.LayoutParams(-1, ui.dp(120), Gravity.TOP))
+                    searchBackdropContainer.addView(blur, FrameLayout.LayoutParams(-1, ui.dp(72), Gravity.TOP))
                 }
+                updateSearchFilters()
+                updateSuggestions(searchText)
                 searchHeaderView?.addOnLayoutChangeListener { header, _, _, _, _, _, _, _, _ ->
                     val headerH = header.height
                     if (headerH <= 0) return@addOnLayoutChangeListener
@@ -4053,8 +4059,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val child = list.getChildAt(0) ?: return null
         val position = list.firstVisiblePosition
         val currentAdapter = adapter ?: return null
-        val id = if (position in 0 until currentAdapter.count) (currentAdapter.getItem(position) as? Row.Music)?.track?.id else null
-        return TrackListPosition(position, child.top, id)
+        val adapterIndex = position - list.headerViewsCount
+        val id = if (adapterIndex in 0 until currentAdapter.count) (currentAdapter.getItem(adapterIndex) as? Row.Music)?.track?.id else null
+        return TrackListPosition(position, child.top - list.paddingTop, id)
     }
 
     private fun saveTrackPage() {
@@ -4077,13 +4084,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
             restorePosition = null
             pageHasRows = true
         }
+        val headers = list.headerViewsCount
         if (position != null && newRows.isNotEmpty()) {
-            val anchor = position.index.coerceIn(newRows.indices)
-            val id = position.trackId
-            val target = if (id == null || (newRows[anchor] as? Row.Music)?.track?.id == id) anchor
-            else newRows.indices.asSequence().filter { (newRows[it] as? Row.Music)?.track?.id == id }
-                .minByOrNull { kotlin.math.abs(it - anchor) } ?: anchor
-            list.setSelectionFromTop(target, position.offset)
+            if (position.index < headers) {
+                list.setSelectionFromTop(position.index, position.offset)
+            } else {
+                val anchor = (position.index - headers).coerceIn(newRows.indices)
+                val id = position.trackId
+                val target = if (id == null || (newRows[anchor] as? Row.Music)?.track?.id == id) anchor
+                else newRows.indices.asSequence().filter { (newRows[it] as? Row.Music)?.track?.id == id }
+                    .minByOrNull { kotlin.math.abs(it - anchor) } ?: anchor
+                list.setSelectionFromTop(target + headers, position.offset)
+            }
         } else list.setSelection(0)
         if (route.screen == Screen.HOME) list.post { syncHomeWaveBackdrop() }
         if (selecting) updateSelectionBar()
