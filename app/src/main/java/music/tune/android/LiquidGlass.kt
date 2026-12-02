@@ -5,10 +5,8 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
@@ -18,142 +16,12 @@ import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import androidx.core.graphics.ColorUtils
-import com.example.liquidglass.GlassMaterial
-import com.example.liquidglass.LiquidGlassView
 import kotlin.math.abs
-
-internal enum class GlassKind {
-    DOCK_BAR,
-    MINI_PLAYER,
-    PILL_BUTTON,
-    CIRCLE_BUTTON,
-    SEARCH_PILL,
-    TOAST,
-}
-
-internal fun LiquidGlassView.applyTuneGlass(
-    ui: TuneUi,
-    kind: GlassKind,
-    backdrop: View? = null,
-    dynamic: Boolean = false,
-    tintColor: Int? = null,
-    tintAlpha: Float = 0f,
-    darkOverride: Boolean? = null,
-) {
-    val light = !(darkOverride ?: !ui.palette.light)
-    val density = resources.displayMetrics.density
-    fun dpF(v: Float) = v * density
-
-    if (backdrop != null) backdropSource = backdrop
-    enableDynamicBackground = dynamic
-    enableSensorHighlight = false
-    adaptiveLensScale = true
-    enableEdgeHighlight = true
-    enableShadow = false
-    collectFrameStats = false
-    enableAdaptiveTint = false
-    overLight = light
-
-    when (kind) {
-        GlassKind.DOCK_BAR -> {
-            cornerRadius = 999f
-            material = GlassMaterial.CLEAR
-            refractionHeight = dpF(48f)
-            bevelWidth = dpF(20f)
-            refractionFalloff = 1.6f
-            dispersionStrength = 0.16f
-            blurAmount = 0.022f
-            saturation = 150f
-            enablePressEffect = false
-            setGlassTint(if (light) Color.WHITE else 0xff121212.toInt(), if (light) 0.22f else 0.18f)
-        }
-        GlassKind.MINI_PLAYER -> {
-            cornerRadius = dpF(22f)
-            material = GlassMaterial.CLEAR
-            refractionHeight = dpF(48f)
-            bevelWidth = dpF(20f)
-            refractionFalloff = 1.6f
-            dispersionStrength = 0.16f
-            blurAmount = 0.026f
-            saturation = 155f
-            enablePressEffect = false
-            setGlassTint(0xff161616.toInt(), 0.30f)
-        }
-        GlassKind.PILL_BUTTON -> {
-            cornerRadius = 999f
-            material = GlassMaterial.CLEAR
-            refractionHeight = dpF(44f)
-            bevelWidth = dpF(18f)
-            refractionFalloff = 1.6f
-            dispersionStrength = 0.18f
-            blurAmount = 0.016f
-            saturation = 150f
-            enablePressEffect = true
-            pressScale = 0.95f
-            setGlassTint(if (light) Color.WHITE else 0xff181818.toInt(), if (light) 0.18f else 0.12f)
-        }
-        GlassKind.CIRCLE_BUTTON -> {
-            cornerRadius = 999f
-            material = GlassMaterial.CLEAR
-            refractionHeight = dpF(38f)
-            bevelWidth = dpF(16f)
-            refractionFalloff = 1.5f
-            dispersionStrength = 0.20f
-            blurAmount = 0.012f
-            saturation = 155f
-            enablePressEffect = true
-            pressScale = 0.92f
-            setGlassTint(if (light) Color.WHITE else 0xff181818.toInt(), if (light) 0.18f else 0.10f)
-        }
-        GlassKind.SEARCH_PILL -> {
-            cornerRadius = 999f
-            material = GlassMaterial.CLEAR
-            refractionHeight = dpF(44f)
-            bevelWidth = dpF(18f)
-            refractionFalloff = 1.6f
-            dispersionStrength = 0.16f
-            blurAmount = 0.024f
-            saturation = 145f
-            enablePressEffect = false
-            setGlassTint(if (light) Color.WHITE else 0xff161616.toInt(), if (light) 0.28f else 0.22f)
-        }
-        GlassKind.TOAST -> {
-            cornerRadius = 999f
-            material = GlassMaterial.REGULAR
-            refractionHeight = dpF(40f)
-            bevelWidth = dpF(16f)
-            refractionFalloff = 1.6f
-            dispersionStrength = 0.16f
-            blurAmount = 0.026f
-            saturation = 145f
-            enablePressEffect = false
-            isClickable = false
-            isFocusable = false
-            setGlassTint(if (light) Color.WHITE else 0xff181818.toInt(), if (light) 0.40f else 0.34f)
-        }
-    }
-
-    if (tintColor != null && tintAlpha > 0f) {
-        setGlassTint(tintColor, tintAlpha)
-    }
-}
-
-internal fun TuneUi.glassContainer(
-    kind: GlassKind,
-    backdrop: View? = null,
-    dynamic: Boolean = false,
-    tintColor: Int? = null,
-    tintAlpha: Float = 0f,
-    darkOverride: Boolean? = null,
-): LiquidGlassView = LiquidGlassView(context).apply {
-    applyTuneGlass(this@glassContainer, kind, backdrop, dynamic, tintColor, tintAlpha, darkOverride)
-}
 
 internal class TuneGlassTabBar(
     context: Context,
-    private val light: Boolean,
-) : LiquidGlassView(context) {
+    private val ui: TuneUi,
+) : FrameLayout(context) {
 
     private class Holder(
         val root: LinearLayout,
@@ -161,7 +29,7 @@ internal class TuneGlassTabBar(
         val label: TextView,
     )
 
-    var selectedTintColor: Int = if (light) 0xffb88000.toInt() else 0xfffacc15.toInt()
+    var selectedTintColor: Int = ui.palette.accentText
         set(value) {
             if (field != value) {
                 field = value
@@ -177,19 +45,16 @@ internal class TuneGlassTabBar(
         get() = selected
         set(value) = selectTab(value, animate = true, notify = true)
 
-    private val density = resources.displayMetrics.density
-    private fun dp(v: Int): Int = (v * density + .5f).toInt()
-    private fun dpF(v: Float): Float = v * density
-
-    private val barPaddingPx = dp(4)
+    private val light = ui.palette.light
+    private val barPaddingPx = ui.dp(4)
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val overshoot = OvershootInterpolator(0.9f)
 
-    private val restPill = View(context).apply {
+    private val indicator = View(context).apply {
         background = GradientDrawable().apply {
             cornerRadius = 999f
-            setColor(if (light) 0x16000000 else 0x24ffffff)
-            setStroke(dp(1).coerceAtLeast(1), if (light) 0x18000000 else 0x24ffffff)
+            setColor(if (light) 0x18000000 else 0x28ffffff)
+            setStroke(ui.dp(1).coerceAtLeast(1), if (light) 0x1c000000 else 0x2effffff)
         }
         visibility = GONE
     }
@@ -199,50 +64,19 @@ internal class TuneGlassTabBar(
         setPadding(barPaddingPx, barPaddingPx, barPaddingPx, barPaddingPx)
     }
 
-    private val dragLens: LiquidGlassView? = if (Build.VERSION.SDK_INT >= 33) {
-        LiquidGlassView(context).apply {
-            enablePressEffect = false
-            enableBackdropBlur = false
-            enableDynamicBackground = false
-            enableSensorHighlight = false
-            enableAdaptiveTint = false
-            adaptiveLensScale = false
-            enableEdgeHighlight = true
-            enableShadow = false
-            collectFrameStats = false
-            overLight = light
-            material = GlassMaterial.CLEAR
-            cornerRadius = 999f
-            refractionHeight = dpF(14f)
-            bevelWidth = dpF(10f)
-            refractionFalloff = 2.2f
-            dispersionStrength = 0.14f
-            saturation = 135f
-            setGlassTint(Color.WHITE, if (light) 0.10f else 0.06f)
-            backdropSource = this@TuneGlassTabBar
-            visibility = GONE
-        }
-    } else null
-
     private val holders = mutableListOf<Holder>()
-    private val lensRect = RectF()
-    private var currentLensRect = RectF()
     private var downX = 0f
     private var downTab = -1
     private var dragging = false
     private var settleAnimator: ValueAnimator? = null
 
     init {
+        background = ui.glassSurface(29, panel = true)
         clipChildren = false
         clipToPadding = false
         setPadding(0, 0, 0, 0)
-        enablePressEffect = false
-
-        addView(restPill, LayoutParams(0, 0, Gravity.TOP or Gravity.START))
+        addView(indicator, LayoutParams(0, 0, Gravity.TOP or Gravity.START))
         addView(tabsRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        dragLens?.let {
-            addView(it, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        }
     }
 
     fun setTabs(items: List<Pair<String, Symbol>>) {
@@ -263,9 +97,9 @@ internal class TuneGlassTabBar(
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 contentDescription = title
-                setPadding(dp(2), dp(7), dp(2), dp(7))
-                addView(icon, LinearLayout.LayoutParams(dp(24), dp(24)))
-                addView(View(context), LinearLayout.LayoutParams(1, dp(2)))
+                setPadding(ui.dp(2), ui.dp(7), ui.dp(2), ui.dp(7))
+                addView(icon, LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)))
+                addView(View(context), LinearLayout.LayoutParams(1, ui.dp(2)))
                 addView(label, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
             }
             holders += Holder(column, icon, label)
@@ -273,7 +107,7 @@ internal class TuneGlassTabBar(
         }
         selected = 0
         updateTabStyles()
-        restPill.visibility = if (holders.isEmpty()) GONE else VISIBLE
+        indicator.visibility = if (holders.isEmpty()) GONE else VISIBLE
         requestLayout()
     }
 
@@ -291,13 +125,12 @@ internal class TuneGlassTabBar(
             holder.label.setTextColor(color)
             holder.root.isSelected = active
         }
-        if (dragLens?.visibility == VISIBLE) dragLens.invalidate()
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
         if (!dragging && settleAnimator?.isRunning != true) {
-            syncRestPill()
+            syncIndicator()
         }
     }
 
@@ -307,32 +140,27 @@ internal class TuneGlassTabBar(
         super.onDetachedFromWindow()
     }
 
-    private fun tabRect(index: Int, out: RectF): Boolean {
-        val tab = holders.getOrNull(index)?.root ?: return false
-        if (tab.width <= 0 || tab.height <= 0) return false
-        val l = (tabsRow.left + tab.left).toFloat()
-        val t = (tabsRow.top + tab.top).toFloat()
-        out.set(l, t, l + tab.width, t + tab.height)
-        return true
+    private fun tabLeft(index: Int): Float? {
+        val tab = holders.getOrNull(index)?.root ?: return null
+        if (tab.width <= 0 || tab.height <= 0) return null
+        return (tabsRow.left + tab.left).toFloat()
     }
 
-    private fun syncRestPill() {
-        if (!tabRect(selected, lensRect)) {
-            restPill.visibility = GONE
+    private fun syncIndicator() {
+        val tab = holders.getOrNull(selected)?.root
+        if (tab == null || tab.width <= 0 || tab.height <= 0) {
+            indicator.visibility = GONE
             return
         }
-        val w = lensRect.width().toInt().coerceAtLeast(1)
-        val h = lensRect.height().toInt().coerceAtLeast(1)
-        val lp = restPill.layoutParams as LayoutParams
-        if (lp.width != w || lp.height != h) {
-            lp.width = w
-            lp.height = h
-            restPill.layoutParams = lp
+        val lp = indicator.layoutParams as LayoutParams
+        if (lp.width != tab.width || lp.height != tab.height) {
+            lp.width = tab.width
+            lp.height = tab.height
+            indicator.layoutParams = lp
         }
-        restPill.translationX = lensRect.left
-        restPill.translationY = lensRect.top
-        restPill.alpha = 1f
-        restPill.visibility = VISIBLE
+        indicator.translationX = (tabsRow.left + tab.left).toFloat()
+        indicator.translationY = (tabsRow.top + tab.top).toFloat()
+        indicator.visibility = VISIBLE
     }
 
     private fun selectTab(index: Int, animate: Boolean, notify: Boolean) {
@@ -342,116 +170,48 @@ internal class TuneGlassTabBar(
         selected = clamped
         if (changed) updateTabStyles()
         if (animate && width > 0 && height > 0) {
-            animateToTab(clamped)
+            animateIndicatorTo(clamped)
         } else {
             settleAnimator?.cancel()
-            hideDragLens()
-            syncRestPill()
+            syncIndicator()
         }
         if (changed && notify) onTabSelected?.invoke(clamped)
     }
 
-    private fun showDragLens(rect: RectF) {
-        val lens = dragLens ?: return
-        currentLensRect.set(rect)
-        restPill.alpha = 0f
-        lens.alpha = 1f
-        if (lens.visibility != VISIBLE) lens.visibility = VISIBLE
-        lens.setPrimaryShape(currentLensRect, 999f)
-        lens.invalidate()
-    }
+    private fun animateIndicatorTo(index: Int) {
+        val tab = holders.getOrNull(index)?.root ?: return
+        if (tab.width <= 0 || tab.height <= 0) return
+        val lp = indicator.layoutParams as LayoutParams
+        if (lp.width != tab.width || lp.height != tab.height) {
+            lp.width = tab.width
+            lp.height = tab.height
+            indicator.layoutParams = lp
+        }
+        indicator.visibility = VISIBLE
+        indicator.translationY = (tabsRow.top + tab.top).toFloat()
 
-    private fun hideDragLens() {
-        val lens = dragLens ?: return
-        lens.setPrimaryShape(null)
-        lens.visibility = GONE
-        lens.alpha = 1f
-    }
-
-    private fun animateToTab(index: Int) {
-        val target = RectF()
-        if (!tabRect(index, target)) return
+        val startX = indicator.translationX
+        val targetX = (tabsRow.left + tab.left).toFloat()
+        val dist = targetX - startX
+        if (abs(dist) < 0.5f) {
+            syncIndicator()
+            return
+        }
         settleAnimator?.cancel()
-
-        val lens = dragLens
-        if (lens == null) {
-            val startX = restPill.translationX
-            val dist = target.left - startX
-            if (abs(dist) < 0.5f) {
-                syncRestPill()
-                return
-            }
-            restPill.visibility = VISIBLE
-            restPill.alpha = 1f
-            settleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 260
-                interpolator = overshoot
-                addUpdateListener { anim ->
-                    val f = anim.animatedValue as Float
-                    val maxX = (width - restPill.width - barPaddingPx).toFloat().coerceAtLeast(barPaddingPx.toFloat())
-                    restPill.translationX = (startX + dist * f).coerceIn(barPaddingPx.toFloat(), maxX)
-                }
-                addListener(object : AnimatorListenerAdapter() {
-                    private var canceled = false
-                    override fun onAnimationCancel(animation: Animator) { canceled = true }
-                    override fun onAnimationEnd(animation: Animator) {
-                        if (!canceled) syncRestPill()
-                    }
-                })
-                start()
-            }
-            return
-        }
-
-        val start = if (lens.visibility == VISIBLE && currentLensRect.width() > 0f) {
-            RectF(currentLensRect)
-        } else {
-            RectF(
-                restPill.translationX,
-                restPill.translationY,
-                restPill.translationX + restPill.width.coerceAtLeast(target.width().toInt()),
-                restPill.translationY + restPill.height.coerceAtLeast(target.height().toInt()),
-            )
-        }
-        if (abs(start.left - target.left) < 0.5f && abs(start.width() - target.width()) < 0.5f &&
-            abs(start.top - target.top) < 0.5f && abs(start.bottom - target.bottom) < 0.5f
-        ) {
-            hideDragLens()
-            syncRestPill()
-            return
-        }
-
-        showDragLens(start)
-        val inset = dpF(1.5f)
-        val maxRight = (width - inset).coerceAtLeast(inset + 1f)
-        val animRect = RectF()
+        val minX = barPaddingPx.toFloat()
+        val maxX = (width - barPaddingPx - tab.width).toFloat().coerceAtLeast(minX)
         settleAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 280
+            duration = 250
             interpolator = overshoot
             addUpdateListener { anim ->
                 val f = anim.animatedValue as Float
-                val l = start.left + (target.left - start.left) * f
-                val r = start.right + (target.right - start.right) * f
-                val t = start.top + (target.top - start.top) * f
-                val b = start.bottom + (target.bottom - start.bottom) * f
-                val w = (r - l).coerceAtLeast(1f)
-                val clampedL = l.coerceIn(inset, (maxRight - w).coerceAtLeast(inset))
-                animRect.set(
-                    clampedL,
-                    t.coerceAtLeast(inset),
-                    (clampedL + w).coerceAtMost(maxRight),
-                    b.coerceAtMost((height - inset).coerceAtLeast(inset + 1f)),
-                )
-                showDragLens(animRect)
+                indicator.translationX = (startX + dist * f).coerceIn(minX, maxX)
             }
             addListener(object : AnimatorListenerAdapter() {
                 private var canceled = false
                 override fun onAnimationCancel(animation: Animator) { canceled = true }
                 override fun onAnimationEnd(animation: Animator) {
-                    if (!canceled) {
-                        syncRestPill()
-                        hideDragLens()
-                    }
+                    if (!canceled) syncIndicator()
                 }
             })
             start()
@@ -470,24 +230,19 @@ internal class TuneGlassTabBar(
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if (!dragging && abs(event.x - downX) > touchSlop && dragLens != null) {
+                if (!dragging && abs(event.x - downX) > touchSlop) {
                     dragging = true
                     settleAnimator?.cancel()
-                    dragLensAt(event.x)
-                } else if (dragging) {
-                    dragLensAt(event.x)
                 }
+                if (dragging) dragIndicatorTo(event.x)
                 return true
             }
             MotionEvent.ACTION_UP -> {
                 if (dragging) {
                     dragging = false
                     val nearest = nearestTabIndex()
-                    if (nearest == selected) {
-                        animateToTab(nearest)
-                    } else {
-                        selectTab(nearest, animate = true, notify = true)
-                    }
+                    if (nearest == selected) animateIndicatorTo(nearest)
+                    else selectTab(nearest, animate = true, notify = true)
                 } else {
                     val hit = tabIndexAt(event.x)
                     if (hit == selected) {
@@ -502,29 +257,24 @@ internal class TuneGlassTabBar(
             MotionEvent.ACTION_CANCEL -> {
                 dragging = false
                 downTab = -1
-                animateToTab(selected)
+                animateIndicatorTo(selected)
                 return true
             }
         }
         return super.onTouchEvent(event)
     }
 
-    private fun dragLensAt(x: Float) {
-        val base = RectF()
-        if (!tabRect(selected, base)) return
-        val inset = dpF(1.5f)
-        val stretchW = base.width() + dpF(6f)
-        val halfW = stretchW / 2f
-        val minL = inset
-        val maxL = (width - inset - stretchW).coerceAtLeast(minL)
-        val l = (x - halfW).coerceIn(minL, maxL)
-        val t = inset
-        val b = (height - inset).coerceAtLeast(t + 1f)
-        showDragLens(RectF(l, t, l + stretchW, b))
+    private fun dragIndicatorTo(x: Float) {
+        val w = indicator.width.toFloat()
+        if (w <= 0f || width <= 0) return
+        val minX = barPaddingPx.toFloat()
+        val maxX = (width - barPaddingPx - w).coerceAtLeast(minX)
+        indicator.visibility = VISIBLE
+        indicator.translationX = (x - w / 2f).coerceIn(minX, maxX)
     }
 
     private fun nearestTabIndex(): Int {
-        val centerX = currentLensRect.centerX()
+        val centerX = indicator.translationX + indicator.width / 2f
         var best = selected
         var bestDist = Float.MAX_VALUE
         holders.forEachIndexed { index, holder ->

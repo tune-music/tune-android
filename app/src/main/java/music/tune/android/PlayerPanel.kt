@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -33,7 +34,6 @@ import android.widget.SeekBar
 import android.widget.TextView
 import androidx.media3.common.Player
 import androidx.media3.session.SessionCommand
-import com.example.liquidglass.LiquidGlassView
 import androidx.core.animation.doOnEnd
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.Insets
@@ -155,39 +155,11 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private var recenterLyrics = false
     private var queueAdapter: BaseAdapter? = null
     private var currentId: String? = null
-    internal val backdropLayer = View(activity).apply { background = backdrop }
-    private val playerGlassViews = mutableListOf<LiquidGlassView>()
-
-    private fun glassCircleButton(symbol: Symbol, label: String, click: () -> Unit): View {
-        val icon = ui.icon(symbol, label, click = click).apply { iconSize = 18 }
-        if (!activity.liquidGlass) {
-            icon.background = ui.touch(0x32ffffff, 30)
-            return icon
-        }
-        icon.background = null
-        icon.setOnClickListener(null)
-        icon.isClickable = false
-        icon.isFocusable = false
-        return ui.glassContainer(
-            GlassKind.CIRCLE_BUTTON,
-            backdrop = backdropLayer,
-            tintColor = Color.WHITE,
-            tintAlpha = .08f,
-            darkOverride = true,
-        ).apply {
-            playerGlassViews += this
-            contentDescription = label
-            tooltipText = label
-            isFocusable = true
-            setOnClickListener { click() }
-            addView(icon, FrameLayout.LayoutParams(-1, -1))
-        }
-    }
 
     private val toolbar = ui.row().apply {
         clipChildren = false
         clipToPadding = false
-        addView(glassCircleButton(Symbol.DOWN, "Свернуть плеер") { activity.closePlayer(animate = true) },
+        addView(ui.glassCircleIcon(Symbol.DOWN, "Свернуть плеер", sizeDp = 44, iconDp = 18) { activity.closePlayer(animate = true) },
             LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
         addView(ui.column().apply {
             gravity = Gravity.CENTER
@@ -195,7 +167,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
             addView(ui.space(3))
             addView(source)
         }, ui.weight())
-        addView(glassCircleButton(Symbol.MORE, "Ещё") { showTrackActions() },
+        addView(ui.glassCircleIcon(Symbol.MORE, "Ещё", sizeDp = 44, iconDp = 18) { showTrackActions() },
             LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
     }
 
@@ -257,30 +229,13 @@ internal class PlayerPanel(private val activity: MainActivity) {
             addView(repeat)
         }, ui.full(90))
         controls.addView(ui.space(11))
-        val bottomActions = ui.row().apply {
+        controls.addView(ui.row().apply {
             listOf<View>(lyricButton, ui.icon(Symbol.OUTPUT, "Устройство вывода", click = ::output),
                 soundButton, sleepButton, downloadSlot, ui.icon(Symbol.QUEUE, "Очередь", click = ::showQueue)).forEach { item ->
                 (item as? IconView)?.iconSize = 21
                 addView(item, LinearLayout.LayoutParams(0, ui.dp(44), 1f))
             }
-        }
-        if (activity.liquidGlass) {
-            val dock = ui.glassContainer(
-                GlassKind.PILL_BUTTON,
-                backdrop = backdropLayer,
-                tintColor = Color.WHITE,
-                tintAlpha = .06f,
-                darkOverride = true,
-            ).apply {
-                enablePressEffect = false
-                setPadding(ui.dp(6), 0, ui.dp(6), 0)
-                playerGlassViews += this
-                addView(bottomActions, FrameLayout.LayoutParams(-1, ui.dp(44), Gravity.CENTER_VERTICAL))
-            }
-            controls.addView(dock, ui.full(50))
-        } else {
-            controls.addView(bottomActions, ui.full(44))
-        }
+        }, ui.full(44))
         body.addView(controls, ui.full())
         addView(body, ViewGroup.LayoutParams(-1, -2))
     }
@@ -295,8 +250,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
     }
 
     val view: FrameLayout = PlayerSurface().apply {
+        background = backdrop
         isClickable = true
-        addView(backdropLayer, FrameLayout.LayoutParams(-1, -1))
         addView(container, FrameLayout.LayoutParams(-1, -1))
     }
 
@@ -310,8 +265,6 @@ internal class PlayerPanel(private val activity: MainActivity) {
         if (!ValueAnimator.areAnimatorsEnabled() || !view.isAttachedToWindow) {
             topTone = target
             backdrop.setColors(target, 0xff0d0d0d.toInt())
-            backdropLayer.invalidate()
-            playerGlassViews.forEach { it.invalidate() }
             return
         }
         val start = topTone
@@ -320,8 +273,6 @@ internal class PlayerPanel(private val activity: MainActivity) {
             addUpdateListener {
                 topTone = it.animatedValue as Int
                 backdrop.setColors(topTone, 0xff0d0d0d.toInt())
-                backdropLayer.invalidate()
-                playerGlassViews.forEach { glass -> glass.invalidate() }
             }
             start()
         }
@@ -431,9 +382,6 @@ internal class PlayerPanel(private val activity: MainActivity) {
         updateStatusIcons()
         queueAdapter?.notifyDataSetChanged()
         progress()
-        if (playerGlassViews.isNotEmpty()) {
-            view.post { playerGlassViews.forEach { it.invalidate() } }
-        }
     }
 
     fun updateDownload() {
@@ -993,17 +941,19 @@ internal class PlayerPanel(private val activity: MainActivity) {
         }
     }
 
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun showQueue() {
         val player = player ?: return
         dialog?.dismiss()
         val body = ui.column()
-        val list = ListView(activity).apply {
+        val list = PlaylistTrackList(activity, ui, headerOffset = 0).apply {
             divider = null
             selector = ColorDrawable(Color.TRANSPARENT)
             overScrollMode = View.OVER_SCROLL_NEVER
         }
         var editing = false
         var syncQueueActions: () -> Unit = {}
+        val slop = ViewConfiguration.get(activity).scaledTouchSlop
         lateinit var adapter: BaseAdapter
         adapter = object : BaseAdapter() {
             override fun notifyDataSetChanged() {
@@ -1018,7 +968,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
                 val current = position == player.currentMediaItemIndex
                 val row = ui.row().apply {
                     minimumHeight = ui.dp(58)
-                    setPadding(ui.dp(16), 0, ui.dp(if (editing) 8 else 14), 0)
+                    setPadding(ui.dp(16), 0, ui.dp(if (editing) 10 else 14), 0)
                     background = ui.touch()
                     addView(ui.art(track.cover, 100, corner = 8), LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)))
                     addView(ui.column().apply {
@@ -1030,25 +980,13 @@ internal class PlayerPanel(private val activity: MainActivity) {
                         addView(ui.space(3)); addView(ui.line(track.artistText, 14, Palette.muted))
                     }, ui.weight())
                     if (editing) {
-                        if (position > 0) addView(ui.icon(Symbol.ARROW_UP, "Переместить выше", Palette.muted) {
-                            if (position in 1 until player.mediaItemCount) {
-                                player.moveMediaItem(position, position - 1)
-                                adapter.notifyDataSetChanged()
-                            }
-                        }.apply { iconSize = 16 }, LinearLayout.LayoutParams(ui.dp(34), ui.dp(40)))
-                        if (position < player.mediaItemCount - 1) addView(ui.icon(Symbol.ARROW_DOWN, "Переместить ниже", Palette.muted) {
-                            if (position in 0 until player.mediaItemCount - 1) {
-                                player.moveMediaItem(position, position + 1)
-                                adapter.notifyDataSetChanged()
-                            }
-                        }.apply { iconSize = 16 }, LinearLayout.LayoutParams(ui.dp(34), ui.dp(40)))
                         if (!current) addView(ui.icon(Symbol.MINUS_CIRCLE, "Убрать из очереди", 0xffff6a65.toInt()) {
                             if (position in 0 until player.mediaItemCount && position != player.currentMediaItemIndex) {
                                 player.removeMediaItem(position)
                                 adapter.notifyDataSetChanged()
                             }
-                        }.apply { iconSize = 18 }, LinearLayout.LayoutParams(ui.dp(36), ui.dp(40)))
-                        else addView(View(activity), LinearLayout.LayoutParams(ui.dp(36), ui.dp(40)))
+                        }.apply { iconSize = 18 }, LinearLayout.LayoutParams(ui.dp(38), ui.dp(42)))
+                        else addView(View(activity), LinearLayout.LayoutParams(ui.dp(38), ui.dp(42)))
                     } else {
                         if (current) addView(PlayingBars(activity, Palette.accent).apply {
                             running = player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
@@ -1057,6 +995,47 @@ internal class PlayerPanel(private val activity: MainActivity) {
                         setOnClickListener { player.seekToDefaultPosition(position); player.play() }
                         setOnLongClickListener { queueMenu(position); true }
                     }
+                }
+                if (editing) {
+                    val dragHandle = IconView(activity, Symbol.REORDER, Palette.muted).apply {
+                        iconSize = 20
+                        contentDescription = "Переместить «${track.title}»"
+                        var startY = 0f
+                        var moved = false
+                        setOnTouchListener { handle, event ->
+                            when (event.actionMasked) {
+                                MotionEvent.ACTION_DOWN -> {
+                                    startY = event.rawY
+                                    moved = false
+                                    handle.parent.requestDisallowInterceptTouchEvent(true)
+                                    handle.isPressed = true
+                                }
+                                MotionEvent.ACTION_MOVE -> if (!moved && kotlin.math.abs(event.rawY - startY) > slop) {
+                                    moved = true
+                                    handle.isPressed = false
+                                    val last = (player.mediaItemCount - 1).coerceAtLeast(0)
+                                    if (list.lift(row, event.rawX, position, last) { from, to ->
+                                            if (from in 0 until player.mediaItemCount &&
+                                                to in 0 until player.mediaItemCount && from != to
+                                            ) {
+                                                player.moveMediaItem(from, to)
+                                                adapter.notifyDataSetChanged()
+                                            }
+                                        }
+                                    ) {
+                                        handle.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    }
+                                    handle.parent.requestDisallowInterceptTouchEvent(false)
+                                }
+                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                    handle.isPressed = false
+                                    handle.parent.requestDisallowInterceptTouchEvent(false)
+                                }
+                            }
+                            true
+                        }
+                    }
+                    row.addView(dragHandle, LinearLayout.LayoutParams(ui.dp(40), ui.dp(44)))
                 }
                 if (position < player.currentMediaItemIndex) row.alpha = .5f
                 if (position != player.currentMediaItemIndex + 1) return row
@@ -1075,30 +1054,36 @@ internal class PlayerPanel(private val activity: MainActivity) {
         val height = minOf(380, activity.resources.configuration.screenHeightDp - 200).coerceAtLeast(140)
         val sheet = activity.bottomSheet(body, dark = true)
         val queueTitle = QueueItems.context(player.currentMediaItem).name.ifBlank { "Очередь" }
-        val editButton = ui.line("Изменить", 15, Palette.text, bold = true).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(ui.dp(16), 0, ui.dp(12), 0)
-            background = ui.touch()
+        val editButton = ui.line("Изменить", 14, Palette.text, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(ui.dp(14), 0, ui.dp(14), 0)
+            background = ui.glassTouch(18)
             isFocusable = true
             pressFeedback(.94f)
             setOnClickListener {
                 editing = !editing
+                if (!editing) list.clearDrag()
                 text = if (editing) "Готово" else "Изменить"
-                setTextColor(if (editing) Palette.accent else Palette.text)
+                setTextColor(if (editing) Color.BLACK else Palette.text)
+                background = if (editing) ui.touch(Palette.accent, 18) else ui.glassTouch(18)
                 adapter.notifyDataSetChanged()
             }
         }
         body.addView(FrameLayout(activity).apply {
             addView(ui.line(queueTitle, 17, bold = true).apply { gravity = Gravity.CENTER },
-                FrameLayout.LayoutParams(-1, -1).apply { marginStart = ui.dp(92); marginEnd = ui.dp(92) })
-            addView(editButton, FrameLayout.LayoutParams(-2, -1, Gravity.START))
-            addView(ui.icon(Symbol.CLOSE, "Закрыть") { sheet.dismiss() },
-                FrameLayout.LayoutParams(ui.dp(48), -1, Gravity.END).apply { marginEnd = ui.dp(4) })
+                FrameLayout.LayoutParams(-1, -1).apply { marginStart = ui.dp(106); marginEnd = ui.dp(60) })
+            addView(editButton, FrameLayout.LayoutParams(-2, ui.dp(36), Gravity.START or Gravity.CENTER_VERTICAL).apply {
+                marginStart = ui.dp(12)
+            })
+            addView(ui.glassCircleIcon(Symbol.CLOSE, "Закрыть", sizeDp = 36, iconDp = 15) { sheet.dismiss() },
+                FrameLayout.LayoutParams(ui.dp(36), ui.dp(36), Gravity.END or Gravity.CENTER_VERTICAL).apply {
+                    marginEnd = ui.dp(12)
+                })
         }, ui.full(52))
         body.addView(list, ui.full(height))
         fun queuePill(symbol: Symbol, title: String, click: () -> Unit) = ui.row().apply {
             gravity = Gravity.CENTER
-            background = ui.touch(Palette.lifted, 23)
+            background = ui.glassTouch(23)
             pressFeedback(.95f)
             isFocusable = true
             addView(IconView(activity, symbol, Palette.text).apply { iconSize = 18 },
@@ -1142,6 +1127,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         dialog = sheet
         list.setSelectionFromTop(player.currentMediaItemIndex.coerceAtLeast(0), (ui.dp(height) / 2 - ui.dp(29)).coerceAtLeast(0))
         sheet.setOnDismissListener {
+            list.clearDrag()
             queueAdapter = null
             if (dialog == sheet) dialog = null
         }
