@@ -127,14 +127,19 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
     @Volatile private var forceFile: String? = null
     @Volatile private var activeTrackId: String? = null
+    private lateinit var musicHaptics: MusicHaptics
 
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when {
             key == "equalizer" || key == "eqEnabled" || key == "preamp" || key == "reverb" ||
                 key == "eightD" || key == "eightDMode" || key == "eightDPeriod" ||
                 key == "eightDSmoothness" || key == "eightDDepth" || key == "eightDSensitivity" ||
-                key?.startsWith("eqStep:") == true || key?.startsWith("eqBand:") == true ->
-                effects = SoundSettings.tuning(store.preferences)
+                key == "haptics" || key == "hapticsMode" || key == "hapticsIntensity" || key == "hapticsSensitivity" ||
+                key?.startsWith("eqStep:") == true || key?.startsWith("eqBand:") == true -> {
+                val updated = SoundSettings.tuning(store.preferences)
+                effects = updated
+                musicHaptics.update(updated)
+            }
             key == "normalize" -> volume(QueueItems.track(player.currentMediaItem))
             key == "pitchWithSpeed" || key == "speed" -> speed()
             key == "crossfade" -> crossfade?.settingsChanged()
@@ -145,6 +150,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     override fun onCreate() {
         super.onCreate()
         effects = SoundSettings.tuning(store.preferences)
+        musicHaptics = MusicHaptics(this).apply { update(effects) }
         val http = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
         val upstream = DefaultDataSource.Factory(this, http)
         val resolving = ResolvingDataSource.Factory(upstream) { spec ->
@@ -152,7 +158,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 ?: throw MusicError("Не удалось открыть трек")
             spec.withUri(store.files.resolve(uid, track, track == forceFile))
         }
-        player = ExoPlayer.Builder(this, soundRenderers()).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
+        player = ExoPlayer.Builder(this, soundRenderers(enableHaptics = true)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true)
@@ -163,7 +169,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 it.addListener(this)
             }
         crossfade = Crossfade(player, scope, create = {
-            ExoPlayer.Builder(this, soundRenderers()).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
+            ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), false)
                 .build()
         }, setting = { store.preferences.getInt("crossfade", -1) }, gain = ::baseVolume,
@@ -478,12 +484,14 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         if (reason == Player.DISCONTINUITY_REASON_SEEK) {
             listen?.seek = true
             listen?.position = new.positionMs
+            musicHaptics.flush()
         }
         savePosition()
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         activeTrackId = player.currentMediaItem?.mediaId
+        musicHaptics.setPlaying(isPlaying)
         NowPlayingWidget.update(this, QueueItems.track(player.currentMediaItem), isPlaying)
         if (isPlaying) beginListen()
         else {
@@ -561,14 +569,18 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     override fun onPlaybackParametersChanged(parameters: androidx.media3.common.PlaybackParameters) {
         store.preferences.edit().putFloat("speed", parameters.speed).apply()
     }
-    private fun soundRenderers() = object : DefaultRenderersFactory(this) {
+    private fun soundRenderers(enableHaptics: Boolean = true) = object : DefaultRenderersFactory(this) {
         override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
             DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(false)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(arrayOf(
                     AudioProfileProcessor(store.audioProfiles, store.scope) { activeTrackId },
-                    SoundProcessor { effects },
+                    SoundProcessor(
+                        tuning = { effects },
+                        hapticsSink = if (enableHaptics) musicHaptics::onFrame else null,
+                        onHapticsFlush = if (enableHaptics) musicHaptics::flush else null,
+                    ),
                 ))
                 .build()
     }
@@ -731,6 +743,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         optional { connectivity.unregisterNetworkCallback(networkCallback) }
         store.setSleepState(SleepState())
         crossfade?.release()
+        musicHaptics.release()
         scope.cancel()
         player.removeListener(this)
         session?.release()
