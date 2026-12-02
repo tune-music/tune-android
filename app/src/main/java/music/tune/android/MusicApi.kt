@@ -1051,26 +1051,47 @@ internal class MusicApi(
 
     fun startWave(seeds: List<String>): Wave {
         val resolved = versions.resolveWaveSeeds(seeds)
-        fun fetch(asked: List<String>): Wave {
-            val value = json("rotor/session/new", JSONObject().put("seeds", JSONArray(asked))
-                .put("includeTracksInResponse", true).put("allowExplicit", true)).objectValue()
+        fun fetch(asked: List<String>, includeQueue: Boolean): Wave {
+            val payload = JSONObject()
+                .put("seeds", JSONArray(asked))
+                .put("includeTracksInResponse", true)
+                .put("allowExplicit", true)
+            if (resolved.synthetic) {
+                payload.put("interactive", true)
+                if (includeQueue) {
+                    val recent = recentSyntheticWaveQueue()
+                    if (recent.isNotEmpty()) payload.put("queue", JSONArray(recent))
+                }
+            }
+            val value = json("rotor/session/new", payload).objectValue()
             val session = value.text("radioSessionId") ?: throw MusicError("Не удалось запустить волну")
             return Wave(session, sequence(value))
         }
         var wave = try {
-            val first = fetch(resolved.yandexSeeds)
-            if (resolved.synthetic && first.tracks.isEmpty() && resolved.fallbackSeeds != resolved.yandexSeeds) {
-                optional { fetch(resolved.fallbackSeeds) } ?: first
-            } else first
+            var res = fetch(resolved.yandexSeeds, includeQueue = resolved.synthetic)
+            if (resolved.synthetic && res.tracks.isEmpty() && resolved.simpleSeeds != resolved.yandexSeeds) {
+                res = optional { fetch(resolved.simpleSeeds, includeQueue = false) } ?: res
+            }
+            if (resolved.synthetic && res.tracks.isEmpty() && resolved.fallbackSeeds != resolved.yandexSeeds) {
+                res = optional { fetch(resolved.fallbackSeeds, includeQueue = false) } ?: res
+            }
+            res
         } catch (error: MusicError) {
             if (!resolved.synthetic || error.status == 401) throw error
-            try { fetch(resolved.fallbackSeeds) } catch (_: MusicError) { fetch(listOf("user:onyourwave")) }
+            optional { fetch(resolved.yandexSeeds, includeQueue = false) }?.takeIf { it.tracks.isNotEmpty() }
+                ?: optional { fetch(resolved.simpleSeeds, includeQueue = false) }?.takeIf { it.tracks.isNotEmpty() }
+                ?: optional { fetch(resolved.fallbackSeeds, includeQueue = false) }?.takeIf { it.tracks.isNotEmpty() }
+                ?: fetch(listOf("user:onyourwave"), includeQueue = false)
         }
-        if (resolved.synthetic && resolved.leadingTrackId != null) {
-            val lead = versions.synthetic(resolved.leadingTrackId)
-            if (lead != null && wave.tracks.none { it.id == lead.id }) {
-                wave = wave.copy(tracks = listOf(lead.copy(batch = null)) + wave.tracks)
-            }
+        if (resolved.synthetic) {
+            val shaped = AlternateVersions.shapeSyntheticWaveTracks(
+                wave.tracks,
+                resolved.targetEnergy,
+                resolved.targetBpm,
+                resolved.excludedTrackIds,
+            )
+            recordSyntheticWaveTracks(shaped)
+            wave = wave.copy(tracks = shaped)
         }
         return wave
     }
@@ -1212,6 +1233,29 @@ internal class MusicApi(
     }
 
     companion object {
+        private val waveHistoryLock = Any()
+        private val recentSyntheticWaveIds = ArrayDeque<String>()
+
+        private fun recentSyntheticWaveQueue(): List<String> = synchronized(waveHistoryLock) {
+            recentSyntheticWaveIds.toList()
+        }
+
+        private fun recordSyntheticWaveTracks(tracks: List<Track>) {
+            val ids = tracks.take(8).map { it.id }.filter { id ->
+                id.toLongOrNull()?.let { it <= 9_000_000_000L } ?: true
+            }
+            if (ids.isEmpty()) return
+            synchronized(waveHistoryLock) {
+                for (id in ids) {
+                    recentSyntheticWaveIds.remove(id)
+                    recentSyntheticWaveIds.addLast(id)
+                }
+                while (recentSyntheticWaveIds.size > 20) {
+                    recentSyntheticWaveIds.removeFirst()
+                }
+            }
+        }
+
         private val CONCERT_SESSION = Regex("[a-zA-Z0-9_-]+")
         private const val BASE = "https://api.music.yandex.net"
         private const val CLIENT = "YandexMusicDesktopAppWindows/5.120.0"
