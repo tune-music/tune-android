@@ -925,4 +925,45 @@ class TuneCatalogTest {
         assertEquals(123456L, refreshed.addedAt)
         assertTrue(refreshed.catalog && !refreshed.alternate)
     }
+
+    @Test
+    fun audioRevAndCacheTagDetectSameUrlAudioReplacements() {
+        val jsonV1 = JSONObject(
+            """
+            {
+              "sources": [{
+                "tracks": { "9000000048": { "title": "Zatoichi", "durationMs": 196545 } },
+                "tracksStorages": [{
+                  "urlTemplate": "https://cat.example.org/%%.mp3",
+                  "tracks": {
+                    "9000000048": { "url": "9000000048", "durationMs": 196545, "rev": "rev-zatoichi" }
+                  }
+                }]
+              }]
+            }
+            """.trimIndent()
+        )
+        val jsonV2 = JSONObject(
+            """
+            {
+              "sources": [{
+                "tracks": { "9000000048": { "title": "erdtree", "durationMs": 90419 } },
+                "tracksStorages": [{
+                  "urlTemplate": "https://cat.example.org/%%.mp3",
+                  "tracks": {
+                    "9000000048": { "url": "9000000048", "durationMs": 90419, "rev": "rev-erdtree" }
+                  }
+                }]
+              }]
+            }
+            """.trimIndent()
+        )
+        val cat1 = AlternateVersions.parseCatalog(jsonV1)
+        val cat2 = AlternateVersions.parseCatalog(jsonV2)
+        assertEquals("rev-zatoichi", cat1.audioRev["9000000048"])
+        assertEquals("rev-erdtree", cat2.audioRev["9000000048"])
+        assertEquals(196545L, cat1.audioDurations["9000000048"])
+        assertEquals(90419L, cat2.audioDurations["9000000048"])
+        assertNotEquals(cat1.signature, cat2.signature)
+    }
 }

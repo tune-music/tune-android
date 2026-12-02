@@ -42,6 +42,8 @@ internal class AlternateVersions(
         val signature: String = "",
         val artists: Map<String, JSONObject> = emptyMap(),
         val playlists: Map<String, JSONObject> = emptyMap(),
+        val audioRev: Map<String, String> = emptyMap(),
+        val audioDurations: Map<String, Long> = emptyMap(),
     )
 
     @Volatile private var fckRaw: JSONObject? = null
@@ -292,6 +294,15 @@ internal class AlternateVersions(
     fun hasAudio(id: String?) = id != null && active()?.audio?.containsKey(id) == true
 
     fun canonicalAudioUrl(id: String): String? = active()?.audio?.get(id)
+
+    fun canonicalAudioRev(id: String): String? = active()?.audioRev?.get(id)
+
+    fun canonicalAudioDurationMs(id: String): Long? = active()?.let { list ->
+        list.audioDurations[id] ?: list.tracks[id]?.optLong("durationMs")?.takeIf { it > 0 }
+    }
+
+    fun audioCacheTag(id: String): String =
+        "${canonicalAudioUrl(id).orEmpty()}|${canonicalAudioRev(id).orEmpty()}|${canonicalAudioDurationMs(id) ?: 0L}"
 
     fun resolveWaveSeeds(seeds: List<String>): ResolvedWaveSeeds =
         resolveWaveSeeds(active() ?: catalogOnly(), seeds)
@@ -742,6 +753,7 @@ internal class AlternateVersions(
             val artists = linkedMapOf<String, JSONObject>()
             val playlists = linkedMapOf<String, JSONObject>()
             val audio = linkedMapOf<String, String>()
+            val audioRev = mutableMapOf<String, String>()
             val durations = mutableMapOf<String, Long>()
             val insertions = mutableMapOf<String, Pair<MutableList<String>, MutableList<String>>>()
             val trackAlbums = mutableMapOf<String, JSONObject>()
@@ -787,7 +799,10 @@ internal class AlternateVersions(
                             if (!id.matches(ID)) return
                             val url = httpsAddress(address) ?: return
                             audio[id] = url
-                            fields?.optLong("durationMs")?.takeIf { it > 0 }?.let { durations[id] = it }
+                            val rev = fields?.text("rev")?.takeIf(String::isNotBlank)
+                            if (rev != null) audioRev[id] = rev else audioRev.remove(id)
+                            val dur = fields?.optLong("durationMs")?.takeIf { it > 0 }
+                            if (dur != null) durations[id] = dur else durations.remove(id)
                         }
                         if (template.isNotBlank()) storage.arr("trackIds").items().forEach { row ->
                             idOf(row)?.let { add(it, template.replace("%%", it), row as? JSONObject) }
@@ -836,6 +851,14 @@ internal class AlternateVersions(
             val signature = digest(buildString {
                 append(audio.keys.sorted().joinToString(","))
                 append('|')
+                audioRev.keys.sorted().forEach { id ->
+                    append(id).append(':').append(audioRev.getValue(id)).append(';')
+                }
+                append('|')
+                durations.keys.sorted().forEach { id ->
+                    append(id).append(':').append(durations.getValue(id)).append(';')
+                }
+                append('|')
                 tracks.keys.sorted().forEach { id ->
                     val entry = tracks.getValue(id)
                     append(id).append(':').append(entry.text("title").orEmpty()).append(':')
@@ -848,7 +871,19 @@ internal class AlternateVersions(
                 append('|')
                 append(playlists.keys.sorted().joinToString(","))
             })
-            return Catalog(tracks, albums, audio, frozenInsertions, trackAlbums, byArtist, signature, artists, playlists)
+            return Catalog(
+                tracks = tracks,
+                albums = albums,
+                audio = audio,
+                artistInsertions = frozenInsertions,
+                trackAlbums = trackAlbums,
+                byArtist = byArtist,
+                signature = signature,
+                artists = artists,
+                playlists = playlists,
+                audioRev = audioRev,
+                audioDurations = durations,
+            )
         }
 
         private fun applySpoof(value: JSONObject, fields: JSONObject): JSONObject {

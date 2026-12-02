@@ -226,13 +226,23 @@ internal class MusicFiles(private val store: MusicStore) {
         return AudioEdition.entries.firstOrNull { it.name == value }
     }
 
-    private fun updateIndex(uid: String, track: Track, edition: AudioEdition?, sourceUrl: String? = null) = synchronized(this) {
+    private fun updateIndex(
+        uid: String,
+        track: Track,
+        edition: AudioEdition?,
+        sourceUrl: String? = null,
+        audioRev: String? = null,
+        audioDurationMs: Long? = null,
+    ) = synchronized(this) {
         val entries = downloadEntries(uid)
         val tracks = if (edition == null) {
             entries.filterNot { it.text("id") == track.id }
         } else {
             val row = track.stored().put("audioEdition", edition.name)
             if (sourceUrl != null) row.put("audioSourceUrl", sourceUrl)
+            if (!audioRev.isNullOrBlank()) row.put("audioRev", audioRev)
+            val savedDuration = audioDurationMs?.takeIf { it > 0 } ?: track.duration
+            if (savedDuration > 0) row.put("audioDurationMs", savedDuration)
             val existingIdx = entries.indexOfFirst { it.text("id") == track.id }
             if (existingIdx >= 0) {
                 entries.toMutableList().apply { set(existingIdx, row) }
@@ -243,6 +253,29 @@ internal class MusicFiles(private val store: MusicStore) {
         val assets = if (edition == null) pendingAssets(uid) - track.id else pendingAssets(uid) + track.id
         store.preferences.edit().putString("downloads:$uid", JSONArray(tracks).toString())
             .putStringSet("downloadAssets:$uid", assets).apply()
+    }
+
+    private fun deleteAlternateStreamCache(uid: String, id: String) {
+        existing(streamDirectory(uid), key(id, "alternate"))?.delete()
+        existing(streamDirectory(uid), key(id, "alternate:${store.versions.audioCacheTag(id)}"))?.delete()
+    }
+
+    private fun isDownloadedAudioStale(uid: String, id: String, row: JSONObject, oldTrack: Track): Boolean {
+        if (local(uid, id) != null || !store.allowsPluginAudio(uid, id) || selectedVersion(uid, id) != "auto") {
+            return false
+        }
+        val currentUrl = store.versions.canonicalAudioUrl(id) ?: return false
+        val currentRev = store.versions.canonicalAudioRev(id)
+        val currentDur = store.versions.canonicalAudioDurationMs(id)
+        val savedEdition = row.text("audioEdition")
+        val savedUrl = row.text("audioSourceUrl")
+        val savedRev = row.text("audioRev")
+        val savedDur = row.optLong("audioDurationMs", 0L).takeIf { it > 0 } ?: oldTrack.duration
+        return savedEdition != AudioEdition.ALTERNATE.name ||
+            (savedUrl != null && savedUrl != currentUrl) ||
+            (savedUrl == null && store.versions.isCatalogTrack(id) && !oldTrack.catalog) ||
+            (currentRev != null && savedRev != currentRev) ||
+            (savedDur > 0 && currentDur != null && currentDur > 0 && kotlin.math.abs(savedDur - currentDur) > 2_000L)
     }
 
     fun syncReplacements() {
@@ -259,13 +292,15 @@ internal class MusicFiles(private val store: MusicStore) {
                     updatedRows.add(row)
                     continue
                 }
-                val wasCatalog = track.catalog
+                val preservedDuration = row.optLong("audioDurationMs", 0L).takeIf { it > 0 } ?: track.duration
                 val refreshed = store.versions.refreshTrackMetadata(track)
                 val nextRow = if (refreshed != track) {
                     metaChanged = true
                     refreshed.stored().apply {
                         row.text("audioEdition")?.let { put("audioEdition", it) }
                         row.text("audioSourceUrl")?.let { put("audioSourceUrl", it) }
+                        row.text("audioRev")?.let { put("audioRev", it) }
+                        if (preservedDuration > 0) put("audioDurationMs", preservedDuration)
                     }
                 } else row
                 val currentUrl = store.versions.canonicalAudioUrl(track.id)
@@ -274,19 +309,23 @@ internal class MusicFiles(private val store: MusicStore) {
                 if (allowed && currentUrl != null) {
                     val savedEdition = row.text("audioEdition")
                     val savedUrl = row.text("audioSourceUrl")
-                    val needsAudio = savedEdition != AudioEdition.ALTERNATE.name ||
-                        (savedUrl != null && savedUrl != currentUrl) ||
-                        (savedUrl == null && store.versions.isCatalogTrack(track.id) && !wasCatalog)
+                    val needsAudio = isDownloadedAudioStale(uid, track.id, row, track)
                     if (needsAudio) {
-                        existing(streamDirectory(uid), key(track.id, "alternate"))?.delete()
+                        deleteAlternateStreamCache(uid, track.id)
                         if (!store.offline && forcedReplace.add(track.id)) {
                             pending.putIfAbsent(track.id, refreshed)
                             setStatus(refreshed, null)
                             queued = true
                         }
-                    } else if (savedEdition == AudioEdition.ALTERNATE.name && savedUrl == null) {
-                        nextRow.put("audioSourceUrl", currentUrl)
-                        metaChanged = true
+                    } else if (savedEdition == AudioEdition.ALTERNATE.name) {
+                        if (savedUrl == null) {
+                            nextRow.put("audioSourceUrl", currentUrl)
+                            metaChanged = true
+                        }
+                        if (row.optLong("audioDurationMs", 0L) <= 0L && preservedDuration > 0L) {
+                            nextRow.put("audioDurationMs", preservedDuration)
+                            metaChanged = true
+                        }
                     }
                 }
                 updatedRows.add(nextRow)
@@ -422,12 +461,18 @@ internal class MusicFiles(private val store: MusicStore) {
                                 setStatus(track, percent)
                             }
                         }
-                        existing(streamDirectory(uid), key(track.id, "alternate"))?.delete()
+                        deleteAlternateStreamCache(uid, track.id)
                         existing(streamDirectory(uid), key(track.id, quality))?.delete()
                         updatedTrack = store.versions.refreshTrackMetadata(track)
                         val canonUrl = if (edition == AudioEdition.ALTERNATE) store.versions.canonicalAudioUrl(track.id) else null
+                        val canonRev = if (edition == AudioEdition.ALTERNATE) store.versions.canonicalAudioRev(track.id) else null
+                        val canonDur = if (edition == AudioEdition.ALTERNATE) {
+                            store.versions.canonicalAudioDurationMs(track.id) ?: updatedTrack.duration
+                        } else {
+                            updatedTrack.duration
+                        }
                         // Keep a complete file and its index entry even if cancellation races with the final move.
-                        updateIndex(uid, updatedTrack, edition, canonUrl)
+                        updateIndex(uid, updatedTrack, edition, canonUrl, canonRev, canonDur)
                     }
                     forcedReplace.remove(track.id)
                     _status.value = _status.value - track.id
@@ -561,12 +606,22 @@ internal class MusicFiles(private val store: MusicStore) {
         val alternatives = if (preference == "original") emptyList() else alternateSources(uid, track)
         val edition = if (preference == "alternate" || alternatives.isNotEmpty()) AudioEdition.ALTERNATE else AudioEdition.ORIGINAL
         downloaded(uid, track)?.takeIf {
-            matchingDownload(edition, downloadEdition(uid, track),
+            val matching = matchingDownload(edition, downloadEdition(uid, track),
                 automatic = preference != "original" && preference != "alternate", offline = offline)
+            if (!matching) return@takeIf false
+            if (!offline && edition == AudioEdition.ALTERNATE) {
+                if (track in forcedReplace) return@takeIf false
+                val row = downloadEntries(uid).firstOrNull { it.text("id") == track }
+                val oldTrack = row?.let { Track.parse(it) }
+                if (row != null && oldTrack != null && isDownloadedAudioStale(uid, track, row, oldTrack)) {
+                    return@takeIf false
+                }
+            }
+            true
         }?.let { return Uri.fromFile(it) }
         val quality = store.streamQuality
         val directory = streamDirectory(uid)
-        val id = key(track, if (edition == AudioEdition.ALTERNATE) "alternate" else quality)
+        val id = key(track, if (edition == AudioEdition.ALTERNATE) "alternate:${store.versions.audioCacheTag(track)}" else quality)
         existing(directory, id)?.let {
             it.setLastModified(System.currentTimeMillis())
             return Uri.fromFile(it)
