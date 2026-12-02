@@ -2,8 +2,6 @@ package music.tune.android
 
 import android.content.Context
 import android.media.AudioAttributes as PlatformAudioAttributes
-import android.media.AudioDeviceInfo
-import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -13,206 +11,550 @@ import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 internal enum class HapticMode(val id: Int, val title: String, val description: String) {
-    COMBO(0, "Ритм и бас", "Чёткие акценты на ударах бочки и мягкий отклик в такт глубокому басу."),
-    BEATS(1, "Только биты", "Короткие точные импульсы на ритмических акцентах и ударах."),
-    BASS(2, "Глубокий бас", "Плавная тактильная волна, повторяющая насыщенность низких частот.");
+    COMBO(0, "Ритм и бас", "Чёткие отстукивания в такт ритму и мягкая волна на глубоком басе."),
+    BEATS(1, "Только ритм", "Точные акценты в ритм трека — бочка, рабочий барабан и грув без гула."),
+    BASS(2, "Глубокий бас", "Плавная тактильная волна только на низких частотах без реакции на вокал.");
 
     companion object {
         fun fromId(id: Int) = entries.firstOrNull { it.id == id } ?: COMBO
     }
 }
 
-internal data class HapticFrame(
-    val beatStrength: Float,
-    val beatSharpness: Float,
-    val bassLevel: Float,
-)
+private class BiquadFilter {
+    private var b0 = 1f
+    private var b1 = 0f
+    private var b2 = 0f
+    private var a1 = 0f
+    private var a2 = 0f
+    private var z1 = 0f
+    private var z2 = 0f
 
-/**
- * Zero-allocation PCM beat and bass envelope analyzer called from the audio processor thread.
- */
-internal class HapticBeatAnalyzer(sampleRate: Int) {
-    private val effectiveRate = (sampleRate.coerceAtLeast(8_000) / STRIDE).toFloat()
-    private val bassAlpha = minOf(.5f, (2.0 * PI * 120.0 / effectiveRate).toFloat())
-    private val midAlpha = minOf(.5f, (2.0 * PI * 260.0 / effectiveRate).toFloat())
-    private val fastBassAttack = 1f - exp(-1f / (effectiveRate * .003f))
-    private val fastBassRelease = 1f - exp(-1f / (effectiveRate * .042f))
-    private val slowBassAlpha = 1f - exp(-1f / (effectiveRate * .36f))
-    private val fastPunchAttack = 1f - exp(-1f / (effectiveRate * .003f))
-    private val fastPunchRelease = 1f - exp(-1f / (effectiveRate * .035f))
-    private val slowPunchAlpha = 1f - exp(-1f / (effectiveRate * .32f))
-    private val peakDecay = exp(-1f / (effectiveRate * 2.5f))
-    private val minBeatGap = (effectiveRate * .145f).toInt().coerceAtLeast(1)
-
-    private var lp1 = 0f
-    private var lp2 = 0f
-    private var midLp = 0f
-    private var fastBass = 0f
-    private var slowBass = .015f
-    private var fastPunch = 0f
-    private var slowPunch = .015f
-    private var bassPeak = .14f
-    private var beatCooldown = 0
-
-    fun reset() {
-        lp1 = 0f
-        lp2 = 0f
-        midLp = 0f
-        fastBass = 0f
-        slowBass = .015f
-        fastPunch = 0f
-        slowPunch = .015f
-        bassPeak = .14f
-        beatCooldown = 0
+    fun configureLowPass(sampleRate: Float, freqHz: Float, q: Float = 0.7071f) {
+        val w0 = (2.0 * PI * freqHz / sampleRate).toFloat()
+        val cosW = cos(w0)
+        val alpha = sin(w0) / (2f * q)
+        val norm = 1f + alpha
+        b0 = ((1f - cosW) * 0.5f) / norm
+        b1 = (1f - cosW) / norm
+        b2 = b0
+        a1 = (-2f * cosW) / norm
+        a2 = (1f - alpha) / norm
+        reset()
     }
 
-    fun analyzePcm16(buffer: ByteBuffer, channels: Int, mode: HapticMode, sensitivity: Float): HapticFrame {
-        if (channels <= 0 || !buffer.hasRemaining()) return HapticFrame(0f, 0f, 0f)
+    fun configureHighPass(sampleRate: Float, freqHz: Float, q: Float = 0.7071f) {
+        val w0 = (2.0 * PI * freqHz / sampleRate).toFloat()
+        val cosW = cos(w0)
+        val alpha = sin(w0) / (2f * q)
+        val norm = 1f + alpha
+        b0 = ((1f + cosW) * 0.5f) / norm
+        b1 = -(1f + cosW) / norm
+        b2 = b0
+        a1 = (-2f * cosW) / norm
+        a2 = (1f - alpha) / norm
+        reset()
+    }
+
+    fun configureBandPass(sampleRate: Float, freqHz: Float, q: Float = 0.65f) {
+        val w0 = (2.0 * PI * freqHz / sampleRate).toFloat()
+        val cosW = cos(w0)
+        val alpha = sin(w0) / (2f * q)
+        val norm = 1f + alpha
+        b0 = alpha / norm
+        b1 = 0f
+        b2 = -alpha / norm
+        a1 = (-2f * cosW) / norm
+        a2 = (1f - alpha) / norm
+        reset()
+    }
+
+    fun reset() {
+        z1 = 0f
+        z2 = 0f
+    }
+
+    fun process(x: Float): Float {
+        val y = b0 * x + z1
+        z1 = b1 * x - a1 * y + z2
+        z2 = b2 * x - a2 * y
+        return y
+    }
+}
+
+/**
+ * 100 Hz hop-based percussive onset, tempo/phase beat tracker, and sustained sub-bass extractor.
+ * Zero heap allocations per buffer call on the audio thread.
+ */
+internal class HapticBeatAnalyzer(sampleRate: Int) {
+    private val rate = sampleRate.coerceAtLeast(8_000)
+    private val rateFloat = rate.toFloat()
+    private val hopSamples = (rate / HOP_RATE_HZ).coerceAtLeast(80)
+
+    private val subLp1 = BiquadFilter().apply { configureLowPass(rateFloat, 85f, 0.7071f) }
+    private val subLp2 = BiquadFilter().apply { configureLowPass(rateFloat, 85f, 0.7071f) }
+    private val kickLp = BiquadFilter().apply { configureLowPass(rateFloat, 110f, 0.7071f) }
+    private val vocalBp = BiquadFilter().apply { configureBandPass(rateFloat, 950f, 0.65f) }
+    private val highHp = BiquadFilter().apply { configureHighPass(rateFloat, minOf(2800f, rateFloat * 0.35f), 0.7071f) }
+
+    private val onsetHistory = FloatArray(HISTORY_LEN)
+    private var historyIndex = 0
+    private var historyFilled = 0
+    private var hopCounter = 0
+
+    private var hopCount = 0
+    private var sumTotalSq = 0.0
+    private var sumSubSq = 0.0
+    private var sumKickSq = 0.0
+    private var sumVocalSq = 0.0
+    private var sumHighSq = 0.0
+
+    private var prevLowLog = 0f
+    private var prevHighLog = 0f
+    private var prevVocalLog = 0f
+    private var onsetMean = 0.02f
+    private var onsetDev = 0.02f
+
+    private var beatPeriod = 50f // ~120 BPM at 100 Hz
+    private var beatPhase = 0f
+    private var tempoConfidence = 0f
+    private var recentPeakOnset = 0f
+    private var recentLowPeak = 0f
+    private var recentHighPeak = 0f
+    private var cooldownHops = 0
+
+    private var sustainedSubEnv = 0f
+    private var subPeak = 0.12f
+    private var bassEmitCounter = 0
+
+    private val subAttackAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.095f))
+    private val subReleaseAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.110f))
+    private val subPeakDecay = exp(-1f / (HOP_RATE_HZ * 2.5f))
+    private val statsAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 1.5f))
+
+    fun reset() {
+        subLp1.reset()
+        subLp2.reset()
+        kickLp.reset()
+        vocalBp.reset()
+        highHp.reset()
+        onsetHistory.fill(0f)
+        historyIndex = 0
+        historyFilled = 0
+        hopCounter = 0
+        hopCount = 0
+        sumTotalSq = 0.0
+        sumSubSq = 0.0
+        sumKickSq = 0.0
+        sumVocalSq = 0.0
+        sumHighSq = 0.0
+        prevLowLog = 0f
+        prevHighLog = 0f
+        prevVocalLog = 0f
+        onsetMean = 0.02f
+        onsetDev = 0.02f
+        beatPeriod = 50f
+        beatPhase = 0f
+        tempoConfidence = 0f
+        recentPeakOnset = 0f
+        recentLowPeak = 0f
+        recentHighPeak = 0f
+        cooldownHops = 0
+        sustainedSubEnv = 0f
+        subPeak = 0.12f
+        bassEmitCounter = 0
+    }
+
+    fun analyzePcm16(
+        buffer: ByteBuffer,
+        channels: Int,
+        bufferStartMediaUs: Long,
+        mode: HapticMode,
+        sensitivity: Float,
+        onBeat: ((mediaTimeUs: Long, strength: Float, sharpness: Float, isKick: Boolean) -> Unit)?,
+        onBass: ((mediaTimeUs: Long, bassLevel: Float) -> Unit)?,
+    ) {
+        if (channels <= 0 || !buffer.hasRemaining()) return
         val copy = buffer.duplicate().order(ByteOrder.nativeOrder())
         val frameBytes = channels * 2
         val totalFrames = copy.remaining() / frameBytes
-        if (totalFrames <= 0) return HapticFrame(0f, 0f, 0f)
+        if (totalFrames <= 0) return
 
-        val sens = sensitivity.coerceIn(.1f, 1f)
-        val bassThreshold = 1.85f - sens * .60f
-        val punchThreshold = 2.05f - sens * .65f
+        val sens = sensitivity.coerceIn(0.1f, 1f)
+        val basePos = copy.position()
 
-        var peakBeatStrength = 0f
-        var peakBeatSharpness = 0f
-        var bassSq = 0.0
-        var count = 0
-        var frameIndex = 0
-
-        while (frameIndex < totalFrames) {
-            val bytePos = copy.position() + frameIndex * frameBytes
+        for (frameIndex in 0 until totalFrames) {
+            val bytePos = basePos + frameIndex * frameBytes
             var mono = 0f
             for (ch in 0 until channels) {
                 mono += copy.getShort(bytePos + ch * 2) / 32768f
             }
             mono /= channels
 
-            lp1 += (mono - lp1) * bassAlpha
-            lp2 += (lp1 - lp2) * bassAlpha
-            midLp += (mono - midLp) * midAlpha
+            val sub = subLp2.process(subLp1.process(mono))
+            val kick = kickLp.process(mono)
+            val vocal = vocalBp.process(mono)
+            val high = highHp.process(mono)
 
-            val subBass = abs(lp2)
-            val punch = abs(midLp - lp2)
+            sumTotalSq += (mono * mono).toDouble()
+            sumSubSq += (sub * sub).toDouble()
+            sumKickSq += (kick * kick).toDouble()
+            sumVocalSq += (vocal * vocal).toDouble()
+            sumHighSq += (high * high).toDouble()
+            hopCount++
 
-            fastBass += (subBass - fastBass) * (if (subBass > fastBass) fastBassAttack else fastBassRelease)
-            slowBass += (subBass - slowBass) * slowBassAlpha
-            fastPunch += (punch - fastPunch) * (if (punch > fastPunch) fastPunchAttack else fastPunchRelease)
-            slowPunch += (punch - slowPunch) * slowPunchAlpha
-
-            bassPeak = maxOf(.14f, maxOf(subBass, bassPeak * peakDecay))
-            bassSq += (lp2 * lp2).toDouble()
-            count++
-
-            if (beatCooldown > 0) {
-                beatCooldown -= 1
-            } else if (mode != HapticMode.BASS) {
-                if (fastBass > .022f && fastBass > slowBass * bassThreshold) {
-                    val ratio = fastBass / maxOf(.010f, slowBass)
-                    val gate = (fastBass * 5.5f).coerceIn(.25f, 1f)
-                    val strength = (((ratio - bassThreshold) * 1.35f + .35f).coerceIn(.2f, 1f)) * gate
-                    if (strength > peakBeatStrength) {
-                        peakBeatStrength = strength
-                        peakBeatSharpness = .22f + .12f * strength
-                    }
-                    beatCooldown = minBeatGap
-                } else if (fastPunch > .028f && fastPunch > slowPunch * punchThreshold) {
-                    val punchRatio = fastPunch / maxOf(.010f, slowPunch)
-                    val gate = (fastPunch * 4.5f).coerceIn(.25f, 1f)
-                    val strength = (((punchRatio - punchThreshold) * 1.15f + .25f).coerceIn(.18f, .85f)) * gate
-                    if (strength > peakBeatStrength) {
-                        peakBeatStrength = strength
-                        peakBeatSharpness = .72f
-                    }
-                    beatCooldown = minBeatGap
-                }
+            if (hopCount >= hopSamples) {
+                val frameMediaUs = bufferStartMediaUs + frameIndex.toLong() * 1_000_000L / rate
+                processHop(frameMediaUs, mode, sens, onBeat, onBass)
+                sumTotalSq = 0.0
+                sumSubSq = 0.0
+                sumKickSq = 0.0
+                sumVocalSq = 0.0
+                sumHighSq = 0.0
+                hopCount = 0
             }
-            frameIndex += STRIDE
+        }
+    }
+
+    private fun processHop(
+        hopMediaUs: Long,
+        mode: HapticMode,
+        sens: Float,
+        onBeat: ((Long, Float, Float, Boolean) -> Unit)?,
+        onBass: ((Long, Float) -> Unit)?,
+    ) {
+        val invN = 1.0 / hopCount
+        val totalRms = sqrt(sumTotalSq * invN).toFloat()
+        val subRms = sqrt(sumSubSq * invN).toFloat()
+        val kickRms = sqrt(sumKickSq * invN).toFloat()
+        val vocalRms = sqrt(sumVocalSq * invN).toFloat()
+        val highRms = sqrt(sumHighSq * invN).toFloat()
+
+        val lowLog = ln(1f + 40f * kickRms)
+        val highLog = ln(1f + 35f * highRms)
+        val vocalLog = ln(1f + 30f * vocalRms)
+
+        val lowFlux = maxOf(0f, lowLog - prevLowLog)
+        val highFlux = maxOf(0f, highLog - prevHighLog)
+        val vocalFlux = maxOf(0f, vocalLog - prevVocalLog)
+
+        prevLowLog = lowLog
+        prevHighLog = highLog
+        prevVocalLog = vocalLog
+
+        val vocalDominance = vocalRms / maxOf(0.012f, kickRms * 1.4f + highRms * 1.6f + vocalRms)
+        var vocalGate = (1.30f - vocalDominance * 1.15f).coerceIn(0.15f, 1f)
+        if (vocalFlux > lowFlux * 1.1f && vocalFlux > highFlux * 1.1f && vocalDominance > 0.52f) {
+            vocalGate *= 0.15f
         }
 
-        if (count == 0) return HapticFrame(0f, 0f, 0f)
-        val bassRms = sqrt(bassSq / count).toFloat()
-        val normalized = ((bassRms - .022f) / maxOf(.08f, bassPeak * .65f)).coerceIn(0f, 1f)
-        val bassLevel = (normalized.pow(1.35f) * (.75f + .35f * sens)).coerceIn(0f, 1f)
+        val percussiveOnset = if (totalRms < 0.015f) 0f else (lowFlux * 1.45f + highFlux * 0.95f) * vocalGate
 
-        return HapticFrame(
-            beatStrength = if (mode == HapticMode.BASS) 0f else peakBeatStrength,
-            beatSharpness = peakBeatSharpness,
-            bassLevel = if (mode == HapticMode.BEATS) 0f else bassLevel,
-        )
+        onsetMean += (percussiveOnset - onsetMean) * statsAlpha
+        val devSample = abs(percussiveOnset - onsetMean)
+        onsetDev += (devSample - onsetDev) * statsAlpha
+        val adaptiveThreshold = onsetMean + onsetDev * (1.85f - sens * 0.85f) + 0.035f
+
+        onsetHistory[historyIndex] = percussiveOnset
+        historyIndex = (historyIndex + 1) % HISTORY_LEN
+        if (historyFilled < HISTORY_LEN) historyFilled++
+        hopCounter++
+
+        if (hopCounter % TEMPO_UPDATE_HOPS == 0 && historyFilled >= MIN_TEMPO_HOPS) {
+            updateTempoEstimate()
+        }
+
+        if (cooldownHops > 0) cooldownHops--
+        if (percussiveOnset > recentPeakOnset) recentPeakOnset = percussiveOnset
+        if (lowFlux * vocalGate > recentLowPeak) recentLowPeak = lowFlux * vocalGate
+        if (highFlux * vocalGate > recentHighPeak) recentHighPeak = highFlux * vocalGate
+
+        val isPeak = percussiveOnset > adaptiveThreshold && totalRms > 0.022f
+        beatPhase += 1f / beatPeriod
+
+        if (isPeak) {
+            val nearestBeat = kotlin.math.round(beatPhase)
+            val err = beatPhase - nearestBeat
+            if (tempoConfidence >= 0.25f) {
+                if (abs(err) < 0.24f) {
+                    beatPhase -= err * 0.30f
+                }
+            } else {
+                beatPhase = 0f
+            }
+        }
+
+        var beatFired = false
+        if (mode != HapticMode.BASS && totalRms > 0.022f) {
+            if (beatPhase >= 1f) {
+                beatPhase -= 1f
+                val shouldFire = tempoConfidence >= 0.25f && (
+                    recentPeakOnset > adaptiveThreshold * 0.40f ||
+                        (tempoConfidence > 0.52f && (kickRms + highRms) > 0.032f && vocalDominance < 0.72f)
+                    )
+                if (shouldFire && cooldownHops == 0) {
+                    val isKick = recentLowPeak >= recentHighPeak * 1.10f
+                    val norm = ((recentPeakOnset - onsetMean) / maxOf(0.05f, adaptiveThreshold)).coerceIn(0f, 1.5f)
+                    val baseStrength = if (isKick) {
+                        (0.42f + norm * 0.45f).coerceIn(0.35f, 1f)
+                    } else {
+                        (0.32f + norm * 0.38f).coerceIn(0.28f, 0.85f)
+                    }
+                    onBeat?.invoke(hopMediaUs, baseStrength, if (isKick) 0.26f else 0.74f, isKick)
+                    cooldownHops = 12
+                    beatFired = true
+                }
+                recentPeakOnset = 0f
+                recentLowPeak = 0f
+                recentHighPeak = 0f
+            } else if (tempoConfidence >= 0.25f &&
+                cooldownHops == 0 &&
+                beatPhase in 0.24f..0.76f &&
+                percussiveOnset > adaptiveThreshold * (1.75f - sens * 0.60f) &&
+                vocalDominance < 0.65f
+            ) {
+                val isKick = lowFlux >= highFlux * 1.15f
+                val norm = ((percussiveOnset - onsetMean) / maxOf(0.05f, adaptiveThreshold)).coerceIn(0f, 1.4f)
+                val strength = ((0.30f + norm * 0.38f) * 0.75f).coerceIn(0.22f, 0.80f)
+                onBeat?.invoke(hopMediaUs, strength, if (isKick) 0.28f else 0.76f, isKick)
+                cooldownHops = 14
+                beatFired = true
+            } else if (tempoConfidence < 0.25f &&
+                cooldownHops == 0 &&
+                percussiveOnset > adaptiveThreshold * (1.45f - sens * 0.45f) &&
+                vocalDominance < 0.65f
+            ) {
+                val isKick = lowFlux >= highFlux * 1.10f
+                val norm = ((percussiveOnset - onsetMean) / maxOf(0.05f, adaptiveThreshold)).coerceIn(0f, 1.5f)
+                val strength = (0.36f + norm * 0.42f).coerceIn(0.28f, 0.95f)
+                onBeat?.invoke(hopMediaUs, strength, if (isKick) 0.26f else 0.74f, isKick)
+                cooldownHops = 16
+                beatFired = true
+                recentPeakOnset = 0f
+                recentLowPeak = 0f
+                recentHighPeak = 0f
+            }
+        } else if (beatPhase >= 1f) {
+            beatPhase -= 1f
+            recentPeakOnset = 0f
+            recentLowPeak = 0f
+            recentHighPeak = 0f
+        }
+        if (beatFired) {
+            recentPeakOnset = 0f
+            recentLowPeak = 0f
+            recentHighPeak = 0f
+        }
+
+        if (mode != HapticMode.BEATS) {
+            val targetSub = if (subRms < 0.028f || subRms < vocalRms * 0.22f) 0f else subRms
+            val envAlpha = if (targetSub > sustainedSubEnv) subAttackAlpha else subReleaseAlpha
+            sustainedSubEnv += (targetSub - sustainedSubEnv) * envAlpha
+            subPeak = maxOf(0.12f, maxOf(targetSub, subPeak * subPeakDecay))
+
+            bassEmitCounter++
+            if (bassEmitCounter >= BASS_EMIT_HOPS) {
+                bassEmitCounter = 0
+                val norm = ((sustainedSubEnv - 0.022f) / maxOf(0.08f, subPeak * 0.65f)).coerceIn(0f, 1f)
+                val bassLevel = (norm.pow(1.3f) * (0.75f + 0.35f * sens)).coerceIn(0f, 1f)
+                onBass?.invoke(hopMediaUs, bassLevel)
+            }
+        }
+    }
+
+    private fun updateTempoEstimate() {
+        val len = historyFilled
+        if (len < MIN_TEMPO_HOPS) return
+        var energy = 0f
+        for (i in 0 until len) {
+            val v = onsetHistory[i]
+            energy += v * v
+        }
+        if (energy < 0.01f) {
+            tempoConfidence *= 0.85f
+            return
+        }
+
+        var bestLag = 50
+        var bestScore = 0f
+        var sumScores = 0f
+        var lagCount = 0
+
+        for (lag in MIN_LAG..MAX_LAG) {
+            if (lag >= len - 8) break
+            var ac = 0f
+            val samples = len - lag
+            for (i in 0 until samples) {
+                val idxA = (historyIndex - 1 - i + HISTORY_LEN) % HISTORY_LEN
+                val idxB = (historyIndex - 1 - i - lag + HISTORY_LEN) % HISTORY_LEN
+                ac += onsetHistory[idxA] * onsetHistory[idxB]
+            }
+            val normAc = ac / maxOf(1, samples)
+            val diff = (lag - 52f) / 24f
+            val prior = exp(-0.5f * diff * diff)
+            val score = normAc * prior
+            sumScores += score
+            lagCount++
+            if (score > bestScore) {
+                bestScore = score
+                bestLag = lag
+            }
+        }
+
+        if (lagCount == 0 || sumScores <= 1e-6f) {
+            tempoConfidence *= 0.85f
+            return
+        }
+        val avgScore = sumScores / lagCount
+        val rawConf = ((bestScore / maxOf(1e-6f, avgScore) - 1.25f) / 1.6f).coerceIn(0f, 1f)
+        tempoConfidence += (rawConf - tempoConfidence) * 0.35f
+        if (tempoConfidence > 0.25f) {
+            beatPeriod += (bestLag.toFloat() - beatPeriod) * 0.18f
+            beatPeriod = beatPeriod.coerceIn(MIN_LAG.toFloat(), MAX_LAG.toFloat())
+        }
     }
 
     private companion object {
-        const val STRIDE = 2
+        const val HOP_RATE_HZ = 100
+        const val HISTORY_LEN = 320
+        const val MIN_TEMPO_HOPS = 120
+        const val TEMPO_UPDATE_HOPS = 15
+        const val BASS_EMIT_HOPS = 3
+        const val MIN_LAG = 34 // ~176 BPM
+        const val MAX_LAG = 92 // ~65 BPM
+    }
+}
+
+@OptIn(UnstableApi::class)
+internal class AudioClockSink(delegate: AudioSink) : ForwardingAudioSink(delegate) {
+    @Volatile var lastInputPresentationUs: Long = C.TIME_UNSET
+        private set
+    @Volatile private var audiblePositionUs: Long = AudioSink.CURRENT_POSITION_NOT_SET
+    @Volatile private var audibleUptimeMs: Long = 0L
+    @Volatile private var playbackSpeed: Float = 1f
+
+    override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        if (presentationTimeUs != C.TIME_UNSET) {
+            lastInputPresentationUs = presentationTimeUs
+        }
+        return super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+    }
+
+    override fun getCurrentPositionUs(sourceEnded: Boolean): Long {
+        val pos = super.getCurrentPositionUs(sourceEnded)
+        if (pos != AudioSink.CURRENT_POSITION_NOT_SET) {
+            audiblePositionUs = pos
+            audibleUptimeMs = SystemClock.uptimeMillis()
+        }
+        return pos
+    }
+
+    override fun setPlaybackParameters(playbackParameters: PlaybackParameters) {
+        playbackSpeed = playbackParameters.speed.coerceIn(0.5f, 2f)
+        super.setPlaybackParameters(playbackParameters)
+    }
+
+    override fun flush() {
+        lastInputPresentationUs = C.TIME_UNSET
+        audiblePositionUs = AudioSink.CURRENT_POSITION_NOT_SET
+        super.flush()
+    }
+
+    override fun reset() {
+        lastInputPresentationUs = C.TIME_UNSET
+        audiblePositionUs = AudioSink.CURRENT_POSITION_NOT_SET
+        super.reset()
+    }
+
+    fun audibleNowUs(nowMs: Long): Long {
+        val pos = audiblePositionUs
+        if (pos == AudioSink.CURRENT_POSITION_NOT_SET) return C.TIME_UNSET
+        val elapsedMs = (nowMs - audibleUptimeMs).coerceIn(0L, 600L)
+        return pos + (elapsedMs * 1000.0 * playbackSpeed).toLong()
     }
 }
 
 internal class MusicHaptics(context: Context) {
     private val appContext = context.applicationContext
     private val vibrator = resolveVibrator(appContext)
-    private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val hasVibrator = vibrator?.hasVibrator() == true
     private val hasAmplitude = hasVibrator && vibrator?.hasAmplitudeControl() == true
     private val supportsThud: Boolean
+    private val supportsTick: Boolean
     private val supportsLowTick: Boolean
     private val supportsClick: Boolean
 
     private val thread = HandlerThread("tune-haptics", Process.THREAD_PRIORITY_MORE_FAVORABLE).apply { start() }
     private val handler = Handler(thread.looper)
 
+    @Volatile private var clockSink: AudioClockSink? = null
+
     private val ringLock = Any()
-    private val beatTimesMs = LongArray(RING_CAPACITY)
+    private val beatMediaUs = LongArray(RING_CAPACITY)
     private val beatStrengths = FloatArray(RING_CAPACITY)
     private val beatSharpness = FloatArray(RING_CAPACITY)
-    private var ringHead = 0
-    private var ringCount = 0
+    private val beatIsKick = BooleanArray(RING_CAPACITY)
+    private var beatHead = 0
+    private var beatCount = 0
 
-    @Volatile private var latestBassLevel = 0f
-    @Volatile private var lastSampleMs = 0L
+    private val bassMediaUs = LongArray(RING_CAPACITY)
+    private val bassLevels = FloatArray(RING_CAPACITY)
+    private var bassHead = 0
+    private var bassCount = 0
+
+    @Volatile private var currentBassLevel = 0f
+    @Volatile private var lastSampleUptimeMs = 0L
 
     @Volatile private var enabled = false
     @Volatile private var mode = HapticMode.COMBO
-    @Volatile private var intensity = .65f
+    @Volatile private var intensity = 0.65f
     @Volatile private var playing = false
     @Volatile private var tickerRunning = false
 
-    private var cachedDelayMs = WIRED_OUTPUT_DELAY_MS
-    private var lastRouteCheckMs = 0L
     private var lastBeatPlayedMs = 0L
     private var lastBassPlayedMs = 0L
     private var lastFallbackPulseMs = 0L
 
     init {
         var thud = false
+        var tickSupport = false
         var lowTick = false
         var click = false
         if (hasVibrator && vibrator != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
                 val supported = vibrator.arePrimitivesSupported(
                     VibrationEffect.Composition.PRIMITIVE_THUD,
+                    VibrationEffect.Composition.PRIMITIVE_TICK,
                     VibrationEffect.Composition.PRIMITIVE_LOW_TICK,
                     VibrationEffect.Composition.PRIMITIVE_CLICK,
                 )
                 thud = supported.getOrElse(0) { false }
-                lowTick = supported.getOrElse(1) { false }
-                click = supported.getOrElse(2) { false }
+                tickSupport = supported.getOrElse(1) { false }
+                lowTick = supported.getOrElse(2) { false }
+                click = supported.getOrElse(3) { false }
             } catch (_: Throwable) {
             }
         }
         supportsThud = thud
+        supportsTick = tickSupport
         supportsLowTick = lowTick
         supportsClick = click
     }
@@ -225,10 +567,15 @@ internal class MusicHaptics(context: Context) {
         }
     }
 
+    @OptIn(UnstableApi::class)
+    fun attachClock(sink: AudioClockSink) {
+        clockSink = sink
+    }
+
     fun update(tuning: PcmTuning) {
         enabled = tuning.haptics && hasVibrator
         mode = tuning.hapticsMode
-        intensity = tuning.hapticsIntensity.coerceIn(.1f, 1f)
+        intensity = tuning.hapticsIntensity.coerceIn(0.1f, 1f)
         handler.post {
             syncTicker()
             if (!enabled) clearAndCancel()
@@ -245,35 +592,49 @@ internal class MusicHaptics(context: Context) {
 
     fun flush() {
         synchronized(ringLock) {
-            ringHead = 0
-            ringCount = 0
+            beatHead = 0
+            beatCount = 0
+            bassHead = 0
+            bassCount = 0
         }
-        latestBassLevel = 0f
-        lastSampleMs = 0L
+        currentBassLevel = 0f
+        lastSampleUptimeMs = 0L
         handler.post {
             cancelVibrator()
         }
     }
 
-    fun onFrame(frame: HapticFrame) {
-        if (!enabled || !playing) return
-        val now = SystemClock.uptimeMillis()
-        latestBassLevel = frame.bassLevel
-        lastSampleMs = now
-        if (frame.beatStrength > 0f) {
-            val dueAt = now + outputDelayMs(now)
-            synchronized(ringLock) {
-                val tail = if (ringCount < RING_CAPACITY) {
-                    (ringHead + ringCount++).rem(RING_CAPACITY)
-                } else {
-                    val slot = ringHead
-                    ringHead = (ringHead + 1).rem(RING_CAPACITY)
-                    slot
-                }
-                beatTimesMs[tail] = dueAt
-                beatStrengths[tail] = frame.beatStrength
-                beatSharpness[tail] = frame.beatSharpness
+    fun onBeat(mediaTimeUs: Long, strength: Float, sharpness: Float, isKick: Boolean) {
+        if (!enabled || !playing || strength <= 0f) return
+        lastSampleUptimeMs = SystemClock.uptimeMillis()
+        synchronized(ringLock) {
+            val tail = if (beatCount < RING_CAPACITY) {
+                (beatHead + beatCount++) % RING_CAPACITY
+            } else {
+                val slot = beatHead
+                beatHead = (beatHead + 1) % RING_CAPACITY
+                slot
             }
+            beatMediaUs[tail] = mediaTimeUs
+            beatStrengths[tail] = strength
+            beatSharpness[tail] = sharpness
+            beatIsKick[tail] = isKick
+        }
+    }
+
+    fun onBass(mediaTimeUs: Long, bassLevel: Float) {
+        if (!enabled || !playing) return
+        lastSampleUptimeMs = SystemClock.uptimeMillis()
+        synchronized(ringLock) {
+            val tail = if (bassCount < RING_CAPACITY) {
+                (bassHead + bassCount++) % RING_CAPACITY
+            } else {
+                val slot = bassHead
+                bassHead = (bassHead + 1) % RING_CAPACITY
+                slot
+            }
+            bassMediaUs[tail] = mediaTimeUs
+            bassLevels[tail] = bassLevel
         }
     }
 
@@ -298,66 +659,78 @@ internal class MusicHaptics(context: Context) {
 
     private fun clearAndCancel() {
         synchronized(ringLock) {
-            ringHead = 0
-            ringCount = 0
+            beatHead = 0
+            beatCount = 0
+            bassHead = 0
+            bassCount = 0
         }
-        latestBassLevel = 0f
-        lastSampleMs = 0L
+        currentBassLevel = 0f
+        lastSampleUptimeMs = 0L
         cancelVibrator()
     }
 
+    @OptIn(UnstableApi::class)
     private fun step(now: Long) {
         if (!enabled || !playing) return
+        val audibleUs = clockSink?.audibleNowUs(now) ?: C.TIME_UNSET
+        if (audibleUs == C.TIME_UNSET) return
+
         var dueStrength = 0f
-        var dueSharpness = 0f
+        var dueIsKick = true
+
         synchronized(ringLock) {
-            while (ringCount > 0) {
-                val time = beatTimesMs[ringHead]
-                if (time > now) break
-                val strength = beatStrengths[ringHead]
-                val sharpness = beatSharpness[ringHead]
-                ringHead = (ringHead + 1).rem(RING_CAPACITY)
-                ringCount--
-                if (now - time <= STALE_BEAT_MS && strength >= dueStrength) {
+            while (beatCount > 0) {
+                val eventUs = beatMediaUs[beatHead]
+                if (eventUs > audibleUs + LEAD_WINDOW_US) break
+                val strength = beatStrengths[beatHead]
+                val isKick = beatIsKick[beatHead]
+                beatHead = (beatHead + 1) % RING_CAPACITY
+                beatCount--
+                if (audibleUs - eventUs <= STALE_WINDOW_US && strength >= dueStrength) {
                     dueStrength = strength
-                    dueSharpness = sharpness
+                    dueIsKick = isKick
                 }
+            }
+            while (bassCount > 0) {
+                val sampleUs = bassMediaUs[bassHead]
+                if (sampleUs > audibleUs + BASS_LEAD_US) break
+                currentBassLevel = bassLevels[bassHead]
+                bassHead = (bassHead + 1) % RING_CAPACITY
+                bassCount--
             }
         }
 
-        if (dueStrength > 0f) {
-            playBeat(dueStrength, dueSharpness, intensity, now)
+        if (dueStrength > 0f && mode != HapticMode.BASS) {
+            playBeat(dueStrength, dueIsKick, intensity, now)
             return
         }
 
         val currentMode = mode
-        val bass = latestBassLevel
+        val bass = currentBassLevel
         if (currentMode != HapticMode.BEATS &&
-            now - lastBeatPlayedMs >= 70L &&
-            now - lastBassPlayedMs >= 50L &&
-            now - lastSampleMs < 250L &&
-            bass > .16f
+            now - lastBeatPlayedMs >= 95L &&
+            now - lastBassPlayedMs >= 45L &&
+            now - lastSampleUptimeMs < 350L &&
+            bass > 0.20f
         ) {
-            playBass(bass, intensity, now)
+            playBass(bass, currentMode, intensity, now)
         }
     }
 
-    private fun playBeat(strength: Float, sharpness: Float, userIntensity: Float, now: Long) {
-        val scaled = (strength * userIntensity).coerceIn(.08f, 1f)
-        val isKick = sharpness < .5f
+    private fun playBeat(strength: Float, isKick: Boolean, userIntensity: Float, now: Long) {
+        val scaled = (strength * userIntensity).coerceIn(0.10f, 1f)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val primitive = when {
                 isKick && supportsThud -> VibrationEffect.Composition.PRIMITIVE_THUD
-                !isKick && supportsLowTick -> VibrationEffect.Composition.PRIMITIVE_LOW_TICK
+                !isKick && supportsTick -> VibrationEffect.Composition.PRIMITIVE_TICK
                 !isKick && supportsClick -> VibrationEffect.Composition.PRIMITIVE_CLICK
+                !isKick && supportsLowTick -> VibrationEffect.Composition.PRIMITIVE_LOW_TICK
                 isKick && supportsLowTick -> VibrationEffect.Composition.PRIMITIVE_LOW_TICK
                 else -> -1
             }
             if (primitive != -1) {
-                val effect = VibrationEffect.startComposition()
-                    .addPrimitive(primitive, scaled)
-                    .compose()
-                vibrate(effect)
+                val pScale = if (isKick) scaled else (scaled * 0.88f).coerceIn(0.10f, 1f)
+                vibrate(VibrationEffect.startComposition().addPrimitive(primitive, pScale).compose())
                 lastBeatPlayedMs = now
                 return
             }
@@ -366,27 +739,27 @@ internal class MusicHaptics(context: Context) {
         if (hasAmplitude) {
             val amp = (scaled * 255f).roundToInt().coerceIn(28, 255)
             val effect = if (isKick) {
-                val tail = (amp * .45f).roundToInt().coerceIn(1, 255)
-                VibrationEffect.createWaveform(longArrayOf(16L, 26L), intArrayOf(amp, tail), -1)
+                VibrationEffect.createOneShot(20L, amp)
             } else {
-                VibrationEffect.createOneShot(18L, amp)
+                VibrationEffect.createOneShot(12L, (amp * 0.85f).roundToInt().coerceIn(22, 255))
             }
             vibrate(effect)
             lastBeatPlayedMs = now
-        } else if (now - lastFallbackPulseMs >= 180L) {
-            vibrate(VibrationEffect.createOneShot(if (isKick) 32L else 18L, VibrationEffect.DEFAULT_AMPLITUDE))
+        } else if (now - lastFallbackPulseMs >= 160L) {
+            vibrate(VibrationEffect.createOneShot(if (isKick) 18L else 12L, VibrationEffect.DEFAULT_AMPLITUDE))
             lastFallbackPulseMs = now
             lastBeatPlayedMs = now
         }
     }
 
-    private fun playBass(bassLevel: Float, userIntensity: Float, now: Long) {
+    private fun playBass(bassLevel: Float, currentMode: HapticMode, userIntensity: Float, now: Long) {
         if (hasAmplitude) {
-            val amp = (bassLevel * userIntensity * 175f).roundToInt().coerceIn(18, 195)
-            vibrate(VibrationEffect.createOneShot(55L, amp))
+            val maxAmp = if (currentMode == HapticMode.COMBO) 125f else 180f
+            val amp = (bassLevel * userIntensity * maxAmp).roundToInt().coerceIn(16, 190)
+            vibrate(VibrationEffect.createOneShot(45L, amp))
             lastBassPlayedMs = now
-        } else if (bassLevel * userIntensity > .50f && now - lastFallbackPulseMs >= 180L) {
-            vibrate(VibrationEffect.createOneShot(20L, VibrationEffect.DEFAULT_AMPLITUDE))
+        } else if (currentMode == HapticMode.BASS && bassLevel * userIntensity > 0.55f && now - lastFallbackPulseMs >= 200L) {
+            vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
             lastFallbackPulseMs = now
             lastBassPlayedMs = now
         }
@@ -420,27 +793,12 @@ internal class MusicHaptics(context: Context) {
         }
     }
 
-    private fun outputDelayMs(now: Long): Long {
-        if (now - lastRouteCheckMs >= ROUTE_REFRESH_MS) {
-            lastRouteCheckMs = now
-            val devices = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS).orEmpty()
-            val bluetooth = devices.any {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET) ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
-            }
-            cachedDelayMs = if (bluetooth) BLUETOOTH_OUTPUT_DELAY_MS else WIRED_OUTPUT_DELAY_MS
-        }
-        return cachedDelayMs
-    }
-
     companion object {
-        private const val RING_CAPACITY = 8
-        private const val TICK_MS = 25L
-        private const val STALE_BEAT_MS = 140L
-        private const val ROUTE_REFRESH_MS = 2_000L
-        private const val WIRED_OUTPUT_DELAY_MS = 90L
-        private const val BLUETOOTH_OUTPUT_DELAY_MS = 155L
+        private const val RING_CAPACITY = 32
+        private const val TICK_MS = 10L
+        private const val LEAD_WINDOW_US = 12_000L
+        private const val BASS_LEAD_US = 15_000L
+        private const val STALE_WINDOW_US = 120_000L
 
         fun isSupported(context: Context): Boolean =
             resolveVibrator(context.applicationContext)?.hasVibrator() == true

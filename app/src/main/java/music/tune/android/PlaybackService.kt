@@ -570,19 +570,33 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         store.preferences.edit().putFloat("speed", parameters.speed).apply()
     }
     private fun soundRenderers(enableHaptics: Boolean = true) = object : DefaultRenderersFactory(this) {
-        override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink =
-            DefaultAudioSink.Builder(context)
+        override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
+            var clockSink: AudioClockSink? = null
+            val processor = if (enableHaptics) {
+                SoundProcessor(
+                    inputTimestampUs = { clockSink?.lastInputPresentationUs ?: C.TIME_UNSET },
+                    onHapticBeat = musicHaptics::onBeat,
+                    onHapticBass = musicHaptics::onBass,
+                    onHapticsFlush = musicHaptics::flush,
+                    tuning = { effects },
+                )
+            } else {
+                SoundProcessor { effects }
+            }
+            val baseSink = DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(false)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(arrayOf(
                     AudioProfileProcessor(store.audioProfiles, store.scope) { activeTrackId },
-                    SoundProcessor(
-                        tuning = { effects },
-                        hapticsSink = if (enableHaptics) musicHaptics::onFrame else null,
-                        onHapticsFlush = if (enableHaptics) musicHaptics::flush else null,
-                    ),
+                    processor,
                 ))
                 .build()
+            if (!enableHaptics) return baseSink
+            return AudioClockSink(baseSink).also {
+                clockSink = it
+                musicHaptics.attachClock(it)
+            }
+        }
     }
 
     private fun speed() {
