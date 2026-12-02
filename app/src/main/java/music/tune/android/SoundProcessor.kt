@@ -37,6 +37,10 @@ internal data class PcmTuning(
     val eightDSmoothness: Float = .85f,
     val eightDDepth: Float = .85f,
     val eightDSensitivity: Float = .65f,
+    val haptics: Boolean = false,
+    val hapticsMode: HapticMode = HapticMode.COMBO,
+    val hapticsIntensity: Float = .65f,
+    val hapticsSensitivity: Float = .65f,
 ) {
     val active = preamp != 1f || reverb > 0f || eightD || gains.any { it != 0f }
 }
@@ -99,8 +103,13 @@ internal object AudioMeter {
 }
 
 @OptIn(UnstableApi::class)
-internal class SoundProcessor(private val tuning: () -> PcmTuning) : BaseAudioProcessor() {
+internal class SoundProcessor(
+    private val hapticsSink: ((HapticFrame) -> Unit)? = null,
+    private val onHapticsFlush: (() -> Unit)? = null,
+    private val tuning: () -> PcmTuning,
+) : BaseAudioProcessor() {
     private var renderer: SoundDsp? = null
+    private var hapticAnalyzer: HapticBeatAnalyzer? = null
     private var frame = FloatArray(0)
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat =
@@ -110,11 +119,19 @@ internal class SoundProcessor(private val tuning: () -> PcmTuning) : BaseAudioPr
         val size = inputAudioFormat.channelCount.coerceAtLeast(0)
         frame = FloatArray(size)
         renderer = if (size > 0 && inputAudioFormat.sampleRate > 0) SoundDsp(inputAudioFormat.sampleRate, size) else null
+        hapticAnalyzer = if (size > 0 && inputAudioFormat.sampleRate > 0 && hapticsSink != null) {
+            HapticBeatAnalyzer(inputAudioFormat.sampleRate)
+        } else {
+            null
+        }
+        onHapticsFlush?.invoke()
     }
 
     override fun onReset() {
         renderer = null
+        hapticAnalyzer = null
         frame = FloatArray(0)
+        onHapticsFlush?.invoke()
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -136,6 +153,17 @@ internal class SoundProcessor(private val tuning: () -> PcmTuning) : BaseAudioPr
         }
         output.flip()
         AudioMeter.sample(output, inputAudioFormat.channelCount)
+        val sink = hapticsSink
+        if (options.haptics && sink != null) {
+            val analyzer = hapticAnalyzer ?: (if (inputAudioFormat.sampleRate > 0) {
+                HapticBeatAnalyzer(inputAudioFormat.sampleRate).also { hapticAnalyzer = it }
+            } else null)
+            if (analyzer != null) {
+                sink(analyzer.analyzePcm16(output, inputAudioFormat.channelCount, options.hapticsMode, options.hapticsSensitivity))
+            }
+        } else {
+            hapticAnalyzer?.reset()
+        }
     }
 }
 

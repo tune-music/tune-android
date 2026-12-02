@@ -161,6 +161,35 @@ internal class SoundSheet(private val activity: MainActivity) {
                 }
             }
         }.view, ui.full())
+        val hapticsSupported = MusicHaptics.isSupported(activity)
+        val haptics = hapticsSupported && prefs.getBoolean("haptics", false)
+        val hapticsMode = HapticMode.fromId(prefs.getInt("hapticsMode", 0))
+        val hapticsFooter = when {
+            !hapticsSupported -> "На этом устройстве нет вибромотора."
+            haptics -> hapticsMode.description
+            else -> ""
+        }
+        rows.addView(SettingsGroup(ui, "", hapticsFooter).apply {
+            toggle("Вибрация в ритм", haptics, enabled = hapticsSupported) {
+                prefs.edit().putBoolean("haptics", it).apply()
+                render()
+            }
+            if (haptics) {
+                line("Режим", hapticsMode.title, chevron = true) {
+                    val modes = HapticMode.entries
+                    activity.tuneChoices("Режим вибрации", modes.map { it.title }, modes.indexOf(hapticsMode), dark = true) { choice ->
+                        prefs.edit().putInt("hapticsMode", modes[choice].id).apply()
+                        render()
+                    }
+                }
+                add(slider("Сила", prefs.getInt("hapticsIntensity", 65), 10, 100, { "$it%" }, live = true) {
+                    prefs.edit().putInt("hapticsIntensity", it).apply()
+                })
+                add(slider("Отклик", prefs.getInt("hapticsSensitivity", 65), 10, 100, { "$it%" }, live = true) {
+                    prefs.edit().putInt("hapticsSensitivity", it).apply()
+                })
+            }
+        }.view, ui.full())
         rows.addView(SettingsGroup(ui, "", "").apply {
             val enabled = SoundSettings.enabled(prefs)
             toggle("Эквалайзер", enabled) {
@@ -255,6 +284,7 @@ internal class SoundSheet(private val activity: MainActivity) {
                 val edit = prefs.edit().remove("speed").remove("pitchWithSpeed").remove("reverb")
                     .remove("eightD").remove("eightDMode").remove("eightDPeriod")
                     .remove("eightDSmoothness").remove("eightDDepth").remove("eightDSensitivity")
+                    .remove("haptics").remove("hapticsMode").remove("hapticsIntensity").remove("hapticsSensitivity")
                     .remove("eqEnabled").remove("equalizer").remove("preamp").remove("eqPreset")
                 SoundSettings.bands.indices.forEach { edit.remove("eqBand:$it").remove("eqStep:$it") }
                 edit.apply()
@@ -338,7 +368,7 @@ internal class SoundSheet(private val activity: MainActivity) {
 }
 
 internal fun soundIsAdjusted(prefs: SharedPreferences): Boolean =
-    prefs.getFloat("speed", 1f) != 1f || SoundSettings.tuning(prefs).active
+    prefs.getFloat("speed", 1f) != 1f || SoundSettings.tuning(prefs).let { it.active || it.haptics }
 
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 private class GraphicEqualizerView(

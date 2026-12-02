@@ -53,6 +53,10 @@ internal object SoundSettings {
             eightDSmoothness = prefs.getInt("eightDSmoothness", 85).coerceIn(0, 100) / 100f,
             eightDDepth = prefs.getInt("eightDDepth", 85).coerceIn(0, 100) / 100f,
             eightDSensitivity = prefs.getInt("eightDSensitivity", 65).coerceIn(10, 100) / 100f,
+            haptics = prefs.getBoolean("haptics", false),
+            hapticsMode = HapticMode.fromId(prefs.getInt("hapticsMode", 0)),
+            hapticsIntensity = prefs.getInt("hapticsIntensity", 65).coerceIn(10, 100) / 100f,
+            hapticsSensitivity = prefs.getInt("hapticsSensitivity", 65).coerceIn(10, 100) / 100f,
         )
     }
 
