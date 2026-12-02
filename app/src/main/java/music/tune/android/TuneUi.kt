@@ -53,6 +53,63 @@ internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
     fun full(height: Int = -2) = LinearLayout.LayoutParams(-1, if (height < 0) height else dp(height))
     fun weight() = LinearLayout.LayoutParams(0, -2, 1f)
     fun shape(color: Int, radius: Int = 8) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    fun glassSurface(radius: Int = 22, panel: Boolean = false, tint: Int? = null) = GradientDrawable().apply {
+        val fill = tint ?: if (panel) {
+            if (palette.light) 0xd9ffffff.toInt() else 0xcf1c1c1c.toInt()
+        } else {
+            if (palette.light) 0x16000000 else 0x22ffffff
+        }
+        val stroke = if (panel) {
+            if (palette.light) 0x1f000000 else 0x2effffff
+        } else {
+            if (palette.light) 0x1f000000 else 0x2bffffff
+        }
+        setColor(fill)
+        setStroke(dp(1).coerceAtLeast(1), stroke)
+        cornerRadius = dp(radius).toFloat()
+    }
+
+    fun glassTouch(radius: Int = 22, active: Boolean = false, panel: Boolean = false): GradientDrawable {
+        if (active) return touch(palette.accent, radius)
+        val base = if (panel) {
+            if (palette.light) 0xd9ffffff.toInt() else 0xcf1c1c1c.toInt()
+        } else {
+            if (palette.light) 0x16000000 else 0x22ffffff
+        }
+        val pressed = if (panel) {
+            if (palette.light) 0xe8f0f0f0.toInt() else 0xe02a2a2a.toInt()
+        } else {
+            if (palette.light) 0x28000000 else 0x38ffffff
+        }
+        val selected = ColorUtils.compositeColors(0x22facc15, base)
+        return glassSurface(radius, panel, tint = base).apply {
+            setColor(ColorStateList(arrayOf(
+                intArrayOf(android.R.attr.state_pressed, android.R.attr.state_enabled),
+                intArrayOf(android.R.attr.state_focused, android.R.attr.state_enabled),
+                intArrayOf(android.R.attr.state_selected),
+                intArrayOf(),
+            ), intArrayOf(pressed, pressed, selected, base)))
+        }
+    }
+
+    fun glassCircleIcon(
+        symbol: Symbol,
+        label: String,
+        sizeDp: Int = 40,
+        iconDp: Int = 19,
+        color: Int = palette.text,
+        click: () -> Unit,
+    ): IconView = IconView(context, symbol, color).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        iconSize = iconDp
+        contentDescription = label
+        tooltipText = label
+        background = glassTouch(sizeDp / 2)
+        pressFeedback(.90f)
+        setOnClickListener { click() }
+        isFocusable = true
+    }
+
     fun touch(color: Int = Color.TRANSPARENT, radius: Int = 8, showSelection: Boolean = false,
               focusHighlight: Boolean = true) = shape(color, radius).apply {
         val opaque = color != Color.TRANSPARENT
@@ -98,7 +155,7 @@ internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
         gravity = Gravity.CENTER
         minHeight = dp(48)
         setPadding(dp(16), dp(10), dp(16), dp(10))
-        background = touch(if (primary) palette.accent else palette.lifted)
+        background = if (primary) touch(palette.accent, 22) else glassTouch(22)
         pressFeedback(.94f)
         setOnClickListener { click() }
         isFocusable = true
@@ -115,7 +172,7 @@ internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
     fun chip(label: String, active: Boolean = false, click: () -> Unit) = button(label, active, click).apply {
         minHeight = dp(40)
         setPadding(dp(15), dp(8), dp(15), dp(8))
-        background = touch(if (active) palette.accent else palette.lifted, 30)
+        background = glassTouch(30, active = active)
         isSelected = active
     }
 
@@ -335,85 +392,6 @@ internal class IconView(context: Context, var symbol: Symbol, var tint: Int) : V
             ColorUtils.setAlphaComponent(tint, (Color.alpha(tint) * .75f).toInt())
         } else tint
         drawSymbol(canvas, symbol, width, height, side, color, paint, path, rounded, glyphScale)
-    }
-}
-
-internal class SymbolDrawable(
-    private val context: Context,
-    val symbol: Symbol,
-    sizeDp: Int = 22,
-) : Drawable() {
-    private val sizePx = (sizeDp * context.resources.displayMetrics.density + .5f).toInt().coerceAtLeast(1)
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = 1.8f
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val path = Path()
-    private val rounded = CornerPathEffect(1.8f)
-    private var tintList: ColorStateList? = null
-    private var tintColor = Color.WHITE
-    private var alphaValue = 255
-
-    override fun getIntrinsicWidth(): Int = sizePx
-    override fun getIntrinsicHeight(): Int = sizePx
-
-    override fun isStateful(): Boolean = tintList?.isStateful == true
-
-    override fun onStateChange(state: IntArray): Boolean {
-        val list = tintList ?: return false
-        val next = list.getColorForState(state, list.defaultColor)
-        if (next != tintColor) {
-            tintColor = next
-            invalidateSelf()
-            return true
-        }
-        return false
-    }
-
-    override fun setTint(tint: Int) {
-        tintList = null
-        if (tintColor != tint) {
-            tintColor = tint
-            invalidateSelf()
-        }
-    }
-
-    override fun setTintList(tint: ColorStateList?) {
-        tintList = tint
-        val next = tint?.getColorForState(state, tint.defaultColor) ?: Color.WHITE
-        if (tintColor != next) {
-            tintColor = next
-            invalidateSelf()
-        }
-    }
-
-    override fun setAlpha(alpha: Int) {
-        val clamped = alpha.coerceIn(0, 255)
-        if (alphaValue != clamped) {
-            alphaValue = clamped
-            invalidateSelf()
-        }
-    }
-
-    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
-        paint.colorFilter = colorFilter
-        invalidateSelf()
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
-
-    override fun draw(canvas: Canvas) {
-        val w = bounds.width()
-        val h = bounds.height()
-        val side = minOf(w.toFloat(), h.toFloat(), sizePx.toFloat())
-        if (side <= 0f) return
-        val color = ColorUtils.setAlphaComponent(tintColor, (Color.alpha(tintColor) * alphaValue) / 255)
-        canvas.save()
-        canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
-        drawSymbol(canvas, symbol, w, h, side, color, paint, path, rounded)
-        canvas.restore()
     }
 }
 

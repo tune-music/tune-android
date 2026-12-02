@@ -11,7 +11,11 @@ import android.widget.ListView
 import kotlin.math.roundToInt
 
 @SuppressLint("ViewConstructor")
-internal class PlaylistTrackList(context: Context, private val ui: TuneUi) : ListView(context) {
+internal class PlaylistTrackList(
+    context: Context,
+    private val ui: TuneUi,
+    private val headerOffset: Int = 1,
+) : ListView(context) {
     private class TrackDrag(val from: Int, val last: Int, val drop: (Int, Int) -> Unit)
 
     private var drag: TrackDrag? = null
@@ -84,7 +88,7 @@ internal class PlaylistTrackList(context: Context, private val ui: TuneUi) : Lis
             y <= (getChildAt(0)?.top ?: 0) -> firstVisiblePosition
             else -> lastVisiblePosition
         }
-        target = (nearest - 1).coerceIn(0, active.last) // Position zero contains the playlist header.
+        target = (nearest - headerOffset).coerceIn(0, active.last)
         invalidate()
     }
 
@@ -92,14 +96,14 @@ internal class PlaylistTrackList(context: Context, private val ui: TuneUi) : Lis
         super.dispatchDraw(canvas)
         val active = drag ?: return
         if (target < 0 || target == active.from) return
-        val row = getChildAt(target + 1 - firstVisiblePosition) ?: return
+        val row = getChildAt(target + headerOffset - firstVisiblePosition) ?: return
         val y = (if (target < active.from) row.top else row.bottom).toFloat()
         canvas.drawLine(ui.dp(16).toFloat(), y, (width - ui.dp(16)).toFloat(), y, marker)
     }
 
     override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
         val active = drag
-        if (active == null || child !== getChildAt(active.from + 1 - firstVisiblePosition)) {
+        if (active == null || child !== getChildAt(active.from + headerOffset - firstVisiblePosition)) {
             return super.drawChild(canvas, child, drawingTime)
         }
         val layer = canvas.saveLayerAlpha(child.left.toFloat(), child.top.toFloat(),
