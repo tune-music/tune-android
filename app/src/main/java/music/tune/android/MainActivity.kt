@@ -183,6 +183,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var trending = false
     private var waveHead: HomeWaveHead? = null
     private var cachedHomeWaveHead: HomeWaveHead? = null
+    private var homeSegment: TuneGlassSegmentControl? = null
     private var cachedHomeKey: HomeRowsKey? = null
     private var cachedHomeRows: List<Row>? = null
     private var homeError: String? = null
@@ -228,6 +229,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var downloadsDiskKey: Pair<Int, Int>? = null
     private var downloadsDiskJob: Job? = null
     private var searchField: EditText? = null
+    private var searchFilters: LinearLayout? = null
+    private var searchFiltersKey: Pair<Boolean, Int>? = null
+    private var searchTopFade: View? = null
     private var suggestions: LinearLayout? = null
     private var discovery: List<Shelf> = emptyList()
     private var suggestionJob: Job? = null
@@ -611,6 +615,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             trending = false
             waveHead = null
             cachedHomeWaveHead = null
+            homeSegment = null
             cachedHomeKey = null
             cachedHomeRows = null
             homeLoaded = false
@@ -634,6 +639,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (account == null) {
             waveHead = null
             cachedHomeWaveHead = null
+            homeSegment = null
             cachedHomeKey = null
             cachedHomeRows = null
             userId = null
@@ -745,6 +751,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         bottomDock = null
         glassNav = null
         selectionBar = null
+        homeSegment = null
+        searchFilters = null
+        searchFiltersKey = null
+        searchTopFade = null
         toastHost = null
         toastPill = null
         root.setBackgroundColor(Color.BLACK)
@@ -906,6 +916,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
             selectionBar?.visibility = View.GONE
         }
         searchField = null
+        searchFilters = null
+        searchFiltersKey = null
+        searchTopFade = null
         suggestions = null
         toolbarTitle = null
         detailToolbar = null
@@ -975,6 +988,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         var searchStage: FrameLayout? = null
         var searchBackdropContainer: FrameLayout? = null
         var searchTopBlur: View? = null
+        var searchHeaderView: LinearLayout? = null
         val topBar = if (current.screen == Screen.SEARCH) {
             content.isFocusableInTouchMode = true
             content.requestFocus()
@@ -987,19 +1001,23 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }.also {
                 searchStage.addView(it, FrameLayout.LayoutParams(-1, -1))
             }
-            val fadeColor = ColorUtils.setAlphaComponent(ui.palette.background, if (ui.palette.light) 190 else 210)
+            val fadeColor = ColorUtils.setAlphaComponent(ui.palette.background, if (ui.palette.light) 200 else 220)
             searchTopBlur = View(this).apply {
                 background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(fadeColor, Color.TRANSPARENT))
                 isClickable = false
                 isFocusable = false
             }
+            searchTopFade = searchTopBlur
             val searchHeader = ui.column().apply {
                 clipChildren = false
                 clipToPadding = false
                 addView(searchBar(), ui.full())
+                addView(ui.column().also { searchFilters = it }, ui.full())
                 addView(ui.column().also { suggestions = it }, ui.full())
             }
+            searchHeaderView = searchHeader
             searchStage.addView(searchHeader, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+            updateSearchFilters()
             updateSuggestions(searchText)
             null
         } else {
@@ -1033,7 +1051,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 cacheColorHint = if (current.screen == Screen.HOME) Color.TRANSPARENT else ui.palette.background
                 val topPad = when {
                     current.screen == Screen.HOME -> ui.dp(48)
-                    current.screen == Screen.SEARCH -> ui.dp(68)
+                    current.screen == Screen.SEARCH -> ui.dp(108)
                     else -> 0
                 }
                 setPadding(0, topPad, 0, ui.dp(8))
@@ -1085,7 +1103,24 @@ class MainActivity : ComponentActivity(), Player.Listener {
             } else if (searchBackdropContainer != null) {
                 searchBackdropContainer.addView(pageContainer, FrameLayout.LayoutParams(-1, -1))
                 searchTopBlur?.let { blur ->
-                    searchBackdropContainer.addView(blur, FrameLayout.LayoutParams(-1, ui.dp(74), Gravity.TOP))
+                    searchBackdropContainer.addView(blur, FrameLayout.LayoutParams(-1, ui.dp(120), Gravity.TOP))
+                }
+                searchHeaderView?.addOnLayoutChangeListener { header, _, _, _, _, _, _, _, _ ->
+                    val headerH = header.height
+                    if (headerH <= 0) return@addOnLayoutChangeListener
+                    searchTopFade?.let { fade ->
+                        val fadeH = headerH + ui.dp(14)
+                        if (fade.layoutParams?.height != fadeH) {
+                            fade.layoutParams = FrameLayout.LayoutParams(-1, fadeH, Gravity.TOP)
+                        }
+                    }
+                    val oldPad = pageList.paddingTop
+                    if (oldPad != headerH) {
+                        val wasAtTop = pageList.childCount == 0 ||
+                            (pageList.firstVisiblePosition == 0 && (pageList.getChildAt(0)?.top ?: oldPad) >= oldPad - ui.dp(2))
+                        pageList.setPadding(pageList.paddingLeft, headerH, pageList.paddingRight, pageList.paddingBottom)
+                        if (wasAtTop) pageList.setSelectionFromTop(0, 0)
+                    }
                 }
             } else {
                 content.addView(pageContainer, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -1337,7 +1372,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun searchBar(): View = ui.row().apply {
-        setPadding(ui.dp(16), ui.dp(6), ui.dp(16), ui.dp(10))
+        setPadding(ui.dp(16), ui.dp(6), ui.dp(16), ui.dp(6))
         val field = EditText(this@MainActivity).apply {
             hint = searchHint()
             setText(searchDraft)
@@ -1470,20 +1505,42 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val state = searchPages[searchFilter] ?: return
         val page = list ?: return
         state.firstVisible = page.firstVisiblePosition
-        state.top = page.getChildAt(0)?.top ?: 0
+        state.top = (page.getChildAt(0)?.top ?: page.paddingTop) - page.paddingTop
+    }
+
+    private fun updateSearchFilters() {
+        val host = searchFilters ?: return
+        val key = searchText.isEmpty() to searchFilter
+        if (searchFiltersKey == key && host.childCount > 0) return
+        searchFiltersKey = key
+        host.removeAllViews()
+        if (searchText.isEmpty()) {
+            val byLyrics = FILTERS[searchFilter].second == "lyrics"
+            host.addView(horizontal(listOf(ui.chip("По тексту", active = byLyrics) {
+                searchType(if (byLyrics) 0 else FILTERS.lastIndex)
+            })), ui.full())
+        } else {
+            val selected = searchFilter
+            val filters = FILTERS.mapIndexed { index, (label, _) ->
+                ui.chip(label, active = index == searchFilter) { searchType(index) }
+            }
+            host.addView(horizontal(filters).apply {
+                addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                    val chip = filters[selected]
+                    if (chip.right > scrollX + width || chip.left < scrollX) {
+                        scrollTo(chip.left - ui.dp(16), 0)
+                    }
+                }
+            }, ui.full())
+        }
     }
 
     private fun loadSearch(append: Boolean = false, debounce: Boolean = false, refreshFirstPage: Boolean = false) {
         pageJob?.cancel()
         val query = searchText
+        updateSearchFilters()
         if (query.isEmpty()) {
             fun showDiscovery() = rows(buildList {
-                val byLyrics = FILTERS[searchFilter].second == "lyrics"
-                add(Row.Layout {
-                    horizontal(listOf(ui.chip("По тексту", active = byLyrics) {
-                        searchType(if (byLyrics) 0 else FILTERS.lastIndex)
-                    }))
-                })
                 val recent = recentSearches()
                 if (recent.isNotEmpty()) {
                     add(section("Вы искали", "Очистить") {
@@ -1562,14 +1619,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     searchRows(keepScroll = true, pagination = SearchPagination.RETRY)
                 }
                 visibleResults -> if (!store.offline) toast(error)
-                else -> rows(listOf(filterBar(), Row.Layout {
+                else -> rows(listOf(Row.Layout {
                     ui.pagePlaceholder(Symbol.WIFI_OFF, "Не удалось выполнить поиск", error) { loadSearch() }
                 }))
             }
         }) {
             val uri = Uri.parse(query)
             if (uri.scheme in setOf("https", "tune", "music-application", "yandexmusic") && !append) {
-                rows(listOf(filterBar(), shortcut(Symbol.LINK, query) { openLink(uri) }))
+                rows(listOf(shortcut(Symbol.LINK, query) { openLink(uri) }))
                 return@action
             }
             if (!append && previous == null) {
@@ -1579,7 +1636,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     searchPages[filter] = SearchPage(cached.copy(hasMore = hasMore), 0)
                     searchRows()
                     visibleResults = true
-                } else rows(listOf(filterBar(), Row.Layout { ui.loadingRows(8) }))
+                } else rows(listOf(Row.Layout { ui.loadingRows(8) }))
                 if (store.offline && cached != null) return@action
             }
             if (debounce) delay(300)
@@ -1610,21 +1667,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    private fun filterBar() = Row.Layout {
-        val selected = searchFilter
-        val filters = FILTERS.mapIndexed { index, (label, _) ->
-            ui.chip(label, active = index == searchFilter) { searchType(index) }
-        }
-        horizontal(filters).apply {
-            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                val chip = filters[selected]
-                if (chip.right > scrollX + width || chip.left < scrollX) {
-                    scrollTo(chip.left - ui.dp(16), 0)
-                }
-            }
-        }
-    }
-
     private fun searchType(index: Int) {
         if (index == searchFilter) return
         saveSearchPosition()
@@ -1646,7 +1688,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val searchContext = PlayContext("search", searchText, "Поиск")
         val podcastContext = PlayContext("search", searchText, "Подкасты")
         rows(buildList {
-            add(filterBar())
             if (all) searchResult.best?.let { best ->
                 add(heading("Лучший результат"))
                 val podcast = (best as? SearchBest.Song)?.track?.isPodcastEpisode == true
@@ -1684,7 +1725,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     addAll(if (all) tracks.take(5) else tracks)
                 }
             }
-            if (size == 1) add(Row.Layout {
+            if (isEmpty()) add(Row.Layout {
                 ui.pagePlaceholder(Symbol.SEARCH, "Ничего не найдено",
                     if (FILTERS[searchFilter].second == "lyrics") "Попробуйте другую строку из песни." else "")
             })
@@ -1851,7 +1892,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val shelves = if (trending) page.trends else page.personal
         val stations = shelves.flatMap { it.cards }.filter { it.kind == Kind.WAVE }.distinctBy { it.key }
         val built = buildList {
-            if (page.trends.isNotEmpty()) add(Row.Layout(cache = true, ::homeTabs))
+            if (page.trends.isNotEmpty()) add(Row.Layout(make = ::homeTabs))
             if (!trending) {
                 add(Row.WaveHead)
                 if (offlineOrError) {
@@ -1934,26 +1975,27 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    private fun homeTabs() = ui.column().apply {
-        setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(12))
-        addView(ui.row().apply {
-            setPadding(ui.dp(2), ui.dp(2), ui.dp(2), ui.dp(2))
-            background = ui.shape(ui.palette.panel, 9)
-            listOf("Для вас", "Тренды").forEachIndexed { index, label ->
-                val selected = (index == 1) == trending
-                addView(ui.text(label, 14, bold = selected).apply {
-                    gravity = Gravity.CENTER
-                    isSelected = selected
-                    background = ui.touch(if (selected) ui.palette.lifted else Color.TRANSPARENT, 7)
-                    setOnClickListener {
-                        trending = index == 1
-                        showHome()
-                        if (!trending) updateWaveContent()
-                    }
-                    isFocusable = true
-                }, LinearLayout.LayoutParams(0, ui.dp(30), 1f))
+    private fun homeTabs(): View {
+        val seg = homeSegment ?: TuneGlassSegmentControl(this, ui).apply {
+            setItems(listOf("Для вас", "Тренды"))
+            onSelected = { idx ->
+                val next = idx == 1
+                if (trending != next) {
+                    trending = next
+                    showHome()
+                    if (!trending) updateWaveContent()
+                }
             }
-        }, ui.full())
+            homeSegment = this
+        }
+        seg.setSelectedQuietly(if (trending) 1 else 0)
+        (seg.parent as? ViewGroup)?.removeView(seg)
+        return ui.column().apply {
+            clipChildren = false
+            clipToPadding = false
+            setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(12))
+            addView(seg, ui.full())
+        }
     }
 
     private fun updateWordCard() {
