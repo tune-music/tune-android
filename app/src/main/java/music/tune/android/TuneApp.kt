@@ -776,6 +776,17 @@ internal class MusicStore(val context: Context) {
             val remoteTimed = tracks.filterNot {
                 it.id in pending || it.id in localIds || (!catalogEnabled && versions.isSyntheticTrackId(it.id))
             }.map { it to it.addedAt }
+            if (tracks.isNotEmpty() && tracks.all { it.addedAt == null }) {
+                val allowedLocal = (localIds + pending.filterValues { it > 0 }.keys)
+                val existingIds = tracks.mapTo(HashSet()) { it.id }
+                val localById = (localTimed + emptyList()).associateBy { it.first.id }
+                val newLocal = localTimed.map { it.first }.filter { it.id !in existingIds }
+                val keptExisting = tracks.filter { tr ->
+                    if (versions.isSyntheticTrackId(tr.id)) tr.id in allowedLocal && (catalogEnabled || !versions.isSyntheticTrackId(tr.id))
+                    else true
+                }.map { tr -> localById[tr.id]?.first ?: tr }
+                return (newLocal + keptExisting).distinctBy { it.id }
+            }
             return mergeTimedDesc(localTimed, remoteTimed) { it.id }
         }
         var cacheHasTracks = false

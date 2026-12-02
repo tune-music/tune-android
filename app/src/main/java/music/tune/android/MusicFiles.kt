@@ -227,11 +227,18 @@ internal class MusicFiles(private val store: MusicStore) {
     }
 
     private fun updateIndex(uid: String, track: Track, edition: AudioEdition?, sourceUrl: String? = null) = synchronized(this) {
-        val others = downloadEntries(uid).filterNot { it.text("id") == track.id }
-        val tracks = if (edition == null) others else {
+        val entries = downloadEntries(uid)
+        val tracks = if (edition == null) {
+            entries.filterNot { it.text("id") == track.id }
+        } else {
             val row = track.stored().put("audioEdition", edition.name)
             if (sourceUrl != null) row.put("audioSourceUrl", sourceUrl)
-            listOf(row) + others
+            val existingIdx = entries.indexOfFirst { it.text("id") == track.id }
+            if (existingIdx >= 0) {
+                entries.toMutableList().apply { set(existingIdx, row) }
+            } else {
+                listOf(row) + entries
+            }
         }
         val assets = if (edition == null) pendingAssets(uid) - track.id else pendingAssets(uid) + track.id
         store.preferences.edit().putString("downloads:$uid", JSONArray(tracks).toString())
