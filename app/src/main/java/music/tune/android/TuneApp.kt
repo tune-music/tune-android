@@ -111,6 +111,7 @@ internal class MusicStore(val context: Context) {
     private val searchCache = SearchCache(context.cacheDir)
     private val artistCoverCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val trackFiltersMemory = java.util.concurrent.ConcurrentHashMap<String, List<TrackFilter>>()
+    private val tracksMemory = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<Track>>>()
     @Volatile private var artistCoverCacheLoaded = false
     @Volatile private var token: String? = preferences.getString("activeAccount", null)?.let(vault::read) ?: vault.read()
 
@@ -559,6 +560,7 @@ internal class MusicStore(val context: Context) {
         automaticDownloads?.cancel()
         cancelPendingCatalogSync()
         trackFiltersMemory.clear()
+        tracksMemory.clear()
         token = value
         setProfile(account)
         offline = false
@@ -592,6 +594,7 @@ internal class MusicStore(val context: Context) {
         files.switchUser(null)
         waveExtras.resetUser(null)
         trackFiltersMemory.clear()
+        tracksMemory.clear()
         uploads.resume()
         offline = false
         preferences.edit().remove("profile").remove("activeAccount").apply()
@@ -834,7 +837,7 @@ internal class MusicStore(val context: Context) {
 
     suspend fun likedTracks(onPreview: ((List<Track>) -> Unit)? = null): List<Track> {
         val uid = requireUser().uid
-        withContext(Dispatchers.IO) { versions.ensureLoaded(network = false) }
+        if (!versions.hasDiskCachesLoaded()) withContext(Dispatchers.IO) { versions.ensureLoaded(network = false) }
         fun includePending(tracks: List<Track>): List<Track> {
             val pending = pendingRestoredLikes(uid)
             val localEntries = if (catalogEnabled) catalogLibrary.likedTrackEntries(uid) else emptyList()
@@ -863,14 +866,15 @@ internal class MusicStore(val context: Context) {
             }
             return mergeTimedDesc(localTimed, remoteTimed) { it.id }
         }
+        suspend fun mergePending(tracks: List<Track>): List<Track> = withContext(Dispatchers.Default) {
+            includePending(tracks)
+        }
         var cacheHasTracks = false
         var firstPage: List<Track>? = null
-        val onCached = onPreview?.let { display ->
-            { tracks: List<Track> ->
-                val merged = includePending(tracks)
-                cacheHasTracks = merged.isNotEmpty()
-                display(merged)
-            }
+        val onCached: (suspend (List<Track>) -> Unit)? = if (onPreview == null) null else { tracks ->
+            val merged = mergePending(tracks)
+            cacheHasTracks = merged.isNotEmpty()
+            onPreview(merged)
         }
         return try {
             val tracks = cachedTracks("likes", onCached) {
@@ -886,9 +890,9 @@ internal class MusicStore(val context: Context) {
                     online { tracks(ids) }
                 }
             }
-            includePending(tracks.ifEmpty { firstPage.orEmpty() })
+            mergePending(tracks.ifEmpty { firstPage.orEmpty() })
         } catch (error: IOException) {
-            includePending(firstPage.orEmpty()).ifEmpty { throw error }
+            mergePending(firstPage.orEmpty()).ifEmpty { throw error }
         }
     }
 
@@ -1071,31 +1075,39 @@ internal class MusicStore(val context: Context) {
         }
     }
 
-    suspend fun cachedTracks(key: String, onCached: ((List<Track>) -> Unit)? = null, load: suspend () -> List<Track>): List<Track> {
+    suspend fun cachedTracks(key: String, onCached: (suspend (List<Track>) -> Unit)? = null, load: suspend () -> List<Track>): List<Track> {
         val uid = requireUser().uid
-        val cache = AtomicFile(File(context.cacheDir, "tracks-${digest("$uid:$key")}.json"))
-        suspend fun readTracks() = readCache(cache) { raw ->
-            val tracks = JSONArray(raw).objects().mapNotNull { obj ->
-                val track = Track.parse(obj) ?: return@mapNotNull null
-                if (allowsPluginAudio(uid, track.id) && versions.hasAudio(track.id)) {
-                    val isCatalog = allowsCatalog(uid, track.id) && versions.isCatalogTrack(track.id)
-                    val isFck = !isCatalog && allowsAlternate(uid, track.id) && versions.hasFckAudio(track.id)
-                    track.copy(unavailable = false, catalog = isCatalog, alternate = isFck)
-                } else {
-                    track
+        val memKey = "$uid:$key"
+        val cache = AtomicFile(File(context.cacheDir, "tracks-${digest(memKey)}.json"))
+        fun filterCached(tracks: List<Track>): List<Track> = when (key) {
+            "likes" -> tracks.filter { it.id in likes.value }
+            "dislikes" -> tracks.filter { it.id in dislikes.value }
+            else -> tracks
+        }
+        suspend fun readTracks(): List<Track>? {
+            val ver = catalogVersion.value
+            tracksMemory[memKey]?.takeIf { it.first == ver }?.second?.let { return filterCached(it) }
+            val rawTracks = readCache(cache) { raw ->
+                JSONArray(raw).objects().mapNotNull { obj ->
+                    val track = Track.parse(obj) ?: return@mapNotNull null
+                    if (allowsPluginAudio(uid, track.id) && versions.hasAudio(track.id)) {
+                        val isCatalog = allowsCatalog(uid, track.id) && versions.isCatalogTrack(track.id)
+                        val isFck = !isCatalog && allowsAlternate(uid, track.id) && versions.hasFckAudio(track.id)
+                        track.copy(unavailable = false, catalog = isCatalog, alternate = isFck)
+                    } else {
+                        track
+                    }
                 }
-            }
-            when (key) {
-                "likes" -> tracks.filter { it.id in likes.value }
-                "dislikes" -> tracks.filter { it.id in dislikes.value }
-                else -> tracks
-            }
+            } ?: return null
+            tracksMemory[memKey] = ver to rawTracks
+            return filterCached(rawTracks)
         }
         val saved = if (onCached != null) readTracks() else null
         if (saved != null) onCached?.invoke(saved)
         if (offline && saved != null) return saved
         try {
             val tracks = load()
+            tracksMemory[memKey] = catalogVersion.value to tracks
             withContext(Dispatchers.IO) {
                 optional { cache.writeText(JSONArray(tracks.map { it.stored() }).toString()) }
             }
@@ -1138,6 +1150,9 @@ internal class MusicStore(val context: Context) {
 
     private fun trackFiltersFile(uid: String, place: String) =
         AtomicFile(File(context.cacheDir, "filters-${digest("$uid:$place")}.json"))
+
+    fun cachedTrackFiltersInMemory(place: String): List<TrackFilter>? =
+        profile.value?.uid?.let { trackFiltersMemory["$it:$place"] }
 
     fun cachedTrackFilters(place: String): List<TrackFilter>? {
         val uid = profile.value?.uid ?: return null

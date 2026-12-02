@@ -274,7 +274,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var toastHost: View? = null
     private var toastPill: TextView? = null
     private var toastHide: Runnable? = null
-    private var animateTabFade = false
+    private val ruCollator: java.text.Collator by lazy { java.text.Collator.getInstance(Locale.forLanguageTag("ru")) }
+    private var lastSystemBarLight: Boolean? = null
+    private var lastStatusBarColor: Int? = null
     private var libraryQueuedCount = -1
     private var systemInsets = Insets.NONE
     private var imeBottom = 0
@@ -854,7 +856,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
         } else {
             val destination = paths.getValue(next)
             if (destination.any { it.screen == Screen.SETTINGS }) destination.clear()
-            animateTabFade = true
         }
         searchDraft = searchField?.text?.toString() ?: searchDraft
         tab = next
@@ -868,14 +869,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun push(screen: Screen, card: Card? = null) {
         hideKeyboard()
         closePlayer()
-        val offlineTrackList = (store.offline || !hasNetwork()) && (
-            screen == Screen.LIKES ||
-                screen == Screen.HISTORY ||
-                (screen == Screen.DETAILS && card?.kind != Kind.ARTIST) ||
-                screen == Screen.ARTIST_TRACKS ||
-                screen == Screen.ARTIST_COLLECTION ||
-                screen == Screen.ARTIST_WAVE
-            )
+        val trackListScreen = screen == Screen.LIKES ||
+            screen == Screen.HISTORY ||
+            (screen == Screen.DETAILS && card?.kind != Kind.ARTIST) ||
+            screen == Screen.ARTIST_TRACKS ||
+            screen == Screen.ARTIST_COLLECTION ||
+            screen == Screen.ARTIST_WAVE
+        val offlineTrackList = trackListScreen && (store.offline || !hasNetwork())
         stack.addLast(Route(screen, card).apply { downloadedOnly = offlineTrackList })
         render()
     }
@@ -1132,13 +1132,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
             } else {
                 content.addView(pageContainer, LinearLayout.LayoutParams(-1, 0, 1f))
             }
-            if (animateTabFade) {
-                animateTabFade = false
-                if (ValueAnimator.areAnimatorsEnabled()) {
-                    pageContainer.alpha = 0f
-                    pageContainer.animate().alpha(1f).setDuration(180).setInterpolator(DecelerateInterpolator()).start()
-                }
-            }
         }
         if (current.filterVisible) showTrackFilter(focus = false)
         bottomEdgeBlur?.let { blur ->
@@ -1152,9 +1145,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         closingPlayer?.bringToFront()
         videoPanel?.view?.bringToFront()
         applySystemInsets()
-        ViewCompat.requestApplyInsets(root)
+        if (systemInsets == Insets.NONE) ViewCompat.requestApplyInsets(root)
         updatePlaying()
-        updateDockInsets()
         updateSystemBars()
         if (current.screen == Screen.HOME) updateWaveContent()
         load(current)
@@ -2374,8 +2366,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun library() {
         val byName = store.preferences.getBoolean("playlistsByName", false)
-        val sort = compareBy<Card, String>(java.text.Collator.getInstance(Locale.forLanguageTag("ru"))) { it.title }
-        fun playlistCards(items: List<Card>, own: Boolean) = (if (byName) items.sortedWith(sort) else items).map { card ->
+        val sort = if (byName) compareBy<Card, String>(ruCollator) { it.title } else null
+        fun playlistCards(items: List<Card>, own: Boolean) = (if (sort != null) items.sortedWith(sort) else items).map { card ->
             val sub = if (own) {
                 if (card.trackCount > 0) trackCount(card.trackCount) else card.subtitle
             } else {
@@ -2612,7 +2604,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val tracks = when (screen) {
                 Screen.LIKES -> store.likedTracks(onCached)
                 Screen.DISLIKES -> store.dislikedTracksList()
-                else -> store.cachedTracks("history", onCached) { store.online { history() } }
+                else -> store.cachedTracks("history", onCached?.let { cb -> { cb(it) } }) { store.online { history() } }
             }
             trackRowsForPage(tracks)
         }
@@ -3232,7 +3224,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun preloadTrackChips(key: String) {
         if (trackChips.isEmpty()) {
-            val cached = store.cachedTrackFilters(key).orEmpty()
+            val cached = store.cachedTrackFiltersInMemory(key).orEmpty()
             if (cached.isNotEmpty()) {
                 trackChips = cached
                 if (selectedTrackChip != null && cached.none { it.id == selectedTrackChip }) {
@@ -3253,14 +3245,28 @@ class MainActivity : ComponentActivity(), Player.Listener {
             selectedTrackChip = null
             return
         }
-        val cached = trackChipsCache[cacheKey] ?: store.cachedTrackFilters(key)
+        val cached = trackChipsCache[cacheKey] ?: store.cachedTrackFiltersInMemory(key)
         if (cached != null) {
             trackChipsCache[cacheKey] = cached
             trackChips = cached
             if (selectedTrackChip != null && cached.none { it.id == selectedTrackChip }) selectedTrackChip = null
         }
-        if (store.offline || !hasNetwork()) return
+        val offlineOrDisconnected = store.offline || !hasNetwork()
+        if (cached != null && offlineOrDisconnected) return
         trackChipsJob = lifecycleScope.launch {
+            if (cached == null) {
+                val disk = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    store.cachedTrackFilters(key)
+                }
+                if (disk != null && trackChipsKey == cacheKey) {
+                    trackChipsCache[cacheKey] = disk
+                    val changedDisk = disk != trackChips
+                    trackChips = disk
+                    if (selectedTrackChip != null && disk.none { it.id == selectedTrackChip }) selectedTrackChip = null
+                    if (changedDisk) updateTrackFilter()
+                }
+            }
+            if (offlineOrDisconnected) return@launch
             val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 optional { store.online { trackFilters(ids) } }
             } ?: return@launch
@@ -3304,16 +3310,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun visibleTracks(tracks: List<Track>): List<Track> {
         val query = trackFilter.trim()
         val chipTracks = activeChipTracks()
-        val filtered = tracks.filter { track ->
+        if (query.isEmpty() && !onlyDownloaded && chipTracks == null && trackOrder == TrackOrder.ORIGINAL) {
+            return tracks
+        }
+        val filtered = if (query.isEmpty() && !onlyDownloaded && chipTracks == null) tracks else tracks.filter { track ->
             (!onlyDownloaded || store.files.has(track)) &&
                 (chipTracks == null || track.id in chipTracks) &&
                 (query.isEmpty() || track.title.contains(query, ignoreCase = true) || track.artistText.contains(query, ignoreCase = true))
         }
-        val order = java.text.Collator.getInstance(Locale.forLanguageTag("ru"))
         return when (trackOrder) {
             TrackOrder.ORIGINAL -> filtered
-            TrackOrder.TITLE -> filtered.sortedWith(compareBy(order) { it.title })
-            TrackOrder.ARTIST -> filtered.sortedWith(compareBy(order) { it.artistText })
+            TrackOrder.TITLE -> filtered.sortedWith(compareBy(ruCollator) { it.title })
+            TrackOrder.ARTIST -> filtered.sortedWith(compareBy(ruCollator) { it.artistText })
             TrackOrder.RECENT -> filtered.sortedWith(compareBy<Track> { it.addedAt == null }.thenByDescending { it.addedAt ?: Long.MIN_VALUE })
             TrackOrder.OLDEST -> filtered.sortedWith(compareBy<Track> { it.addedAt == null }.thenBy { it.addedAt ?: Long.MAX_VALUE })
         }
@@ -4264,7 +4272,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun hideKeyboard() {
-        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0)
+        val needHide = imeBottom > systemInsets.bottom ||
+            currentFocus is EditText ||
+            searchField?.hasFocus() == true ||
+            filterField?.hasFocus() == true ||
+            lyricsMirrorField?.hasFocus() == true
+        if (needHide) {
+            getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0)
+        }
         searchField?.clearFocus()
         filterField?.clearFocus()
         lyricsMirrorField?.clearFocus()
@@ -5815,11 +5830,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun updateSystemBars() {
         val light = ui.palette.light && userId != null && playerPanel == null && videoPanel == null
-        @Suppress("DEPRECATION")
-        window.statusBarColor = if (playerPanel == null && videoPanel == null) detailChrome else Color.TRANSPARENT
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = light
-            isAppearanceLightNavigationBars = light
+        val barColor = if (playerPanel == null && videoPanel == null) detailChrome else Color.TRANSPARENT
+        if (lastStatusBarColor != barColor) {
+            lastStatusBarColor = barColor
+            @Suppress("DEPRECATION")
+            window.statusBarColor = barColor
+        }
+        if (lastSystemBarLight != light) {
+            lastSystemBarLight = light
+            WindowCompat.getInsetsController(window, window.decorView).apply {
+                isAppearanceLightStatusBars = light
+                isAppearanceLightNavigationBars = light
+            }
         }
     }
 

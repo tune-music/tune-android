@@ -77,6 +77,10 @@ internal class MusicFiles(private val store: MusicStore) {
     @Volatile private var coverFolder: File? = null
     private val savedCoverNames = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var coverIndexReady = false
+    @Volatile private var fileIndexUid: String? = null
+    private val audioFileNames = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var fileIndexReady = false
+    @Volatile private var cachedDownloaded: Pair<String, List<Track>>? = null
 
     private fun accountFolder(uid: String) = File(context.filesDir, "music/${digest(uid)}")
     private fun directory(uid: String) = accountFolder(uid).apply { mkdirs() }
@@ -165,9 +169,23 @@ internal class MusicFiles(private val store: MusicStore) {
         true
     }
 
-    fun hasId(id: String): Boolean = store.profile.value?.uid?.let { downloaded(it, id) != null } == true
+    fun hasId(id: String): Boolean {
+        val uid = store.profile.value?.uid ?: return false
+        if (fileIndexUid == uid && fileIndexReady) {
+            val prefix = key(id)
+            return EXTENSIONS.any { "$prefix.$it" in audioFileNames }
+        }
+        return downloaded(uid, id) != null
+    }
     fun has(track: Track): Boolean = hasId(track.id)
-    fun hasReplacement(track: Track): Boolean = store.profile.value?.uid?.let { local(it, track.id) != null } == true
+    fun hasReplacement(track: Track): Boolean {
+        val uid = store.profile.value?.uid ?: return false
+        if (fileIndexUid == uid && fileIndexReady) {
+            val prefix = key(track.id, "local")
+            return EXTENSIONS.any { "$prefix.$it" in audioFileNames }
+        }
+        return local(uid, track.id) != null
+    }
     fun selectedVersion(uid: String, id: String) = store.preferences.getString("edition:${digest("$uid:$id")}", "auto") ?: "auto"
 
     fun selectVersion(track: Track, value: String) {
@@ -179,8 +197,11 @@ internal class MusicFiles(private val store: MusicStore) {
 
     fun downloaded(): List<Track> {
         val uid = store.profile.value?.uid ?: return emptyList()
+        cachedDownloaded?.takeIf { it.first == uid }?.second?.let { return it }
         return synchronized(this) {
+            cachedDownloaded?.takeIf { it.first == uid }?.second?.let { return@synchronized it }
             index(uid).mapNotNull { track -> downloaded(uid, track.id)?.let { track.copy(addedAt = it.lastModified().takeIf { time -> time > 0 }) } }
+                .also { cachedDownloaded = uid to it }
         }
     }
 
@@ -218,6 +239,7 @@ internal class MusicFiles(private val store: MusicStore) {
         entry.put("title", track.title).remove("version")
         entry.put("artists", track.stored().getJSONArray("artists"))
         store.preferences.edit().putString("downloads:$uid", JSONArray(entries).toString()).apply()
+        cachedDownloaded = null
         _revision.value++
     }
 
@@ -253,6 +275,7 @@ internal class MusicFiles(private val store: MusicStore) {
         val assets = if (edition == null) pendingAssets(uid) - track.id else pendingAssets(uid) + track.id
         store.preferences.edit().putString("downloads:$uid", JSONArray(tracks).toString())
             .putStringSet("downloadAssets:$uid", assets).apply()
+        cachedDownloaded = null
     }
 
     private fun deleteAlternateStreamCache(uid: String, id: String) {
@@ -332,6 +355,7 @@ internal class MusicFiles(private val store: MusicStore) {
             }
             if (metaChanged) {
                 store.preferences.edit().putString("downloads:$uid", JSONArray(updatedRows).toString()).apply()
+                cachedDownloaded = null
             }
         }
         if (metaChanged) _revision.value++
@@ -362,14 +386,25 @@ internal class MusicFiles(private val store: MusicStore) {
         savedCoverNames.clear()
         coverIndexUid = uid
         val folder = uid?.let { File(accountFolder(it), "covers") }
+        val audioDir = uid?.let(::accountFolder)
         coverFolder = folder
-        if (uid != null && folder != null) {
+        fileIndexReady = false
+        audioFileNames.clear()
+        cachedDownloaded = null
+        fileIndexUid = uid
+        if (uid != null && folder != null && audioDir != null) {
             store.scope.launch(Dispatchers.IO) {
                 val names = folder.list()
                 if (coverIndexUid == uid) {
                     if (names != null) savedCoverNames.addAll(names.asList())
                     coverIndexReady = true
                 }
+                val audioNames = audioDir.list()
+                if (fileIndexUid == uid) {
+                    if (audioNames != null) audioFileNames.addAll(audioNames.asList())
+                    fileIndexReady = true
+                }
+                downloaded()
             }
         }
         _paused.value = uid != null && store.preferences.getBoolean("downloadsPaused:$uid", false)
@@ -404,8 +439,10 @@ internal class MusicFiles(private val store: MusicStore) {
     }
 
     fun resumeForegroundQueue() {
-        resumeDownloadAssets()
-        syncReplacements()
+        store.scope.launch(Dispatchers.IO) {
+            resumeDownloadAssets()
+            syncReplacements()
+        }
         if (pending.isEmpty() || _paused.value || store.offline) return
         if (job?.isActive == true) startDownloadService() else startQueue()
     }
@@ -560,7 +597,10 @@ internal class MusicFiles(private val store: MusicStore) {
                 val newId = trackRedirects[id]
                 val orphanedSynthetic = newId == null && store.versions.isSyntheticTrackId(id) && id !in activeTrackIds
                 if (newId == null && !orphanedSynthetic) continue
-                downloaded(uid, id)?.delete()
+                val removedFile = downloaded(uid, id)
+                if (removedFile != null && removedFile.delete()) {
+                    audioFileNames.remove(removedFile.name)
+                }
                 deleteAlternateStreamCache(uid, id)
                 words(uid, id).delete()
                 updateIndex(uid, track, edition = null)
@@ -582,8 +622,12 @@ internal class MusicFiles(private val store: MusicStore) {
         withContext(Dispatchers.IO) {
             synchronized(this@MusicFiles) {
                 val cover = index(uid).firstOrNull { it.id == track.id }?.cover ?: track.cover
-                downloaded(uid, track.id)?.let { if (!it.delete()) throw MusicError("Не удалось удалить загрузку") }
+                downloaded(uid, track.id)?.let {
+                    if (!it.delete()) throw MusicError("Не удалось удалить загрузку")
+                    audioFileNames.remove(it.name)
+                }
                 updateIndex(uid, track, edition = null)
+                cachedDownloaded = null
                 words(uid, track.id).delete()
                 if (cover != null && index(uid).none { it.cover == cover }) {
                     val artFile = artwork(uid, cover)
@@ -609,7 +653,10 @@ internal class MusicFiles(private val store: MusicStore) {
     suspend fun removeReplacement(track: Track) {
         val uid = store.requireUser().uid
         withContext(Dispatchers.IO) {
-            local(uid, track.id)?.let { if (!it.delete()) throw MusicError("Не удалось удалить подмену") }
+            local(uid, track.id)?.let {
+                if (!it.delete()) throw MusicError("Не удалось удалить подмену")
+                audioFileNames.remove(it.name)
+            }
         }
         _revision.value++
     }
@@ -739,7 +786,14 @@ internal class MusicFiles(private val store: MusicStore) {
                 ?: throw MusicError("Формат аудиофайла не поддерживается")
             val target = File(directory, "$id.$ext")
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            EXTENSIONS.filterNot { it == ext }.forEach { File(directory, "$id.$it").delete() }
+            val trackAudioDir = fileIndexUid?.let(::accountFolder)?.let { directory == it && fileIndexReady } == true
+            if (trackAudioDir) audioFileNames.add(target.name)
+            EXTENSIONS.filterNot { it == ext }.forEach { otherExt ->
+                val stale = File(directory, "$id.$otherExt")
+                stale.delete()
+                if (trackAudioDir) audioFileNames.remove(stale.name)
+            }
+            if (trackAudioDir) cachedDownloaded = null
             return target
         } finally {
             temp.delete()

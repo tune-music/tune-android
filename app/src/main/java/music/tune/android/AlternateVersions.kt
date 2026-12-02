@@ -70,6 +70,7 @@ internal class AlternateVersions(
 
     fun hasFckLoaded(): Boolean = fckCatalog != null
     fun hasCatalogLoaded(): Boolean = tuneCatalog != null
+    fun hasDiskCachesLoaded(): Boolean = fckDiskLoaded && tuneDiskLoaded
     fun isCatalogNetworkLoaded(): Boolean = catalogEnabled() && catalogNetworkLoaded && tuneCatalog != null
 
     fun activeCatalogSnapshot(): Catalog? = tuneCatalog?.takeIf {
@@ -91,10 +92,11 @@ internal class AlternateVersions(
 
     fun ensureLoaded(network: Boolean): Boolean {
         if (!enabled() && !catalogEnabled()) return false
-        loadDiskCaches()
+        if (!fckDiskLoaded || !tuneDiskLoaded) loadDiskCaches()
         val now = System.currentTimeMillis()
         val needFck = enabled() && (fckCatalog == null || (network && now - refreshedAt !in 0L until FCK_REFRESH_MS))
         val needTune = catalogEnabled() && (tuneCatalog == null || (network && (catalogRefreshedAt == 0L || now - catalogRefreshedAt !in 0L until CATALOG_REFRESH_MS)))
+        if (!network && fckDiskLoaded && tuneDiskLoaded) return active() != null
         if (!needFck && !needTune) return active() != null
         return refresh(network)
     }
