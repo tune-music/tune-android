@@ -55,14 +55,14 @@ internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
     fun shape(color: Int, radius: Int = 8) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
     fun glassSurface(radius: Int = 22, panel: Boolean = false, tint: Int? = null) = GradientDrawable().apply {
         val fill = tint ?: if (panel) {
-            if (palette.light) 0xd9ffffff.toInt() else 0xcf1c1c1c.toInt()
+            if (palette.light) 0xe2f5f5f5.toInt() else 0xd81c1c1c.toInt()
         } else {
-            if (palette.light) 0x16000000 else 0x22ffffff
+            if (palette.light) 0xc4e8e8e8.toInt() else 0xa8262626.toInt()
         }
         val stroke = if (panel) {
-            if (palette.light) 0x1f000000 else 0x2effffff
+            if (palette.light) 0x24000000 else 0x33ffffff
         } else {
-            if (palette.light) 0x1f000000 else 0x2bffffff
+            if (palette.light) 0x26000000 else 0x38ffffff
         }
         setColor(fill)
         setStroke(dp(1).coerceAtLeast(1), stroke)
@@ -72,14 +72,14 @@ internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
     fun glassTouch(radius: Int = 22, active: Boolean = false, panel: Boolean = false): GradientDrawable {
         if (active) return touch(palette.accent, radius)
         val base = if (panel) {
-            if (palette.light) 0xd9ffffff.toInt() else 0xcf1c1c1c.toInt()
+            if (palette.light) 0xe2f5f5f5.toInt() else 0xd81c1c1c.toInt()
         } else {
-            if (palette.light) 0x16000000 else 0x22ffffff
+            if (palette.light) 0xc4e8e8e8.toInt() else 0xa8262626.toInt()
         }
         val pressed = if (panel) {
-            if (palette.light) 0xe8f0f0f0.toInt() else 0xe02a2a2a.toInt()
+            if (palette.light) 0xeee6e6e6.toInt() else 0xe82a2a2a.toInt()
         } else {
-            if (palette.light) 0x28000000 else 0x38ffffff
+            if (palette.light) 0xdcd4d4d4.toInt() else 0xc8383838.toInt()
         }
         val selected = ColorUtils.compositeColors(0x22facc15, base)
         return glassSurface(radius, panel, tint = base).apply {
