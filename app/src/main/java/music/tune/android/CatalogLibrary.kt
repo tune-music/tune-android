@@ -11,6 +11,14 @@ internal data class SyncEntry(val ts: Long, val active: Boolean)
 
 internal data class PlaylistSyncEntry(val ts: Long, val tracks: List<String>)
 
+internal data class CatalogReconcileResult(
+    val changed: Boolean = false,
+    val redirectedYandexLikes: List<String> = emptyList(),
+    val redirectedYandexDislikes: List<String> = emptyList(),
+    val redirectedYandexPlaylistTracks: Map<String, List<String>> = emptyMap(),
+    val redirectedTracks: Map<String, String> = emptyMap(),
+)
+
 internal data class SyncShardSpec(val index: Int, val title: String, val description: String)
 
 internal data class RemoteSyncShard(
@@ -520,6 +528,164 @@ internal data class CatalogLibraryData(
         return merged
     }
 
+    fun reconcileWithCatalog(
+        activeTrackIds: Set<String>,
+        activeAlbumIds: Set<String>,
+        activeArtistIds: Set<String>,
+        activePlaylistIds: Set<String>,
+        trackRedirects: Map<String, String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): CatalogReconcileResult {
+        var changed = false
+        val yandexLikes = mutableListOf<String>()
+        val yandexDislikes = mutableListOf<String>()
+        val yandexPlaylistTracks = linkedMapOf<String, MutableList<String>>()
+        val redirectedTracks = linkedMapOf<String, String>()
+
+        for (id in likedTracks.toList()) {
+            val newId = trackRedirects[id]
+            if (newId != null) {
+                setTrackLiked(id, false, nowMs)
+                if (AlternateVersions.isSyntheticTrackId(newId)) {
+                    if (newId !in likedTracks) setTrackLiked(newId, true, nowMs)
+                } else if (newId !in yandexLikes) {
+                    yandexLikes.add(newId)
+                }
+                redirectedTracks[id] = newId
+                changed = true
+            } else if (AlternateVersions.isSyntheticTrackId(id) && id !in activeTrackIds) {
+                setTrackLiked(id, false, nowMs)
+                changed = true
+            }
+        }
+
+        for (id in dislikedTracks.toList()) {
+            val newId = trackRedirects[id]
+            if (newId != null) {
+                setTrackDisliked(id, false, nowMs)
+                if (AlternateVersions.isSyntheticTrackId(newId)) {
+                    if (newId !in dislikedTracks) setTrackDisliked(newId, true, nowMs)
+                } else if (newId !in yandexDislikes) {
+                    yandexDislikes.add(newId)
+                }
+                redirectedTracks[id] = newId
+                changed = true
+            } else if (AlternateVersions.isSyntheticTrackId(id) && id !in activeTrackIds) {
+                setTrackDisliked(id, false, nowMs)
+                changed = true
+            }
+        }
+
+        for (key in playlistTracks.keys.toList()) {
+            for (id in playlistTracks[key].orEmpty().toList()) {
+                val newId = trackRedirects[id]
+                if (newId != null) {
+                    removePlaylistTrack(key, id, nowMs)
+                    if (AlternateVersions.isSyntheticTrackId(newId)) {
+                        addPlaylistTrack(key, newId, nowMs)
+                    } else {
+                        val list = yandexPlaylistTracks.getOrPut(key) { mutableListOf() }
+                        if (newId !in list) list.add(newId)
+                    }
+                    redirectedTracks[id] = newId
+                    changed = true
+                } else if (AlternateVersions.isSyntheticTrackId(id) && id !in activeTrackIds) {
+                    removePlaylistTrack(key, id, nowMs)
+                    changed = true
+                }
+            }
+        }
+
+        for (id in likedAlbums.toList()) {
+            if (AlternateVersions.isSyntheticAlbumId(id) && id !in activeAlbumIds) {
+                setAlbumLiked(id, false, nowMs)
+                changed = true
+            }
+        }
+
+        for (id in likedArtists.toList()) {
+            if (AlternateVersions.isSyntheticArtistId(id) && id !in activeArtistIds) {
+                setArtistLiked(id, false, nowMs)
+                changed = true
+            }
+        }
+
+        for (id in dislikedArtists.toList()) {
+            if (AlternateVersions.isSyntheticArtistId(id) && id !in activeArtistIds) {
+                setArtistDisliked(id, false, nowMs)
+                changed = true
+            }
+        }
+
+        for (id in likedPlaylists.toList()) {
+            if (id !in activePlaylistIds) {
+                setPlaylistLiked(id, false, nowMs)
+                changed = true
+            }
+        }
+
+        for (key in pins.toList()) {
+            val sep = key.indexOf(':')
+            if (sep <= 0) continue
+            val pinKind = key.substring(0, sep).lowercase()
+            val targetId = key.substringAfterLast(':')
+            when (pinKind) {
+                "track" -> {
+                    val newId = trackRedirects[targetId]
+                    if (newId != null) {
+                        setPin(key, false, nowMs)
+                        if (AlternateVersions.isSyntheticTrackId(newId) && newId in activeTrackIds) {
+                            setPin("track:$newId", true, nowMs)
+                        }
+                        changed = true
+                    } else if (AlternateVersions.isSyntheticTrackId(targetId) && targetId !in activeTrackIds) {
+                        setPin(key, false, nowMs)
+                        changed = true
+                    }
+                }
+                "album" -> if (AlternateVersions.isSyntheticAlbumId(targetId) && targetId !in activeAlbumIds) {
+                    setPin(key, false, nowMs)
+                    changed = true
+                }
+                "artist" -> if (AlternateVersions.isSyntheticArtistId(targetId) && targetId !in activeArtistIds) {
+                    setPin(key, false, nowMs)
+                    changed = true
+                }
+                "playlist" -> {
+                    val isCatalogPin = key.startsWith("playlist:${AlternateVersions.CATALOG_OWNER}:") ||
+                        AlternateVersions.isSyntheticPlaylistId(targetId)
+                    if (isCatalogPin && targetId !in activePlaylistIds) {
+                        setPin(key, false, nowMs)
+                        changed = true
+                    }
+                }
+            }
+        }
+
+        for (id in history.keys.toList()) {
+            val newId = trackRedirects[id]
+            if (newId != null) {
+                val ts = history.remove(id)
+                if (AlternateVersions.isSyntheticTrackId(newId) && ts != null) {
+                    val prev = history[newId]
+                    if (prev == null || ts > prev) history[newId] = ts
+                }
+                changed = true
+            } else if (AlternateVersions.isSyntheticTrackId(id) && id !in activeTrackIds) {
+                history.remove(id)
+                changed = true
+            }
+        }
+
+        return CatalogReconcileResult(
+            changed = changed,
+            redirectedYandexLikes = yandexLikes,
+            redirectedYandexDislikes = yandexDislikes,
+            redirectedYandexPlaylistTracks = yandexPlaylistTracks.mapValues { (_, v) -> v.toList() },
+            redirectedTracks = redirectedTracks,
+        )
+    }
+
     fun toJson(): JSONObject {
         val dates = JSONObject()
         likedTrackDates.forEach { (id, ts) -> dates.put(id, ts) }
@@ -993,6 +1159,32 @@ internal class CatalogLibraryStore(private val directory: File) {
         }
         onLocalMutate?.invoke(uid)
         return updated
+    }
+
+    fun reconcileWithCatalog(
+        uid: String,
+        activeTrackIds: Set<String>,
+        activeAlbumIds: Set<String>,
+        activeArtistIds: Set<String>,
+        activePlaylistIds: Set<String>,
+        trackRedirects: Map<String, String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): CatalogReconcileResult {
+        val result = synchronized(this) {
+            val data = loadLocked(uid)
+            val res = data.reconcileWithCatalog(
+                activeTrackIds = activeTrackIds,
+                activeAlbumIds = activeAlbumIds,
+                activeArtistIds = activeArtistIds,
+                activePlaylistIds = activePlaylistIds,
+                trackRedirects = trackRedirects,
+                nowMs = nowMs,
+            )
+            if (res.changed) saveLocked(uid, data)
+            res
+        }
+        if (result.changed) onLocalMutate?.invoke(uid)
+        return result
     }
 
     @Synchronized

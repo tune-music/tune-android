@@ -466,7 +466,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         if (route.screen == Screen.SEARCH && searchText.isNotBlank()) loadSearch(refreshFirstPage = true)
                         else if (route.screen in setOf(
                                 Screen.DETAILS, Screen.LIKES, Screen.DISLIKES, Screen.HISTORY, Screen.ALBUMS,
-                                Screen.ARTISTS, Screen.HIDDEN_ARTISTS, Screen.ARTIST_TRACKS, Screen.ARTIST_COLLECTION
+                                Screen.ARTISTS, Screen.HIDDEN_ARTISTS, Screen.ARTIST_TRACKS, Screen.ARTIST_COLLECTION,
+                                Screen.DOWNLOADS, Screen.PODCASTS, Screen.BOOKS
                             ) && !reordering && !selecting
                         ) {
                             load()
@@ -4136,7 +4137,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun refreshCurrentPage() {
         val current = route
         when {
-            current.screen == Screen.HOME -> homePage(force = true)
+            current.screen == Screen.HOME -> {
+                if (!store.offline) lifecycleScope.launch { store.refreshVersions(forceCatalog = true) }
+                homePage(force = true)
+            }
             current.screen == Screen.LIBRARY -> {
                 pageJob?.cancel()
                 pageJob = action(onError = {
@@ -4144,6 +4148,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     toast(it)
                 }) {
                     try {
+                        store.refreshVersions(forceCatalog = true)
                         store.refreshAccount()
                         library()
                     } finally {
@@ -4151,7 +4156,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
                 }
             }
-            current.screen in REFRESHABLE_SCREENS -> load(current)
+            current.screen in REFRESHABLE_SCREENS -> {
+                if (!store.offline) lifecycleScope.launch { store.refreshVersions(forceCatalog = true) }
+                load(current)
+            }
             else -> refreshLayout?.setRefreshing(false)
         }
     }
@@ -5796,6 +5804,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         super.onStart()
         playbackMotion.start()
         checkForUpdates()
+        if (!store.offline) lifecycleScope.launch { store.refreshCatalogOnResume() }
     }
 
     override fun onResume() {

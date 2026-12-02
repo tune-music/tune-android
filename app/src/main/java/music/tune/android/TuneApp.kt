@@ -206,6 +206,9 @@ internal class MusicStore(val context: Context) {
             profile.value?.uid?.let(::applyCatalogLibraryOverlay)
             _catalogVersion.value++
         }
+        if (versions.isCatalogNetworkLoaded()) {
+            profile.value?.uid?.let { reconcileCatalogLifecycle(it) }
+        }
         files.syncReplacements()
         ready
     }
@@ -216,7 +219,78 @@ internal class MusicStore(val context: Context) {
         if (changed) {
             profile.value?.uid?.let(::applyCatalogLibraryOverlay)
             _catalogVersion.value++
+        }
+        if (changed || versions.isCatalogNetworkLoaded()) {
+            profile.value?.uid?.let { reconcileCatalogLifecycle(it) }
+        }
+        if (changed) {
             files.syncReplacements()
+        }
+    }
+
+    suspend fun refreshCatalogOnResume() = withContext(Dispatchers.IO) {
+        if (offline) return@withContext
+        if (catalogEnabled) refreshCatalogPeriodic()
+        files.syncReplacements()
+    }
+
+    private suspend fun reconcileCatalogLifecycle(uid: String) {
+        if (offline || profile.value?.uid != uid) return
+        val cat = versions.activeCatalogSnapshot() ?: return
+        val activeTrackIds = cat.tracks.keys + cat.audio.keys
+        val res = catalogLibrary.reconcileWithCatalog(
+            uid = uid,
+            activeTrackIds = activeTrackIds,
+            activeAlbumIds = cat.albums.keys,
+            activeArtistIds = cat.artists.keys,
+            activePlaylistIds = cat.playlists.keys,
+            trackRedirects = cat.trackRedirects,
+        )
+        var overlayDirty = res.changed
+        if (res.redirectedYandexLikes.isNotEmpty() || res.redirectedYandexDislikes.isNotEmpty()) {
+            updates.withLock {
+                if (profile.value?.uid != uid || offline) return@withLock
+                for (newId in res.redirectedYandexLikes) {
+                    if (optional { online { setTrackRating(uid, newId, disliked = false, add = true) }; true } == true) {
+                        baseLikes = baseLikes + newId
+                        overlayDirty = true
+                    }
+                }
+                for (newId in res.redirectedYandexDislikes) {
+                    if (optional { online { setTrackRating(uid, newId, disliked = true, add = true) }; true } == true) {
+                        baseDislikes = baseDislikes + newId
+                        overlayDirty = true
+                    }
+                }
+                if (overlayDirty) saveRatings(uid)
+            }
+        }
+        if (res.redirectedYandexPlaylistTracks.isNotEmpty() && profile.value?.uid == uid && !offline) {
+            for ((key, newIds) in res.redirectedYandexPlaylistTracks) {
+                val sep = key.indexOf(':')
+                if (sep <= 0) continue
+                val owner = key.substring(0, sep)
+                val kind = key.substring(sep + 1)
+                val card = (baseOwnPlaylists + baseSavedPlaylists).firstOrNull { it.owner == owner && it.id == kind }
+                    ?: Card(Kind.PLAYLIST, kind, "", owner = owner)
+                optional {
+                    val resolved = online { tracks(newIds) }
+                    if (resolved.isNotEmpty()) online { editPlaylist(card, resolved, remove = false) }
+                }
+            }
+        }
+        val toDownload = files.reconcileCatalogLifecycle(activeTrackIds, cat.trackRedirects)
+        if (toDownload.isNotEmpty() && !offline && profile.value?.uid == uid) {
+            optional {
+                val resolved = online { tracks(toDownload) }
+                if (resolved.isNotEmpty() && profile.value?.uid == uid && !offline) {
+                    files.enqueue(resolved)
+                }
+            }
+        }
+        if (overlayDirty) {
+            applyCatalogLibraryOverlay(uid)
+            _catalogVersion.value++
         }
     }
 
