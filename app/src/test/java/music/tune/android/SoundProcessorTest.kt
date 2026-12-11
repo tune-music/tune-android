@@ -170,7 +170,9 @@ class SoundProcessorTest {
         var kickBeats = 0
         var snareBeats = 0
         var maxBass = 0f
+        val maxTimingErrorsUs = mutableListOf<Long>()
         val halfBeatSamples = rate / 4 // 120 BPM (500 ms beat, 250 ms alternating kick / snare)
+        val halfBeatUs = halfBeatSamples.toLong() * 1_000_000L / rate
         for (chunk in 0 until 140) {
             val buffer = pcm(chunkFrames * 2)
             for (i in 0 until chunkFrames) {
@@ -194,12 +196,112 @@ class SoundProcessorTest {
             buffer.flip()
             val startUs = chunk.toLong() * chunkFrames * 1_000_000L / rate
             analyzer.analyzePcm16(buffer, 2, startUs, HapticMode.COMBO, 0.75f,
-                onBeat = { _, _, _, isKick -> if (isKick) kickBeats++ else snareBeats++ },
+                onBeat = { mediaTimeUs, _, _, isKick ->
+                    if (isKick) kickBeats++ else snareBeats++
+                    val nearestSlot = ((mediaTimeUs + halfBeatUs / 2) / halfBeatUs)
+                    val expectedUs = nearestSlot * halfBeatUs
+                    maxTimingErrorsUs.add(abs(mediaTimeUs - expectedUs))
+                },
                 onBass = { _, b -> maxBass = maxOf(maxBass, b) })
         }
         assertTrue("Expected kick beats, got $kickBeats", kickBeats >= 3)
         assertTrue("Expected snare/high rhythm accents, got $snareBeats", snareBeats >= 2)
         assertTrue("Short dry kicks should not produce heavy continuous rumble, got $maxBass", maxBass < 0.45f)
+        val maxErr = maxTimingErrorsUs.maxOrNull() ?: Long.MAX_VALUE
+        assertTrue("Expected beat timestamps within 30ms of attack, max error was ${maxErr}us", maxErr <= 30_000L)
+    }
+
+    @Test
+    fun hapticAnalyzerIgnoresSustainedBassAndHiHatsForBeats() {
+        val rate = 44100
+        val analyzer = HapticBeatAnalyzer(rate)
+        val chunkFrames = 1024
+        var beats = 0
+        var maxBass = 0f
+        val totalFrames = rate * 2 // 2 seconds
+        val hatPeriod = rate / 8 // 8 Hz hi-hat ticks
+        var frame = 0
+        while (frame < totalFrames) {
+            val frames = minOf(chunkFrames, totalFrames - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val globalFrame = frame + i
+                // Smooth swell into sustained 60 Hz sub-bass + quiet 9 kHz hi-hat ticks
+                val swell = minOf(1.0, globalFrame / (rate * 0.35))
+                val bass = sin(globalFrame * 2 * PI * 60 / rate) * 19000 * swell
+                val hatPos = globalFrame % hatPeriod
+                val hat = if (hatPos < rate / 80) {
+                    val env = 1.0 - hatPos.toDouble() / (rate / 80)
+                    sin(globalFrame * 2 * PI * 9000 / rate) * 3500 * env
+                } else {
+                    0.0
+                }
+                val sample = (bass + hat).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            analyzer.analyzePcm16(buffer, 2, startUs, HapticMode.COMBO, 0.75f,
+                onBeat = { _, _, _, _ -> beats++ },
+                onBass = { _, b -> maxBass = maxOf(maxBass, b) })
+            frame += frames
+        }
+        assertTrue("Expected <= 1 beat on sustained bass and quiet hi-hats, got $beats", beats <= 1)
+        assertTrue("Expected sustained sub-bass envelope > 0.3, got $maxBass", maxBass > 0.3f)
+    }
+
+    @Test
+    fun hapticAnalyzerTracksTempoChangesWithoutPhantomBeats() {
+        val rate = 44100
+        val analyzer = HapticBeatAnalyzer(rate)
+        val chunkFrames = 1024
+        val kickTimesSec = listOf(
+            0.20, 0.80, 1.40,       // 100 BPM (600 ms)
+            1.76, 2.12, 2.48,       // ~167 BPM (360 ms)
+            3.70, 4.15, 4.60,       // 1.22s silence, then ~133 BPM (450 ms)
+        )
+        val kickFrames = kickTimesSec.map { (it * rate).roundToInt() }
+        val kickLen = rate / 20
+        val totalFrames = (5.0 * rate).toInt()
+        val detectedTimesUs = mutableListOf<Long>()
+
+        var frame = 0
+        while (frame < totalFrames) {
+            val frames = minOf(chunkFrames, totalFrames - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val globalFrame = frame + i
+                var signal = 0.0
+                for (kf in kickFrames) {
+                    val pos = globalFrame - kf
+                    if (pos in 0 until kickLen) {
+                        val env = 1.0 - pos.toDouble() / kickLen
+                        signal += sin(globalFrame * 2 * PI * 70 / rate) * 24000 * env
+                    }
+                }
+                val sample = signal.roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            analyzer.analyzePcm16(buffer, 2, startUs, HapticMode.BEATS, 0.75f,
+                onBeat = { mediaTimeUs, _, _, _ -> detectedTimesUs.add(mediaTimeUs) },
+                onBass = null)
+            frame += frames
+        }
+
+        // Verify zero phantom beats during the 1.2s pause (2.60s..3.60s)
+        val phantomInPause = detectedTimesUs.filter { it in 2_600_000L..3_600_000L }
+        assertTrue("Expected no phantom beats during silence, got $phantomInPause", phantomInPause.isEmpty())
+
+        // Verify every true kick has a detected beat within +-30ms
+        for (tSec in kickTimesSec) {
+            val targetUs = (tSec * 1_000_000.0).toLong()
+            val minErr = detectedTimesUs.minOfOrNull { abs(it - targetUs) } ?: Long.MAX_VALUE
+            assertTrue("Expected kick at ${tSec}s within 30ms, min error was ${minErr}us", minErr <= 30_000L)
+        }
     }
 
     @Test

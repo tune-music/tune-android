@@ -164,7 +164,7 @@ internal class SoundProcessor(
         val rate = inputAudioFormat.sampleRate
         if (options.haptics && (beatSink != null || bassSink != null) && channels > 0 && rate > 0) {
             val hintUs = inputTimestampUs?.invoke() ?: C.TIME_UNSET
-            if (hintUs != C.TIME_UNSET && (streamMediaUs == C.TIME_UNSET || abs(hintUs - streamMediaUs) > 80_000L)) {
+            if (hintUs != C.TIME_UNSET && (streamMediaUs == C.TIME_UNSET || abs(hintUs - streamMediaUs) > 15_000L)) {
                 streamMediaUs = hintUs
             }
             val startUs = if (streamMediaUs == C.TIME_UNSET) 0L else streamMediaUs
