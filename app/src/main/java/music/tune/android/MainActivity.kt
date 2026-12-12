@@ -4926,7 +4926,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             })
             add(settingsGroupView("Воспроизведение",
-                "«Авто» использует точки перехода Яндекса и сведение в волнах-сетах. Для треков без разметки переход занимает до 6 секунд.") {
+                "«Авто» использует точки перехода Яндекса и сведение в волнах-сетах. Для треков без разметки переход занимает 4 секунды.") {
                 val stored = prefs.getInt("crossfade", -1)
                 settingsPicker("Плавный переход", stored.takeIf { value -> transitionOptions.any { it.first == value } } ?: -1,
                     transitionOptions) { prefs.edit().putInt("crossfade", it).apply(); settings(loadAi = false, force = true) }

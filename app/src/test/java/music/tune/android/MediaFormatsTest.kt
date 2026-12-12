@@ -147,9 +147,9 @@ class MediaFormatsTest {
         val marks = FadePoints(1.0, 8.0, 100.0, 115.0)
         val first = Track("1", "First", duration = 120_000L, fade = marks, mixFade = marks)
         val next = Track("2", "Second", duration = 90_000L, fade = marks, mixFade = marks)
-        assertEquals(FadeWindow(109_000L, 115_000L, 1_000L, 8_000L), fadeWindow(first, next, 120_000L, -1, false))
+        assertEquals(FadeWindow(109_000L, 115_000L, 1_000L, 7_000L), fadeWindow(first, next, 120_000L, -1, false))
         assertEquals(FadeWindow(100_000L, 115_000L, 1_000L, 8_000L), fadeWindow(first, next, 120_000L, -1, true))
-        assertEquals(FadeWindow(116_000L, 120_000L, 0L, 4_000L), fadeWindow(first, next, 120_000L, 4, false))
+        assertEquals(FadeWindow(111_000L, 115_000L, 1_000L, 5_000L), fadeWindow(first, next, 120_000L, 4, false))
         assertNull(fadeWindow(first, next.copy(mediaType = "podcast_episode"), 120_000L, 4, false))
     }
 }
