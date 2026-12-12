@@ -98,7 +98,7 @@ internal data class Track(
             return Track(
                 id, if (version == null) name else "$name ($version)",
                 data.arr("artists").objects().mapNotNull(Card::artist),
-                data.text("coverUri") ?: album?.cover, data.optLong("durationMs").coerceAtLeast(0),
+                data.text("coverUri") ?: album?.cover ?: data.text("ogImage") ?: firstAlbum?.text("ogImage"), data.optLong("durationMs").coerceAtLeast(0),
                 album, !data.optBoolean("available", true) && !alternate && !catalog,
                 data.text("contentWarning") == "explicit", alternate, batch,
                 data.obj("r128").optDouble("i").takeIf(Double::isFinite), data.obj("r128").optDouble("tp").takeIf(Double::isFinite),
