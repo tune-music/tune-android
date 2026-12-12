@@ -101,47 +101,60 @@ private class BiquadFilter {
 }
 
 /**
- * 100 Hz hop-based direct kick/snare transient peak detector and sustained sub-bass extractor.
- * Zero heap allocations per buffer call on the audio thread.
+ * 100 Hz 23-band Log-SuperFlux percussive onset detector with soft tempo focus window
+ * and sustained sub-bass extractor. Zero heap allocations per buffer call on the audio thread.
  */
 internal class HapticBeatAnalyzer(sampleRate: Int) {
     private val rate = sampleRate.coerceAtLeast(8_000)
     private val rateFloat = rate.toFloat()
     private val hopSamples = (rate / HOP_RATE_HZ).coerceAtLeast(80)
+    private val fftCenterOffsetUs = (FFT_SIZE / 2).toLong() * 1_000_000L / rate
 
     private val subLp1 = BiquadFilter().apply { configureLowPass(rateFloat, 85f, 0.7071f) }
     private val subLp2 = BiquadFilter().apply { configureLowPass(rateFloat, 85f, 0.7071f) }
-    private val kickHp = BiquadFilter().apply { configureHighPass(rateFloat, 45f, 0.7071f) }
-    private val kickLp = BiquadFilter().apply { configureLowPass(rateFloat, 125f, 0.7071f) }
-    private val snareBp = BiquadFilter().apply { configureBandPass(rateFloat, minOf(2300f, rateFloat * 0.35f), 0.90f) }
     private val vocalBp = BiquadFilter().apply { configureBandPass(rateFloat, 850f, 0.70f) }
 
+    private val fftRing = FloatArray(FFT_SIZE)
+    private var fftRingPos = 0
+    private val hannWindow = FloatArray(FFT_SIZE)
+    private val bitRev = IntArray(FFT_SIZE)
+    private val cosTable = FloatArray(FFT_HALF)
+    private val sinTable = FloatArray(FFT_HALF)
+    private val fftRe = FloatArray(FFT_SIZE)
+    private val fftIm = FloatArray(FFT_SIZE)
+
+    private val bandLo = IntArray(NUM_BANDS)
+    private val bandHi = IntArray(NUM_BANDS)
+    private val bandRms = FloatArray(NUM_BANDS)
+    private val bandLog = FloatArray(NUM_BANDS)
+    private val prevBandLog1 = FloatArray(NUM_BANDS)
+    private val prevBandLog2 = FloatArray(NUM_BANDS)
+    private val slowBandLog = FloatArray(NUM_BANDS)
+    private val bandFlux = FloatArray(NUM_BANDS)
+
+    private val onsetHistory = FloatArray(ONSET_HISTORY_LEN)
+    private var historyIndex = 0
+    private var historyFilled = 0
+    private var hopCounter = 0
+
     private var hopCount = 0
-    private var prevHopCount = 0
     private var sumTotalSq = 0.0
     private var sumSubSq = 0.0
-    private var sumKickSq = 0.0
-    private var prevSumKickSq = 0.0
-    private var sumSnareSq = 0.0
     private var sumVocalSq = 0.0
 
-    private var prevKickLog = 0f
-    private var prev2KickLog = 0f
-    private var prevSnareLog = 0f
-    private var prev2SnareLog = 0f
-    private var prevVocalLog = 0f
+    private var kickMean = 0.015f
+    private var kickDev = 0.015f
+    private var kickPeakRef = 0.28f
+    private var snareMean = 0.010f
+    private var snareDev = 0.010f
+    private var snarePeakRef = 0.14f
 
-    private var kickSlow = 0f
-    private var snareSlow = 0f
-    private var kickMean = 0.02f
-    private var kickDev = 0.02f
-    private var kickPeakRef = 0.35f
-    private var snareMean = 0.02f
-    private var snareDev = 0.02f
-    private var snarePeakRef = 0.30f
+    private var beatPeriod = 50f
+    private var beatPhase = 0f
+    private var tempoConfidence = 0f
 
     private var pendingKind = 0 // 0 = none, 1 = kick, 2 = snare
-    private var pendingNovelty = 0f
+    private var pendingScore = 0f
     private var pendingStrength = 0f
     private var pendingMediaUs = 0L
     private var pendingWaitHops = 0
@@ -155,41 +168,63 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
     private val subAttackAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.095f))
     private val subReleaseAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.110f))
     private val subPeakDecay = exp(-1f / (HOP_RATE_HZ * 2.5f))
-    private val kickSlowAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.11f))
-    private val snareSlowAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.09f))
+    private val bandSlowAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.12f))
     private val statsAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 1.5f))
-    private val peakRefDecay = exp(-1f / (HOP_RATE_HZ * 2.2f))
+    private val peakRefDecay = exp(-1f / (HOP_RATE_HZ * 2.6f))
+
+    init {
+        for (i in 0 until FFT_SIZE) {
+            hannWindow[i] = (0.5 * (1.0 - cos(2.0 * PI * i / FFT_SIZE))).toFloat()
+            var r = 0
+            var x = i
+            for (b in 0 until FFT_LOG2) {
+                r = (r shl 1) or (x and 1)
+                x = x ushr 1
+            }
+            bitRev[i] = r
+        }
+        for (k in 0 until FFT_HALF) {
+            val angle = -2.0 * PI * k / FFT_SIZE
+            cosTable[k] = cos(angle).toFloat()
+            sinTable[k] = sin(angle).toFloat()
+        }
+        val binHz = rateFloat / FFT_SIZE
+        for (b in 0 until NUM_BANDS) {
+            val lo = (BAND_EDGES[b] / binHz).roundToInt().coerceIn(1, FFT_HALF - 1)
+            val hi = maxOf(lo, ((BAND_EDGES[b + 1] / binHz).roundToInt() - 1).coerceIn(1, FFT_HALF - 1))
+            bandLo[b] = lo
+            bandHi[b] = hi
+        }
+    }
 
     fun reset() {
         subLp1.reset()
         subLp2.reset()
-        kickHp.reset()
-        kickLp.reset()
-        snareBp.reset()
         vocalBp.reset()
+        fftRing.fill(0f)
+        fftRingPos = 0
+        prevBandLog1.fill(0f)
+        prevBandLog2.fill(0f)
+        slowBandLog.fill(0f)
+        onsetHistory.fill(0f)
+        historyIndex = 0
+        historyFilled = 0
+        hopCounter = 0
         hopCount = 0
-        prevHopCount = 0
         sumTotalSq = 0.0
         sumSubSq = 0.0
-        sumKickSq = 0.0
-        prevSumKickSq = 0.0
-        sumSnareSq = 0.0
         sumVocalSq = 0.0
-        prevKickLog = 0f
-        prev2KickLog = 0f
-        prevSnareLog = 0f
-        prev2SnareLog = 0f
-        prevVocalLog = 0f
-        kickSlow = 0f
-        snareSlow = 0f
-        kickMean = 0.02f
-        kickDev = 0.02f
-        kickPeakRef = 0.35f
-        snareMean = 0.02f
-        snareDev = 0.02f
-        snarePeakRef = 0.30f
+        kickMean = 0.015f
+        kickDev = 0.015f
+        kickPeakRef = 0.28f
+        snareMean = 0.010f
+        snareDev = 0.010f
+        snarePeakRef = 0.14f
+        beatPeriod = 50f
+        beatPhase = 0f
+        tempoConfidence = 0f
         pendingKind = 0
-        pendingNovelty = 0f
+        pendingScore = 0f
         pendingStrength = 0f
         pendingMediaUs = 0L
         pendingWaitHops = 0
@@ -226,30 +261,61 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
             }
             mono /= channels
 
+            fftRing[fftRingPos] = mono
+            fftRingPos = (fftRingPos + 1) and FFT_MASK
+
             val sub = subLp2.process(subLp1.process(mono))
-            val kick = kickLp.process(kickHp.process(mono))
-            val snare = snareBp.process(mono)
             val vocal = vocalBp.process(mono)
 
             sumTotalSq += (mono * mono).toDouble()
             sumSubSq += (sub * sub).toDouble()
-            sumKickSq += (kick * kick).toDouble()
-            sumSnareSq += (snare * snare).toDouble()
             sumVocalSq += (vocal * vocal).toDouble()
             hopCount++
 
             if (hopCount >= hopSamples) {
                 val frameMediaUs = bufferStartMediaUs + frameIndex.toLong() * 1_000_000L / rate
                 processHop(frameMediaUs, mode, sens, onBeat, onBass)
-                prevSumKickSq = sumKickSq
-                prevHopCount = hopCount
                 sumTotalSq = 0.0
                 sumSubSq = 0.0
-                sumKickSq = 0.0
-                sumSnareSq = 0.0
                 sumVocalSq = 0.0
                 hopCount = 0
             }
+        }
+    }
+
+    private fun computeFft() {
+        for (i in 0 until FFT_SIZE) {
+            val srcIdx = (fftRingPos + i) and FFT_MASK
+            val rev = bitRev[i]
+            fftRe[rev] = fftRing[srcIdx] * hannWindow[i]
+            fftIm[rev] = 0f
+        }
+        var size = 2
+        while (size <= FFT_SIZE) {
+            val half = size ushr 1
+            val step = FFT_SIZE / size
+            var start = 0
+            while (start < FFT_SIZE) {
+                for (k in 0 until half) {
+                    val twIdx = k * step
+                    val wr = cosTable[twIdx]
+                    val wi = sinTable[twIdx]
+                    val idx1 = start + k
+                    val idx2 = idx1 + half
+                    val ur = fftRe[idx1]
+                    val ui = fftIm[idx1]
+                    val vr = fftRe[idx2]
+                    val vi = fftIm[idx2]
+                    val tr = wr * vr - wi * vi
+                    val ti = wr * vi + wi * vr
+                    fftRe[idx1] = ur + tr
+                    fftIm[idx1] = ui + ti
+                    fftRe[idx2] = ur - tr
+                    fftIm[idx2] = ui - ti
+                }
+                start += size
+            }
+            size = size shl 1
         }
     }
 
@@ -263,67 +329,172 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         val invN = 1.0 / hopCount
         val totalRms = sqrt(sumTotalSq * invN).toFloat()
         val subRms = sqrt(sumSubSq * invN).toFloat()
-        val kickRms = sqrt((sumKickSq + prevSumKickSq) / (hopCount + prevHopCount)).toFloat()
-        val snareRms = sqrt(sumSnareSq * invN).toFloat()
-        val vocalRms = sqrt(sumVocalSq * invN).toFloat()
-
-        val kickLog = ln(1f + 35f * kickRms)
-        val snareLog = ln(1f + 35f * snareRms)
-        val vocalLog = ln(1f + 30f * vocalRms)
-
-        val kickRise = if (kickLog > prevKickLog) kickLog - minOf(prevKickLog, prev2KickLog) else 0f
-        val snareRise = if (snareLog > prevSnareLog) snareLog - minOf(prevSnareLog, prev2SnareLog) else 0f
-        val vocalRise = maxOf(0f, vocalLog - prevVocalLog)
-
-        val kickLift = maxOf(0f, kickLog - kickSlow)
-        val snareLift = maxOf(0f, snareLog - snareSlow)
-
-        val kickNoveltyRaw = minOf(kickRise, kickLift)
-        val snareNoveltyRaw = minOf(snareRise, snareLift)
-
-        prev2KickLog = prevKickLog
-        prevKickLog = kickLog
-        prev2SnareLog = prevSnareLog
-        prevSnareLog = snareLog
-        prevVocalLog = vocalLog
-        kickSlow += (kickLog - kickSlow) * kickSlowAlpha
-        snareSlow += (snareLog - snareSlow) * snareSlowAlpha
-
-        val kickNovelty = if (totalRms < 0.022f || kickRms < 0.032f || kickRms < vocalRms * 0.42f) {
-            0f
-        } else {
-            kickNoveltyRaw
-        }
-        val snareNovelty = if (
-            totalRms < 0.022f ||
-            snareRms < 0.022f ||
-            vocalRms > snareRms * 2.5f ||
-            (vocalRms > snareRms * 1.9f && vocalRise >= snareRise * 0.55f)
-        ) {
-            0f
-        } else {
-            snareNoveltyRaw
-        }
-
-        kickMean += (kickNovelty - kickMean) * statsAlpha
-        kickDev += (abs(kickNovelty - kickMean) - kickDev) * statsAlpha
-        kickPeakRef = maxOf(0.35f, maxOf(kickNovelty, kickPeakRef * peakRefDecay))
-
-        snareMean += (snareNovelty - snareMean) * statsAlpha
-        snareDev += (abs(snareNovelty - snareMean) - snareDev) * statsAlpha
-        snarePeakRef = maxOf(0.30f, maxOf(snareNovelty, snarePeakRef * peakRefDecay))
-
-        val kickStatThresh = kickMean + kickDev * (2.2f - sens * 1.0f) + 0.16f
-        val kickFloorThresh = kickPeakRef * (0.48f - sens * 0.22f)
-        val kickThresh = maxOf(kickStatThresh, kickFloorThresh)
-
-        val snareStatThresh = snareMean + snareDev * (2.4f - sens * 1.0f) + 0.18f
-        val snareFloorThresh = snarePeakRef * (0.52f - sens * 0.24f)
-        val snareThresh = maxOf(snareStatThresh, snareFloorThresh)
-
-        if (cooldownHops > 0) cooldownHops--
+        val vocalBpRms = sqrt(sumVocalSq * invN).toFloat()
 
         if (mode != HapticMode.BASS) {
+            val fftMediaUs = maxOf(0L, hopMediaUs - fftCenterOffsetUs)
+            computeFft()
+
+            val magScale = 2f / FFT_SIZE
+            for (b in 0 until NUM_BANDS) {
+                var sq = 0f
+                for (k in bandLo[b]..bandHi[b]) {
+                    val re = fftRe[k]
+                    val im = fftIm[k]
+                    sq += re * re + im * im
+                }
+                val r = sqrt(sq) * magScale
+                bandRms[b] = r
+                bandLog[b] = ln(1f + 25f * r)
+            }
+
+            for (b in 0 until NUM_BANDS) {
+                val b0 = maxOf(0, b - 1)
+                val b1 = minOf(NUM_BANDS - 1, b + 1)
+                var ref = 0f
+                for (nb in b0..b1) {
+                    val p1 = prevBandLog1[nb]
+                    val p2 = prevBandLog2[nb]
+                    if (p1 > ref) ref = p1
+                    if (p2 > ref) ref = p2
+                }
+                val cur = bandLog[b]
+                val rise = maxOf(0f, cur - ref)
+                val lift = maxOf(0f, cur - slowBandLog[b])
+                bandFlux[b] = minOf(rise, lift)
+            }
+
+            for (b in 0 until NUM_BANDS) {
+                val cur = bandLog[b]
+                prevBandLog2[b] = prevBandLog1[b]
+                prevBandLog1[b] = cur
+                slowBandLog[b] += (cur - slowBandLog[b]) * bandSlowAlpha
+            }
+
+            var kickSq = 0f
+            for (b in 0..2) kickSq += bandRms[b] * bandRms[b]
+            val kickRms = sqrt(kickSq)
+
+            var snareBodySq = 0f
+            for (b in 3..4) snareBodySq += bandRms[b] * bandRms[b]
+            val snareBodyRms = sqrt(snareBodySq)
+
+            var vocalSq = 0f
+            for (b in 5..11) vocalSq += bandRms[b] * bandRms[b]
+            val vocalRms = sqrt(vocalSq)
+
+            var snareSq = 0f
+            for (b in 12..20) snareSq += bandRms[b] * bandRms[b]
+            val snareRms = sqrt(snareSq)
+
+            var hiHatSq = 0f
+            for (b in 21..22) hiHatSq += bandRms[b] * bandRms[b]
+            val hiHatRms = sqrt(hiHatSq)
+
+            val kickFluxMax = maxOf(bandFlux[0], maxOf(bandFlux[1], bandFlux[2]))
+            val kickFluxAvg = (bandFlux[0] + bandFlux[1] + bandFlux[2]) / 3f
+            val kickFlux = kickFluxMax * 0.65f + kickFluxAvg * 0.35f
+
+            var vocalFluxSum = 0f
+            var vocalMaxFlux = 0f
+            for (b in 5..11) {
+                val f = bandFlux[b]
+                vocalFluxSum += f
+                if (f > vocalMaxFlux) vocalMaxFlux = f
+            }
+            val vocalFlux = vocalFluxSum / 7f
+
+            var snareFluxSum = 0f
+            var snareActive = 0
+            var t1 = 0f
+            var t2 = 0f
+            var t3 = 0f
+            for (b in 12..20) {
+                val f = bandFlux[b]
+                snareFluxSum += f
+                if (f > 0.035f) snareActive++
+                if (f > t1) {
+                    t3 = t2
+                    t2 = t1
+                    t1 = f
+                } else if (f > t2) {
+                    t3 = t2
+                    t2 = f
+                } else if (f > t3) {
+                    t3 = f
+                }
+            }
+            val snareMeanFlux = snareFluxSum / 9f
+            val snareTop3 = (t1 + t2 + t3) / 3f
+            val snareBodyFlux = maxOf(bandFlux[3], bandFlux[4])
+
+            val kickNovelty = if (
+                totalRms < 0.022f ||
+                kickRms < 0.035f ||
+                kickRms < vocalRms * 0.38f ||
+                vocalFlux > kickFlux * 0.70f ||
+                (snareActive >= 6 && snareMeanFlux > kickFlux * 0.65f && kickRms < snareRms * 0.90f)
+            ) {
+                0f
+            } else {
+                kickFlux
+            }
+
+            val snareNovelty = if (
+                totalRms < 0.022f ||
+                snareRms < 0.026f ||
+                (hiHatRms > snareRms * 1.25f && snareBodyRms < snareRms * 0.50f)
+            ) {
+                0f
+            } else if (snareActive >= 3 && snareMeanFlux > vocalFlux * 1.35f) {
+                val spreadFactor = minOf(1.30f, 0.75f + (snareActive / 9f) * 0.55f)
+                (snareMeanFlux * 0.70f + snareTop3 * 0.30f + snareBodyFlux * 0.12f) * spreadFactor
+            } else if (snareRms > vocalRms * 1.8f && vocalMaxFlux < snareTop3 * 0.35f && snareTop3 > 0.12f) {
+                snareTop3 * 0.55f
+            } else {
+                0f
+            }
+
+            val combinedOnset = kickNovelty + snareNovelty * 2.2f
+            onsetHistory[historyIndex] = combinedOnset
+            historyIndex = (historyIndex + 1) % ONSET_HISTORY_LEN
+            if (historyFilled < ONSET_HISTORY_LEN) historyFilled++
+            hopCounter++
+
+            if (hopCounter % TEMPO_UPDATE_HOPS == 0 && historyFilled >= MIN_TEMPO_HOPS) {
+                updateTempoEstimate()
+            }
+
+            kickMean += (kickNovelty - kickMean) * statsAlpha
+            kickDev += (abs(kickNovelty - kickMean) - kickDev) * statsAlpha
+            snareMean += (snareNovelty - snareMean) * statsAlpha
+            snareDev += (abs(snareNovelty - snareMean) - snareDev) * statsAlpha
+            if (hopCounter > 2) {
+                kickPeakRef = maxOf(0.28f, maxOf(kickNovelty, kickPeakRef * peakRefDecay))
+                snarePeakRef = maxOf(0.10f, maxOf(snareNovelty, snarePeakRef * peakRefDecay))
+            }
+
+            beatPhase = (beatPhase + 1f / beatPeriod) % 1f
+            val phaseDist = minOf(beatPhase, 1f - beatPhase)
+            val tempoMult = if (tempoConfidence >= 0.30f) {
+                val d = phaseDist / 0.16f
+                val onBeat = exp(-0.5f * d * d)
+                1f + tempoConfidence * (0.50f - 0.78f * onBeat)
+            } else {
+                1f
+            }
+
+            val kickThresh = maxOf(
+                kickMean + kickDev * (2.3f - sens) + 0.15f,
+                kickPeakRef * (0.50f - sens * 0.22f),
+            ) * tempoMult
+            val snareThresh = maxOf(
+                snareMean + snareDev * (2.4f - sens) + 0.048f,
+                snarePeakRef * (0.50f - sens * 0.22f),
+            ) * tempoMult
+
+            if (cooldownHops > 0) cooldownHops--
+
             val kickHit = kickNovelty > kickThresh
             val snareHit = snareNovelty > snareThresh
             val canKick = cooldownHops == 0 || (!lastBeatWasKick && cooldownHops <= 4)
@@ -336,30 +507,32 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
                 0f
             }
             val snareStrength = if (snareHit) {
-                val norm = ((snareNovelty - snareMean) / maxOf(0.15f, snareThresh)).coerceIn(0f, 1.5f)
+                val norm = ((snareNovelty - snareMean) / maxOf(0.05f, snareThresh)).coerceIn(0f, 1.5f)
                 (0.32f + norm * 0.36f).coerceIn(0.28f, 0.82f)
             } else {
                 0f
             }
 
             if (pendingKind != 0) {
-                if (kickHit && canKick && (pendingKind == 2 || kickNovelty > pendingNovelty)) {
+                if (kickHit && canKick && (pendingKind == 2 || kickNovelty > pendingScore)) {
                     pendingKind = 1
-                    pendingNovelty = kickNovelty
+                    pendingScore = kickNovelty
                     pendingStrength = kickStrength
-                    pendingMediaUs = hopMediaUs
+                    pendingMediaUs = fftMediaUs
                     pendingWaitHops = 1
-                } else if (pendingKind == 2 && snareHit && canSnare && snareNovelty > pendingNovelty) {
-                    pendingNovelty = snareNovelty
+                } else if (pendingKind == 2 && snareHit && canSnare && snareNovelty > pendingScore) {
+                    pendingScore = snareNovelty
                     pendingStrength = snareStrength
-                    pendingMediaUs = hopMediaUs
+                    pendingMediaUs = fftMediaUs
                     pendingWaitHops = 1
                 } else {
                     pendingWaitHops--
                     val currentNovelty = if (pendingKind == 1) kickNovelty else snareNovelty
-                    if (pendingWaitHops <= 0 || currentNovelty < pendingNovelty * 0.5f) {
+                    if (pendingWaitHops <= 0 || currentNovelty < pendingScore * 0.5f) {
                         val isKick = pendingKind == 1
                         onBeat?.invoke(pendingMediaUs, pendingStrength, if (isKick) 0.24f else 0.76f, isKick)
+                        val err = if (beatPhase < 0.5f) beatPhase else beatPhase - 1f
+                        beatPhase = (beatPhase - err * 0.35f + 1f) % 1f
                         cooldownHops = if (isKick) 11 else 10
                         lastBeatWasKick = isKick
                         pendingKind = 0
@@ -368,15 +541,15 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
             } else {
                 if (kickHit && canKick) {
                     pendingKind = 1
-                    pendingNovelty = kickNovelty
+                    pendingScore = kickNovelty
                     pendingStrength = kickStrength
-                    pendingMediaUs = hopMediaUs
+                    pendingMediaUs = fftMediaUs
                     pendingWaitHops = 2
                 } else if (snareHit && canSnare) {
                     pendingKind = 2
-                    pendingNovelty = snareNovelty
+                    pendingScore = snareNovelty
                     pendingStrength = snareStrength
-                    pendingMediaUs = hopMediaUs
+                    pendingMediaUs = fftMediaUs
                     pendingWaitHops = 2
                 }
             }
@@ -385,7 +558,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         }
 
         if (mode != HapticMode.BEATS) {
-            val targetSub = if (subRms < 0.028f || subRms < vocalRms * 0.22f) 0f else subRms
+            val targetSub = if (subRms < 0.028f || subRms < vocalBpRms * 0.22f) 0f else subRms
             val envAlpha = if (targetSub > sustainedSubEnv) subAttackAlpha else subReleaseAlpha
             sustainedSubEnv += (targetSub - sustainedSubEnv) * envAlpha
             subPeak = maxOf(0.12f, maxOf(targetSub, subPeak * subPeakDecay))
@@ -400,9 +573,76 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         }
     }
 
+    private fun updateTempoEstimate() {
+        val len = historyFilled
+        if (len < MIN_TEMPO_HOPS) return
+        var energy = 0f
+        for (i in 0 until len) {
+            val v = onsetHistory[i]
+            energy += v * v
+        }
+        if (energy < 0.03f) {
+            tempoConfidence *= 0.8f
+            return
+        }
+
+        var bestLag = 50
+        var bestScore = 0f
+        var sumScores = 0f
+        var lagCount = 0
+
+        for (lag in MIN_LAG..MAX_LAG) {
+            if (lag >= len - 10) break
+            var ac = 0f
+            val samples = len - lag
+            for (i in 0 until samples) {
+                val idxA = (historyIndex - 1 - i + ONSET_HISTORY_LEN) % ONSET_HISTORY_LEN
+                val idxB = (historyIndex - 1 - i - lag + ONSET_HISTORY_LEN) % ONSET_HISTORY_LEN
+                ac += onsetHistory[idxA] * onsetHistory[idxB]
+            }
+            val diff = (lag - 52f) / 26f
+            val score = (ac / maxOf(1, samples)) * exp(-0.5f * diff * diff)
+            sumScores += score
+            lagCount++
+            if (score > bestScore) {
+                bestScore = score
+                bestLag = lag
+            }
+        }
+
+        if (lagCount == 0 || sumScores <= 1e-6f) {
+            tempoConfidence *= 0.8f
+            return
+        }
+        val avgScore = sumScores / lagCount
+        val rawConf = ((bestScore / maxOf(1e-6f, avgScore) - 1.35f) / 1.8f).coerceIn(0f, 1f)
+        tempoConfidence += (rawConf - tempoConfidence) * 0.35f
+        if (tempoConfidence > 0.25f) {
+            beatPeriod += (bestLag.toFloat() - beatPeriod) * 0.22f
+            beatPeriod = beatPeriod.coerceIn(MIN_LAG.toFloat(), MAX_LAG.toFloat())
+        }
+    }
+
     private companion object {
         const val HOP_RATE_HZ = 100
         const val BASS_EMIT_HOPS = 3
+        const val FFT_SIZE = 1024
+        const val FFT_MASK = FFT_SIZE - 1
+        const val FFT_HALF = FFT_SIZE / 2
+        const val FFT_LOG2 = 10
+        const val ONSET_HISTORY_LEN = 300
+        const val MIN_TEMPO_HOPS = 120
+        const val TEMPO_UPDATE_HOPS = 25
+        const val MIN_LAG = 32
+        const val MAX_LAG = 95
+        const val NUM_BANDS = 23
+        val BAND_EDGES = floatArrayOf(
+            40f, 75f, 110f, 145f,
+            215f, 300f,
+            400f, 520f, 660f, 820f, 1020f, 1250f, 1500f,
+            1850f, 2250f, 2750f, 3350f, 4050f, 4900f, 5900f, 7100f, 8500f,
+            10000f, 11800f,
+        )
     }
 }
 
