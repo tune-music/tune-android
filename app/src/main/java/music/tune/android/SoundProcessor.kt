@@ -38,7 +38,7 @@ internal data class PcmTuning(
     val eightDDepth: Float = .85f,
     val eightDSensitivity: Float = .65f,
     val haptics: Boolean = false,
-    val hapticsMode: HapticMode = HapticMode.COMBO,
+    val hapticsMode: HapticMode = HapticMode.FULL,
     val hapticsIntensity: Float = .65f,
     val hapticsSensitivity: Float = .65f,
 ) {
