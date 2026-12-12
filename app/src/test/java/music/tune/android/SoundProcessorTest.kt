@@ -12,8 +12,11 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tanh
+import kotlin.random.Random
 
 @OptIn(UnstableApi::class)
 class SoundProcessorTest {
@@ -335,6 +338,183 @@ class SoundProcessorTest {
         assertTrue(bassSamples.isNotEmpty())
         val lastBass = bassSamples.last()
         assertTrue("Expected elevated sustained sub-bass, got $lastBass", lastBass > .3f)
+    }
+
+    @Test
+    fun hapticAnalyzerRejectsRichHarmonicRockVocalsAndGuitarStrums() {
+        val rate = 44100
+        val chunkFrames = 1024
+
+        // 1. Loud multi-harmonic rock vocal (330..2640 Hz with vibrato and syllabic attack)
+        val vocalAnalyzer = HapticBeatAnalyzer(rate)
+        var vocalBeats = 0
+        var phase = 0.0
+        var frame = 0
+        val vocalTotal = rate * 3
+        while (frame < vocalTotal) {
+            val frames = minOf(chunkFrames, vocalTotal - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val t = g.toDouble() / rate
+                val pos = g % (rate / 3)
+                val env = if (pos < rate / 5) {
+                    minOf(1.0, pos / (rate * 0.015))
+                } else {
+                    maxOf(0.08, 1.0 - (pos - rate / 5) / (rate * 0.03))
+                }
+                val f0 = 330.0 * (1.0 + 0.03 * sin(2.0 * PI * 5.5 * t))
+                phase += 2.0 * PI * f0 / rate
+                val signal = (
+                    0.45 * sin(phase) +
+                        0.35 * sin(2.0 * phase) +
+                        0.30 * sin(4.0 * phase) +
+                        0.25 * sin(6.0 * phase) +
+                        0.20 * sin(8.0 * phase)
+                    ) * env * 0.45 * 32767.0
+                val sample = signal.roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            vocalAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.BEATS, 0.70f,
+                onBeat = { _, _, _, _ -> vocalBeats++ },
+                onBass = null)
+            frame += frames
+        }
+        assertTrue("Expected <= 1 beat on rock vocal, got $vocalBeats", vocalBeats <= 1)
+
+        // 2. Sharp acoustic guitar / piano chord strums without drums
+        val strumAnalyzer = HapticBeatAnalyzer(rate)
+        var strumBeats = 0
+        val chords = arrayOf(
+            doubleArrayOf(110.0, 165.0, 220.0),
+            doubleArrayOf(146.8, 220.0, 293.6),
+            doubleArrayOf(130.8, 196.0, 261.6),
+            doubleArrayOf(98.0, 146.8, 196.0),
+        )
+        frame = 0
+        val strumTotal = rate * 3
+        while (frame < strumTotal) {
+            val frames = minOf(chunkFrames, strumTotal - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val t = g.toDouble() / rate
+                val pos = g % (rate / 2)
+                val env = exp(-pos / (rate * 0.18))
+                val chord = chords[(g / (rate / 2)) % chords.size]
+                var signal = 0.0
+                for (f in chord) {
+                    signal += 0.4 * sin(2.0 * PI * f * 2 * t) +
+                        0.3 * sin(2.0 * PI * f * 3 * t) +
+                        0.2 * sin(2.0 * PI * f * 5 * t) +
+                        0.1 * sin(2.0 * PI * f * 7 * t)
+                }
+                val sample = (signal * env * 0.22 * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            strumAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.BEATS, 0.70f,
+                onBeat = { _, _, _, _ -> strumBeats++ },
+                onBass = null)
+            frame += frames
+        }
+        assertTrue("Expected <= 1 beat on guitar/piano strums, got $strumBeats", strumBeats <= 1)
+    }
+
+    @Test
+    fun hapticAnalyzerTracksDrumsInsideDirtyGrungeMix() {
+        val rate = 44100
+        val analyzer = HapticBeatAnalyzer(rate)
+        val chunkFrames = 1024
+        val rng = Random(42)
+        val chords = arrayOf(
+            doubleArrayOf(110.0, 165.0, 220.0),
+            doubleArrayOf(146.8, 220.0, 293.6),
+            doubleArrayOf(130.8, 196.0, 261.6),
+            doubleArrayOf(98.0, 146.8, 196.0),
+        )
+        var kickBeats = 0
+        var snareBeats = 0
+        val beatTimesUs = mutableListOf<Long>()
+        var phase = 0.0
+        val totalFrames = rate * 4
+        var frame = 0
+        while (frame < totalFrames) {
+            val frames = minOf(chunkFrames, totalFrames - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val t = g.toDouble() / rate
+                // Off-beat distorted power chords every 0.75s
+                val chord = chords[(g / (rate * 3 / 4)) % chords.size]
+                var chordSum = 0.0
+                for (f in chord) chordSum += sin(2.0 * PI * f * t)
+                val guitar = tanh(chordSum * 6.0) * 0.30
+
+                // Off-beat multi-harmonic vocal syllables every 0.33s
+                val vocPos = g % (rate / 3)
+                val vocEnv = if (vocPos < rate / 5) {
+                    minOf(1.0, vocPos / (rate * 0.015))
+                } else {
+                    maxOf(0.10, 1.0 - (vocPos - rate / 5) / (rate * 0.03))
+                }
+                val f0 = 370.0 * (1.0 + 0.025 * sin(2.0 * PI * 6.0 * t))
+                phase += 2.0 * PI * f0 / rate
+                val vocal = (
+                    0.35 * sin(phase) +
+                        0.30 * sin(2.0 * phase) +
+                        0.25 * sin(5.0 * phase) +
+                        0.20 * sin(7.0 * phase)
+                    ) * vocEnv * 0.25
+
+                // Cymbal wash
+                val wash = (rng.nextDouble() * 2.0 - 1.0) * 0.08
+
+                // 120 BPM alternating kick (0, 1, 2, 3s) and snare (0.5, 1.5, 2.5, 3.5s)
+                val beatPos = g % (rate / 2)
+                val beatIdx = g / (rate / 2)
+                val drum = if (beatPos < rate / 18) {
+                    val env = exp(-beatPos / (rate * 0.025))
+                    if (beatIdx % 2 == 0) {
+                        val kf = 55.0 + 65.0 * exp(-beatPos / (rate * 0.015))
+                        sin(2.0 * PI * kf * beatPos / rate) * 0.65 * env
+                    } else {
+                        (sin(2.0 * PI * 190.0 * beatPos / rate) * 0.35 + (rng.nextDouble() * 2.0 - 1.0) * 0.55) * env
+                    }
+                } else {
+                    0.0
+                }
+                val sample = (tanh((guitar + vocal + wash + drum) * 1.4) * 32767.0)
+                    .roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            analyzer.analyzePcm16(buffer, 2, startUs, HapticMode.COMBO, 0.70f,
+                onBeat = { mediaTimeUs, _, _, isKick ->
+                    if (isKick) kickBeats++ else snareBeats++
+                    beatTimesUs.add(mediaTimeUs)
+                },
+                onBass = null)
+            frame += frames
+        }
+
+        assertTrue("Expected >= 3 kick beats in grunge mix, got $kickBeats", kickBeats >= 3)
+        assertTrue("Expected >= 3 snare beats in grunge mix, got $snareBeats", snareBeats >= 3)
+        val onGridCount = beatTimesUs.count { tUs ->
+            val nearest = ((tUs + 250_000L) / 500_000L) * 500_000L
+            abs(tUs - nearest) <= 35_000L
+        }
+        assertTrue(
+            "Expected >= 80% beats within 35ms of 500ms drum grid, got $onGridCount / ${beatTimesUs.size} ($beatTimesUs)",
+            beatTimesUs.isNotEmpty() && onGridCount * 100 >= beatTimesUs.size * 80,
+        )
     }
 
     private fun pcm(samples: Int) = ByteBuffer.allocateDirect(samples * 2).order(ByteOrder.nativeOrder())
