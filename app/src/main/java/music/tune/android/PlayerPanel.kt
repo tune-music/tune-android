@@ -62,6 +62,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private val art = CoverTrackPager(ui) { tone -> animateTone(tone) }
     private val lyricBody = ui.column()
     private val lyricScroll = LyricsScroll().apply {
+        clipChildren = true
+        clipToPadding = true
         isVerticalScrollBarEnabled = false
         isVerticalFadingEdgeEnabled = true
         isNestedScrollingEnabled = true
@@ -708,8 +710,9 @@ internal class PlayerPanel(private val activity: MainActivity) {
     }
 
     private fun padLyrics() {
-        val padding = if (timedLyrics) (lyricScroll.height / 2 - ui.dp(16)).coerceAtLeast(0) else ui.dp(16)
-        lyricScroll.setFadingEdgeLength((lyricScroll.height * .16f).toInt())
+        val fade = (lyricScroll.height * .16f).toInt()
+        val padding = if (timedLyrics) (lyricScroll.height / 2 - ui.dp(16)).coerceAtLeast(0) else maxOf(ui.dp(24), fade)
+        lyricScroll.setFadingEdgeLength(fade)
         lyricBody.setPadding(0, padding, 0, padding)
     }
 

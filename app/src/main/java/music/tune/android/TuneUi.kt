@@ -289,6 +289,9 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
     private val image = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
     private val placeholder = IconView(context, Symbol.NOTE, Palette.muted)
     private var lastOffline = false
+    private var lastCover: String? = null
+    private var lastSize: Int = 0
+    private var loaded = false
 
     init {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -299,7 +302,16 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!loaded && lastCover != null && image.tag == null) {
+            bind(lastCover, lastSize)
+        }
+    }
+
     fun bind(cover: String?, size: Int) {
+        lastCover = cover
+        lastSize = size
         val store = (context.applicationContext as? TuneApp)?.store
         val offline = store?.offline == true
         val downloaded = cover?.let { store?.files?.savedCover(it) }
@@ -307,6 +319,7 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
         if (source == image.tag && lastOffline == offline) return
         image.tag = source
         lastOffline = offline
+        loaded = false
         placeholder.visibility = if (showPlaceholder) View.VISIBLE else View.GONE
         if (source == null) {
             image.dispose()
@@ -319,11 +332,22 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
             if (tone != null) allowHardware(false)
             listener(onSuccess = { _, result ->
                 if (image.tag == source) {
+                    loaded = true
                     placeholder.visibility = if (showPlaceholder) View.INVISIBLE else View.GONE
                     tone?.invoke(coverTone(result.drawable as? BitmapDrawable))
                 }
             }, onError = { _, _ ->
-                if (image.tag == source) tone?.invoke(Palette.lifted)
+                if (image.tag == source) {
+                    image.tag = null
+                    loaded = false
+                    image.setImageDrawable(null)
+                    placeholder.visibility = if (showPlaceholder) View.VISIBLE else View.GONE
+                    tone?.invoke(Palette.lifted)
+                }
+            }, onCancel = { _ ->
+                if (image.tag == source && !loaded) {
+                    image.tag = null
+                }
             })
         }
     }
