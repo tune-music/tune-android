@@ -576,7 +576,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 SoundProcessor(
                     inputTimestampUs = { clockSink?.lastInputPresentationUs ?: C.TIME_UNSET },
                     onHapticBeat = musicHaptics::onBeat,
-                    onHapticBass = musicHaptics::onBass,
+                    onHapticTexture = musicHaptics::onTexture,
                     onHapticsFlush = musicHaptics::flush,
                     tuning = { effects },
                 )
