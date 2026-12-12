@@ -797,5 +797,102 @@ class SoundProcessorTest {
         assertTrue("Expected >= 5 drum beats in FULL mode grunge mix, got $grungeBeats", grungeBeats >= 5)
     }
 
+    @Test
+    fun hapticAnalyzerFullModeExpressesMelodicPitchAndTimbreContrast() {
+        val rate = 44100
+        val chunkFrames = 1024
+
+        // 1. Pure 60 Hz bass vs pure 2800 Hz bright synth
+        val bassAnalyzer = HapticBeatAnalyzer(rate)
+        val bassSharps = mutableListOf<Float>()
+        val totalPure = rate * 2
+        var frame = 0
+        while (frame < totalPure) {
+            val frames = minOf(chunkFrames, totalPure - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val sample = (sin(g * 2.0 * PI * 60.0 / rate) * 0.50 * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            bassAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.FULL, 0.65f,
+                onBeat = null,
+                onTexture = { _, level, sharp -> if (frame > rate / 2 && level > 0.1f) bassSharps.add(sharp) })
+            frame += frames
+        }
+
+        val brightAnalyzer = HapticBeatAnalyzer(rate)
+        val brightSharps = mutableListOf<Float>()
+        frame = 0
+        while (frame < totalPure) {
+            val frames = minOf(chunkFrames, totalPure - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val sample = (sin(g * 2.0 * PI * 2800.0 / rate) * 0.45 * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            brightAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.FULL, 0.65f,
+                onBeat = null,
+                onTexture = { _, level, sharp -> if (frame > rate / 2 && level > 0.1f) brightSharps.add(sharp) })
+            frame += frames
+        }
+
+        val avgBassSharp = bassSharps.average().toFloat()
+        val avgBrightSharp = brightSharps.average().toFloat()
+        assertTrue("Expected low 60 Hz sharpness (< 0.15), got $avgBassSharp", bassSharps.isNotEmpty() && avgBassSharp < 0.15f)
+        assertTrue("Expected high 2800 Hz sharpness (> 0.80), got $avgBrightSharp", brightSharps.isNotEmpty() && avgBrightSharp > 0.80f)
+        assertTrue("Expected sharpness span >= 0.65, got ${avgBrightSharp - avgBassSharp}", avgBrightSharp - avgBassSharp >= 0.65f)
+
+        // 2. Full mix with steady 65 Hz bassline + warm chord bed + shifting melody (220 Hz -> 880 Hz + 1760 Hz)
+        val mixAnalyzer = HapticBeatAnalyzer(rate)
+        val lowRegSharps = mutableListOf<Float>()
+        val highRegSharps = mutableListOf<Float>()
+        val totalMix = (rate * 3.6).roundToInt()
+        frame = 0
+        while (frame < totalMix) {
+            val frames = minOf(chunkFrames, totalMix - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val t = g.toDouble() / rate
+                val bass = sin(2.0 * PI * 65.0 * t) * 0.34
+                val bed = (sin(2.0 * PI * 130.8 * t) + 0.7 * sin(2.0 * PI * 196.0 * t)) * 0.14
+                val melody = if (t < 2.0) {
+                    sin(2.0 * PI * 220.0 * t) * 0.24
+                } else {
+                    (sin(2.0 * PI * 880.0 * t) + 0.75 * sin(2.0 * PI * 1760.0 * t)) * 0.18
+                }
+                val sample = ((bass + bed + melody) * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            mixAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.FULL, 0.65f,
+                onBeat = null,
+                onTexture = { mediaUs, level, sharp ->
+                    if (level > 0.1f) {
+                        if (mediaUs in 500_000L..1_950_000L) lowRegSharps.add(sharp)
+                        if (mediaUs in 2_100_000L..3_500_000L) highRegSharps.add(sharp)
+                    }
+                })
+            frame += frames
+        }
+
+        val lowAvg = lowRegSharps.average().toFloat()
+        val highAvg = highRegSharps.average().toFloat()
+        assertTrue(
+            "Expected high-register melody sharpness to exceed low-register by >= 0.25 (low=$lowAvg, high=$highAvg)",
+            lowRegSharps.isNotEmpty() && highRegSharps.isNotEmpty() && (highAvg - lowAvg) >= 0.25f,
+        )
+    }
+
     private fun pcm(samples: Int) = ByteBuffer.allocateDirect(samples * 2).order(ByteOrder.nativeOrder())
 }
