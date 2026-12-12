@@ -623,5 +623,179 @@ class SoundProcessorTest {
         assertTrue("Expected quiet BEATS texture on sustained sub-bass + hi-hat, got $maxBassHatTex", maxBassHatTex < 0.15f)
     }
 
+    @Test
+    fun hapticAnalyzerFullModeCapturesVocalsInstrumentsDynamicsAndTimbre() {
+        val rate = 44100
+        val chunkFrames = 1024
+        val rng = Random(123)
+
+        // 1. Silence stays silent
+        val silenceAnalyzer = HapticBeatAnalyzer(rate)
+        var silenceMax = 0f
+        val silence = pcm(4410 * 2).apply {
+            while (hasRemaining()) putShort(0)
+            flip()
+        }
+        silenceAnalyzer.analyzePcm16(silence, 2, 0L, HapticMode.FULL, 0.70f,
+            onBeat = null,
+            onTexture = { _, level, _ -> silenceMax = maxOf(silenceMax, level) })
+        assertEquals(0f, silenceMax, .0001f)
+
+        // 2. Solo vocal with breathing pauses -> expressive dynamic phrasing & midrange sharpness
+        val vocalAnalyzer = HapticBeatAnalyzer(rate)
+        val vocalLevels = mutableListOf<Float>()
+        val vocalSharps = mutableListOf<Float>()
+        val totalFrames = rate * 4
+        var frame = 0
+        while (frame < totalFrames) {
+            val frames = minOf(chunkFrames, totalFrames - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val t = g.toDouble() / rate
+                val cyc = t % 1.2
+                val env = if (cyc < 0.8) sin(PI * cyc / 0.8) else 0.0
+                val f0 = 330.0 + 30.0 * sin(2.0 * PI * 0.9 * t) + 6.0 * sin(2.0 * PI * 5.5 * t)
+                val sig = env * 0.28 * (
+                    0.45 * sin(2.0 * PI * f0 * t) +
+                        0.35 * sin(2.0 * PI * 2 * f0 * t) +
+                        0.25 * sin(2.0 * PI * 3 * f0 * t) +
+                        0.15 * sin(2.0 * PI * 5 * f0 * t)
+                    )
+                val sample = (sig * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            vocalAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.FULL, 0.65f,
+                onBeat = null,
+                onTexture = { _, level, sharp ->
+                    if (frame > rate / 4) {
+                        vocalLevels.add(level)
+                        if (level > 0.15f) vocalSharps.add(sharp)
+                    }
+                })
+            frame += frames
+        }
+        val vocMin = vocalLevels.minOrNull() ?: 1f
+        val vocMax = vocalLevels.maxOrNull() ?: 0f
+        assertTrue("Expected FULL mode vocal to breathe down near silence (< 0.12), got min=$vocMin", vocMin < 0.12f)
+        assertTrue("Expected FULL mode vocal peak >= 0.45, got max=$vocMax", vocMax >= 0.45f)
+        assertTrue("Expected midrange vocal sharpness (0.22..0.70), got $vocalSharps",
+            vocalSharps.isNotEmpty() && vocalSharps.average() in 0.22..0.70)
+
+        // 3. Acoustic guitar strums -> strong strum pulses with natural decay
+        val gtrAnalyzer = HapticBeatAnalyzer(rate)
+        val gtrLevels = mutableListOf<Float>()
+        val chords = arrayOf(
+            doubleArrayOf(110.0, 165.0, 220.0),
+            doubleArrayOf(146.8, 220.0, 293.6),
+            doubleArrayOf(130.8, 196.0, 261.6),
+            doubleArrayOf(98.0, 146.8, 196.0),
+        )
+        frame = 0
+        while (frame < totalFrames) {
+            val frames = minOf(chunkFrames, totalFrames - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val t = g.toDouble() / rate
+                val pos = g % (rate / 2)
+                val env = exp(-pos / (rate * 0.18))
+                val chord = chords[(g / (rate / 2)) % chords.size]
+                var sig = 0.0
+                for (f in chord) {
+                    sig += 0.4 * sin(2.0 * PI * f * 2 * t) +
+                        0.3 * sin(2.0 * PI * f * 3 * t) +
+                        0.2 * sin(2.0 * PI * f * 5 * t)
+                }
+                val sample = (sig * env * 0.22 * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            gtrAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.FULL, 0.65f,
+                onBeat = null,
+                onTexture = { _, level, _ -> if (frame > rate / 4) gtrLevels.add(level) })
+            frame += frames
+        }
+        assertTrue("Expected FULL mode guitar peak >= 0.45, got ${gtrLevels.maxOrNull()}", (gtrLevels.maxOrNull() ?: 0f) >= 0.45f)
+        assertTrue("Expected FULL mode guitar decay (< 0.20), got ${gtrLevels.minOrNull()}", (gtrLevels.minOrNull() ?: 1f) < 0.20f)
+
+        // 4. Deep 60 Hz sub-bass -> warm low sharpness (< 0.22) and elevated response (>= 0.35)
+        val bassAnalyzer = HapticBeatAnalyzer(rate)
+        val bassLevels = mutableListOf<Float>()
+        val bassSharps = mutableListOf<Float>()
+        frame = 0
+        while (frame < totalFrames) {
+            val frames = minOf(chunkFrames, totalFrames - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val sample = (sin(g * 2.0 * PI * 60.0 / rate) * 0.55 * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            bassAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.FULL, 0.65f,
+                onBeat = null,
+                onTexture = { _, level, sharp ->
+                    if (frame > rate / 2) {
+                        bassLevels.add(level)
+                        bassSharps.add(sharp)
+                    }
+                })
+            frame += frames
+        }
+        assertTrue("Expected FULL mode bass >= 0.35, got ${bassLevels.maxOrNull()}", (bassLevels.maxOrNull() ?: 0f) >= 0.35f)
+        assertTrue("Expected warm sub-bass sharpness (< 0.22), got ${bassSharps.maxOrNull()}", (bassSharps.maxOrNull() ?: 1f) < 0.22f)
+
+        // 5. Dirty compressed grunge mix -> maintains dynamic breathing (>= 0.25) AND catches drum accents
+        val grungeAnalyzer = HapticBeatAnalyzer(rate)
+        val grungeLevels = mutableListOf<Float>()
+        var grungeBeats = 0
+        frame = 0
+        while (frame < totalFrames) {
+            val frames = minOf(chunkFrames, totalFrames - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val t = g.toDouble() / rate
+                val chord = chords[(g / (rate * 3 / 4)) % chords.size]
+                var chordSum = 0.0
+                for (f in chord) chordSum += sin(2.0 * PI * f * t)
+                val gtr = tanh(chordSum * 6.0) * 0.30
+                val voc = 0.20 * (0.5 + 0.5 * sin(2.0 * PI * 1.5 * t)) * (sin(2.0 * PI * 370.0 * t) + 0.6 * sin(2.0 * PI * 740.0 * t))
+                val bpos = g % (rate / 2)
+                val bidx = g / (rate / 2)
+                val drum = if (bpos < rate / 18) {
+                    val denv = exp(-bpos / (rate * 0.025))
+                    if (bidx % 2 == 0) {
+                        sin(2.0 * PI * (55.0 + 65.0 * exp(-bpos / (rate * 0.015))) * bpos / rate) * 0.70 * denv
+                    } else {
+                        (0.35 * sin(2.0 * PI * 190.0 * bpos / rate) + 0.55 * (rng.nextDouble() * 2.0 - 1.0)) * denv
+                    }
+                } else {
+                    0.0
+                }
+                val sample = (tanh((gtr + voc + drum) * 1.4) * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            grungeAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.FULL, 0.65f,
+                onBeat = { _, _, _, _ -> grungeBeats++ },
+                onTexture = { _, level, _ -> if (frame > rate / 2) grungeLevels.add(level) })
+            frame += frames
+        }
+        val grungeRange = (grungeLevels.maxOrNull() ?: 0f) - (grungeLevels.minOrNull() ?: 1f)
+        assertTrue("Expected dynamic range >= 0.25 in dirty grunge mix, got $grungeRange", grungeRange >= 0.25f)
+        assertTrue("Expected >= 5 drum beats in FULL mode grunge mix, got $grungeBeats", grungeBeats >= 5)
+    }
+
     private fun pcm(samples: Int) = ByteBuffer.allocateDirect(samples * 2).order(ByteOrder.nativeOrder())
 }

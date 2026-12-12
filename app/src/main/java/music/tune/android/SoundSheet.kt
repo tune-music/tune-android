@@ -163,7 +163,7 @@ internal class SoundSheet(private val activity: MainActivity) {
         }.view, ui.full())
         val hapticsSupported = MusicHaptics.isSupported(activity)
         val haptics = hapticsSupported && prefs.getBoolean("haptics", false)
-        val hapticsMode = HapticMode.fromId(prefs.getInt("hapticsMode", 0))
+        val hapticsMode = HapticMode.fromId(prefs.getInt("hapticsMode", HapticMode.FULL.id))
         val hapticsFooter = when {
             !hapticsSupported -> "На этом устройстве нет вибромотора."
             haptics -> hapticsMode.description
