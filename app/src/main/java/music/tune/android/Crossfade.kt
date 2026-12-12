@@ -4,6 +4,7 @@ import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
@@ -16,44 +17,74 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.roundToLong
 import kotlin.math.sin
 
 internal data class FadeWindow(val start: Long, val end: Long, val incomingStart: Long, val incomingEnd: Long)
 
+private fun Double.toMillis(): Long = (this * 1000.0).roundToLong()
+
 internal fun fadeWindow(current: Track, next: Track, duration: Long, setting: Int, mix: Boolean): FadeWindow? {
     if (setting == 0 || listOf(current.mediaType, next.mediaType, current.album?.releaseType, next.album?.releaseType)
             .any { it in setOf("podcast", "audiobook", "podcast_episode", "audiobook_chapter") }) return null
-    val length = duration.takeIf { it > 0 } ?: current.duration
-    if (length < 30_000) return null
-    if (next.duration in 1..29_999) return null
+    val currentLength = (duration.takeIf { it > 0 } ?: current.duration) / 1000.0
+    if (currentLength < 30.0) return null
+    val nextLength = next.duration / 1000.0
+    if (nextLength > 0.0 && nextLength < 30.0) return null
+
     if (setting > 0) {
-        val span = setting.coerceIn(1, 12) * 1_000L
-        val end = length
-        val start = (end - span).coerceAtLeast(0L)
-        return if (end - start < 300 || start < length / 2) null else FadeWindow(start, end, 0L, span)
+        val span = setting.coerceIn(1, 12).toDouble()
+        val outEnd = current.fade?.outStop?.takeIf {
+            it >= currentLength * 0.5 && it <= currentLength && currentLength - it <= 15.0
+        } ?: currentLength
+        val rawInStart = (next.fade?.inStart ?: 0.0).coerceIn(0.0, 2.5)
+        val inStart = if (rawInStart < 0.08 || (nextLength > 0.0 && rawInStart >= nextLength * 0.15)) 0.0 else rawInStart
+        val outStart = maxOf(0.0, outEnd - span)
+        if (outEnd - outStart < 0.3 || outStart < currentLength * 0.5) return null
+        val inEnd = inStart + (outEnd - outStart)
+        return FadeWindow(outStart.toMillis(), outEnd.toMillis(), inStart.toMillis(), inEnd.toMillis())
     }
-    val marked = if (mix) current.mixFade ?: current.fade else current.fade
-    val incoming = if (mix) next.mixFade ?: next.fade else next.fade
-    val end = (marked?.outStop?.times(1000)?.toLong() ?: length).coerceIn(0L, length)
-    if (mix && marked != null) {
-        val start = (marked.outStart * 1000).toLong().coerceIn(0L, end)
-        if (end - start < 300 || start < length / 2) return null
-        val fadeIn = (incoming?.inStart?.times(1000)?.toLong() ?: 0L).coerceAtLeast(0L)
-        val rawInEnd = incoming?.inStop?.times(1000)?.toLong() ?: (fadeIn + (end - start))
-        val fadeInEnd = if (rawInEnd - fadeIn >= 1_000L) rawInEnd else fadeIn + (end - start)
-        if (next.duration > 0 && fadeIn >= next.duration) return null
-        return FadeWindow(start, end, fadeIn, fadeInEnd)
+
+    if (mix) {
+        val marked = current.mixFade ?: current.fade
+        val incoming = next.mixFade ?: next.fade
+        if (marked != null) {
+            val outEnd = marked.outStop.coerceIn(0.0, currentLength)
+            val outStart = marked.outStart.coerceIn(0.0, outEnd)
+            if (outEnd - outStart < 0.3 || outStart < currentLength * 0.5) return null
+            val rawInStart = maxOf(0.0, incoming?.inStart ?: 0.0)
+            val inStart = if (rawInStart < 0.08) 0.0 else rawInStart
+            if (nextLength > 0.0 && inStart >= nextLength) return null
+            val outSpan = outEnd - outStart
+            val rawInSpan = incoming?.let { it.inStop - it.inStart }
+            val inSpan = if (rawInSpan != null && rawInSpan >= 0.4) minOf(rawInSpan, maxOf(outSpan, 12.0)) else outSpan
+            return FadeWindow(outStart.toMillis(), outEnd.toMillis(), inStart.toMillis(), (inStart + inSpan).toMillis())
+        }
     }
-    val rawSpan = marked?.outStart?.times(1000)?.toLong()?.let { end - it } ?: 6_000L
-    val span = rawSpan.coerceIn(4_000L, 6_000L)
-    val start = (end - span).coerceAtLeast(0L)
-    if (end - start < 300 || start < length / 2) return null
-    val fadeIn = (incoming?.inStart?.times(1000)?.toLong() ?: 0L).coerceIn(0L, 3_000L)
-    val rawInEnd = incoming?.inStop?.times(1000)?.toLong() ?: (fadeIn + (end - start))
-    val fadeInEnd = if (rawInEnd - fadeIn >= 1_000L) rawInEnd else fadeIn + (end - start)
-    if (next.duration > 0 && fadeIn >= next.duration) return null
-    return FadeWindow(start, end, fadeIn, fadeInEnd)
+
+    val marked = current.fade
+    val incoming = next.fade
+    val outEnd = if (marked != null && marked.outStop >= currentLength * 0.5) minOf(marked.outStop, currentLength) else currentLength
+    val rawOut = if (marked != null) maxOf(0.0, outEnd - marked.outStart) else 4.0
+    val baseOut = rawOut.coerceIn(0.4, 6.0)
+    val rawInStart = (incoming?.inStart ?: 0.0).coerceIn(0.0, 2.5)
+    val inStart = if (rawInStart < 0.08 || (nextLength > 0.0 && rawInStart >= nextLength * 0.15)) 0.0 else rawInStart
+    val rawIn = incoming?.let { maxOf(0.0, it.inStop - it.inStart) }
+    val outSpan: Double
+    val inSpan: Double
+    if (rawIn != null) {
+        outSpan = minOf(baseOut, maxOf(rawIn + 1.2, 1.5))
+        inSpan = rawIn.coerceIn(minOf(outSpan, 0.5), minOf(outSpan + 1.0, 6.0))
+    } else {
+        outSpan = minOf(baseOut, 4.0)
+        inSpan = outSpan
+    }
+    val outStart = maxOf(0.0, outEnd - outSpan)
+    if (outEnd - outStart < 0.3 || outStart < currentLength * 0.5) return null
+    val inEnd = inStart + inSpan
+    return FadeWindow(outStart.toMillis(), outEnd.toMillis(), inStart.toMillis(), inEnd.toMillis())
 }
 
 @OptIn(UnstableApi::class)
@@ -106,8 +137,8 @@ internal class Crossfade(
                 attempted = from to nextIndex
                 warmFrom = scope.launch(Dispatchers.IO) { optional { warm(from) } }
                 warmTo = scope.launch(Dispatchers.IO) { optional { warm(to) } }
-                while (isActive && stillOn(from, to, nextIndex) && main.currentPosition < window.start - 8_000) {
-                    val waitMs = ((window.start - 8_000 - main.currentPosition) / main.playbackParameters.speed)
+                while (isActive && stillOn(from, to, nextIndex) && main.currentPosition < window.start - 5_000) {
+                    val waitMs = ((window.start - 5_000 - main.currentPosition) / main.playbackParameters.speed)
                         .toLong().coerceIn(50L, 1_000L)
                     delay(waitMs)
                 }
@@ -117,13 +148,13 @@ internal class Crossfade(
                 val outgoing = create().also { auxiliary = it }
                 outgoing.volume = 0f
                 outgoing.playbackParameters = main.playbackParameters
-                val startAt = maxOf(window.start, main.currentPosition + 120L).coerceAtMost(window.end - 400L)
-                outgoing.setMediaItem(from, startAt)
+                val preRollAt = (window.start - 1_500L).coerceAtLeast(main.currentPosition + 500L).coerceAtMost(window.end - 400L)
+                outgoing.setMediaItem(from, preRollAt)
                 outgoing.prepare()
                 while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd() && main.currentPosition < window.end - 300) {
                     if (outgoing.playerError != null) return@launch
-                    if (main.currentPosition >= startAt && outgoing.playbackState == Player.STATE_READY) break
-                    delay(if (startAt - main.currentPosition <= 250L) 15L else 40L)
+                    if (outgoing.playbackState == Player.STATE_READY && main.currentPosition >= preRollAt - 150L) break
+                    delay(if (preRollAt - main.currentPosition <= 250L) 15L else 40L)
                 }
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd() ||
                     outgoing.playbackState != Player.STATE_READY || main.currentPosition >= window.end - 300) return@launch
@@ -131,29 +162,53 @@ internal class Crossfade(
                 val inGain = gain(next)
                 outgoing.volume = 0f
                 outgoing.play()
-                val readyDeadline = SystemClock.elapsedRealtime() + 400L
+                val readyDeadline = SystemClock.elapsedRealtime() + 600L
                 while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd() &&
                     !outgoing.isPlaying && SystemClock.elapsedRealtime() < readyDeadline) {
                     if (outgoing.playerError != null || outgoing.playbackState == Player.STATE_ENDED) return@launch
                     delay(10)
                 }
+                while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd() && main.currentPosition < window.start) {
+                    if (outgoing.playerError != null || outgoing.playbackState == Player.STATE_ENDED) return@launch
+                    val drift = main.currentPosition - outgoing.currentPosition
+                    if (abs(drift) > 350L) {
+                        outgoing.playbackParameters = main.playbackParameters
+                        outgoing.seekTo((main.currentPosition + 120L).coerceAtMost(window.end - 350L))
+                        delay(80L)
+                    } else if (abs(drift) > 20L) {
+                        val factor = 1f + (drift / 400f).coerceIn(-0.08f, 0.08f)
+                        outgoing.playbackParameters = PlaybackParameters(main.playbackParameters.speed * factor, main.playbackParameters.pitch)
+                        delay(25L)
+                    } else {
+                        if (outgoing.playbackParameters != main.playbackParameters) {
+                            outgoing.playbackParameters = main.playbackParameters
+                        }
+                        delay(if (window.start - main.currentPosition <= 150L) 15L else 25L)
+                    }
+                }
+                outgoing.playbackParameters = main.playbackParameters
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd() || !outgoing.isPlaying ||
                     main.currentPosition >= window.end - 300) return@launch
-                val outBase = outgoing.currentPosition.coerceIn(startAt, window.end - 250L)
-                val fadeStart = SystemClock.elapsedRealtime()
-                val fadeSpan = (window.end - outBase).coerceAtLeast(300L)
-                val inSpan = (window.incomingEnd - window.incomingStart).coerceAtLeast(300L)
                 mixing = true
                 activeTarget = to
                 handingOff = true
                 transitioning = true
-                outgoing.volume = outGain
-                main.volume = 0f
+                for (step in 1..3) {
+                    val frac = step / 3f
+                    outgoing.volume = outGain * frac
+                    main.volume = outGain * (1f - frac)
+                    if (step < 3) delay(12L)
+                }
+                val outBase = outgoing.currentPosition.coerceIn(window.start, window.end - 250L)
+                val fadeStart = SystemClock.elapsedRealtime()
+                val fadeSpan = (window.end - outBase).coerceAtLeast(300L)
+                val inSpan = (window.incomingEnd - window.incomingStart).coerceAtLeast(300L)
                 if (window.incomingStart > 0) main.seekTo(nextIndex, window.incomingStart) else main.seekToNextMediaItem()
                 transitioning = false
                 handingOff = false
                 var outDone = false
                 var inDone = false
+                var inStartedAt: Long? = null
                 while (isActive && main.currentMediaItem == to && main.playWhenReady) {
                     if (main.playerError != null) break
                     val elapsed = ((SystemClock.elapsedRealtime() - fadeStart) * main.playbackParameters.speed).toLong().coerceAtLeast(0L)
@@ -169,15 +224,19 @@ internal class Crossfade(
                             outgoing.volume = outGain * easeOut(outPart)
                         }
                     }
-                    val inPos = if (main.isPlaying || main.currentPosition > window.incomingStart + 40L) {
-                        (main.currentPosition - window.incomingStart).coerceAtLeast(0L)
-                    } else 0L
+                    if (main.isPlaying || main.currentPosition > window.incomingStart + 25L) {
+                        if (inStartedAt == null) inStartedAt = SystemClock.elapsedRealtime()
+                    }
+                    val inPos = inStartedAt?.let { started ->
+                        val inElapsed = ((SystemClock.elapsedRealtime() - started) * main.playbackParameters.speed).toLong().coerceAtLeast(0L)
+                        maxOf((main.currentPosition - window.incomingStart).coerceAtLeast(0L), inElapsed)
+                    } ?: 0L
                     val inPart = if (inDone) 1f else (inPos.toFloat() / inSpan).coerceIn(0f, 1f)
                     main.volume = inGain * easeIn(inPart)
                     if (inPart >= 1f) inDone = true
                     if (outDone && inDone) break
                     if (elapsed > maxOf(fadeSpan, inSpan) + 3_000L) break
-                    delay(25)
+                    delay(20)
                 }
                 reschedule = isActive && main.currentMediaItem == to && main.playWhenReady
             } finally {

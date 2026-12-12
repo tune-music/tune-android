@@ -25,20 +25,34 @@ class CrossfadeTest {
     }
 
     @Test
-    fun autoModeWithoutMarkersUsesSixSecondEqualCrossfade() {
-        val a = Track("1", "Track A", duration = 180_000)
-        val b = Track("2", "Track B", duration = 200_000)
-        assertEquals(FadeWindow(174_000, 180_000, 0, 6_000), fadeWindow(a, b, 180_000, setting = -1, mix = false))
+    fun manualDurationTrimsTrailingAndLeadingSilence() {
+        val a = Track("1", "Track A", duration = 180_000, fade = FadePoints(0.0, 1.0, 173.0, 177.0))
+        val b = Track("2", "Track B", duration = 200_000, fade = FadePoints(1.2, 3.0, 195.0, 200.0))
+        val window = fadeWindow(a, b, 180_000, setting = 5, mix = false)
+        assertEquals(FadeWindow(172_000, 177_000, 1_200, 6_200), window)
     }
 
     @Test
-    fun autoModeFixesColdEndingShortFadeAndLongOutroMarkers() {
+    fun autoModeWithoutMarkersUsesFourSecondEqualCrossfade() {
+        val a = Track("1", "Track A", duration = 180_000)
+        val b = Track("2", "Track B", duration = 200_000)
+        assertEquals(FadeWindow(176_000, 180_000, 0, 4_000), fadeWindow(a, b, 180_000, setting = -1, mix = false))
+    }
+
+    @Test
+    fun autoModeRespectsColdEndingsPunchyIntrosAndLongOutros() {
         val coldOut = Track("1", "Cold", duration = 180_000, fade = FadePoints(0.0, 0.2, 178.6, 179.0))
         val coldIn = Track("2", "Sudden", duration = 200_000, fade = FadePoints(0.5, 0.7, 196.0, 200.0))
-        assertEquals(FadeWindow(175_000, 179_000, 500, 4_500), fadeWindow(coldOut, coldIn, 180_000, setting = -1, mix = false))
+        assertEquals(FadeWindow(178_600, 179_000, 500, 900), fadeWindow(coldOut, coldIn, 180_000, setting = -1, mix = false))
 
         val longOutro = Track("3", "Long", duration = 180_000, fade = FadePoints(0.0, 0.5, 160.0, 174.0))
-        assertEquals(FadeWindow(168_000, 174_000, 500, 6_500), fadeWindow(longOutro, coldIn, 180_000, setting = -1, mix = false))
+        assertEquals(FadeWindow(172_500, 174_000, 500, 1_000), fadeWindow(longOutro, coldIn, 180_000, setting = -1, mix = false))
+
+        val slowIntro = Track("4", "SlowIn", duration = 200_000, fade = FadePoints(0.3, 4.3, 196.0, 200.0))
+        assertEquals(FadeWindow(178_600, 179_000, 300, 1_700), fadeWindow(coldOut, slowIntro, 180_000, setting = -1, mix = false))
+
+        val longIn = Track("5", "LongIn", duration = 200_000, fade = FadePoints(0.2, 8.2, 196.0, 200.0))
+        assertEquals(FadeWindow(168_000, 174_000, 200, 6_200), fadeWindow(longOutro, longIn, 180_000, setting = -1, mix = false))
     }
 
     @Test
