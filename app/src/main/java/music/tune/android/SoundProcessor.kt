@@ -106,7 +106,7 @@ internal object AudioMeter {
 internal class SoundProcessor(
     private val inputTimestampUs: (() -> Long)? = null,
     private val onHapticBeat: ((Long, Float, Float, Boolean) -> Unit)? = null,
-    private val onHapticBass: ((Long, Float) -> Unit)? = null,
+    private val onHapticTexture: ((Long, Float, Float) -> Unit)? = null,
     private val onHapticsFlush: (() -> Unit)? = null,
     private val tuning: () -> PcmTuning,
 ) : BaseAudioProcessor() {
@@ -123,7 +123,7 @@ internal class SoundProcessor(
         frame = FloatArray(size)
         streamMediaUs = C.TIME_UNSET
         renderer = if (size > 0 && inputAudioFormat.sampleRate > 0) SoundDsp(inputAudioFormat.sampleRate, size) else null
-        hapticAnalyzer = if (size > 0 && inputAudioFormat.sampleRate > 0 && (onHapticBeat != null || onHapticBass != null)) {
+        hapticAnalyzer = if (size > 0 && inputAudioFormat.sampleRate > 0 && (onHapticBeat != null || onHapticTexture != null)) {
             HapticBeatAnalyzer(inputAudioFormat.sampleRate)
         } else {
             null
@@ -160,9 +160,9 @@ internal class SoundProcessor(
         val channels = inputAudioFormat.channelCount
         AudioMeter.sample(output, channels)
         val beatSink = onHapticBeat
-        val bassSink = onHapticBass
+        val textureSink = onHapticTexture
         val rate = inputAudioFormat.sampleRate
-        if (options.haptics && (beatSink != null || bassSink != null) && channels > 0 && rate > 0) {
+        if (options.haptics && (beatSink != null || textureSink != null) && channels > 0 && rate > 0) {
             val hintUs = inputTimestampUs?.invoke() ?: C.TIME_UNSET
             if (hintUs != C.TIME_UNSET && (streamMediaUs == C.TIME_UNSET || abs(hintUs - streamMediaUs) > 15_000L)) {
                 streamMediaUs = hintUs
@@ -176,7 +176,7 @@ internal class SoundProcessor(
                 mode = options.hapticsMode,
                 sensitivity = options.hapticsSensitivity,
                 onBeat = beatSink,
-                onBass = bassSink,
+                onTexture = textureSink,
             )
             val totalFrames = output.remaining() / (channels * 2)
             streamMediaUs = startUs + totalFrames.toLong() * 1_000_000L / rate

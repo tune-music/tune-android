@@ -129,12 +129,12 @@ class SoundProcessorTest {
             flip()
         }
         var beats = 0
-        var maxBass = 0f
+        var maxTex = 0f
         analyzer.analyzePcm16(silence, 2, 0L, HapticMode.COMBO, 0.75f,
             onBeat = { _, _, _, _ -> beats++ },
-            onBass = { _, b -> maxBass = maxOf(maxBass, b) })
+            onTexture = { _, level, _ -> maxTex = maxOf(maxTex, level) })
         assertEquals(0, beats)
-        assertEquals(0f, maxBass, .0001f)
+        assertEquals(0f, maxTex, .0001f)
     }
 
     @Test
@@ -143,7 +143,7 @@ class SoundProcessorTest {
         val analyzer = HapticBeatAnalyzer(rate)
         val chunkFrames = 1024
         var beats = 0
-        var maxBass = 0f
+        var maxTex = 0f
         for (chunk in 0 until 80) {
             val buffer = pcm(chunkFrames * 2)
             for (i in 0 until chunkFrames) {
@@ -159,10 +159,10 @@ class SoundProcessorTest {
             val startUs = chunk.toLong() * chunkFrames * 1_000_000L / rate
             analyzer.analyzePcm16(buffer, 2, startUs, HapticMode.COMBO, 0.75f,
                 onBeat = { _, _, _, _ -> beats++ },
-                onBass = { _, b -> maxBass = maxOf(maxBass, b) })
+                onTexture = { _, level, _ -> maxTex = maxOf(maxTex, level) })
         }
         assertTrue("Expected vocal rejection, got $beats beats", beats <= 1)
-        assertTrue("Expected zero bass on midrange vocals, got $maxBass", maxBass < 0.05f)
+        assertTrue("Expected near-zero texture on midrange vocals, got $maxTex", maxTex < 0.05f)
     }
 
     @Test
@@ -172,7 +172,7 @@ class SoundProcessorTest {
         val chunkFrames = 1024
         var kickBeats = 0
         var snareBeats = 0
-        var maxBass = 0f
+        var maxTex = 0f
         val maxTimingErrorsUs = mutableListOf<Long>()
         val halfBeatSamples = rate / 4 // 120 BPM (500 ms beat, 250 ms alternating kick / snare)
         val halfBeatUs = halfBeatSamples.toLong() * 1_000_000L / rate
@@ -205,11 +205,11 @@ class SoundProcessorTest {
                     val expectedUs = nearestSlot * halfBeatUs
                     maxTimingErrorsUs.add(abs(mediaTimeUs - expectedUs))
                 },
-                onBass = { _, b -> maxBass = maxOf(maxBass, b) })
+                onTexture = { _, level, _ -> maxTex = maxOf(maxTex, level) })
         }
         assertTrue("Expected kick beats, got $kickBeats", kickBeats >= 3)
         assertTrue("Expected snare/high rhythm accents, got $snareBeats", snareBeats >= 2)
-        assertTrue("Short dry kicks should not produce heavy continuous rumble, got $maxBass", maxBass < 0.45f)
+        assertTrue("Expected percussive texture response on drums, got $maxTex", maxTex >= 0.40f)
         val maxErr = maxTimingErrorsUs.maxOrNull() ?: Long.MAX_VALUE
         assertTrue("Expected beat timestamps within 30ms of attack, max error was ${maxErr}us", maxErr <= 30_000L)
     }
@@ -247,7 +247,7 @@ class SoundProcessorTest {
             val startUs = frame.toLong() * 1_000_000L / rate
             analyzer.analyzePcm16(buffer, 2, startUs, HapticMode.COMBO, 0.75f,
                 onBeat = { _, _, _, _ -> beats++ },
-                onBass = { _, b -> maxBass = maxOf(maxBass, b) })
+                onTexture = { _, level, _ -> maxBass = maxOf(maxBass, level) })
             frame += frames
         }
         assertTrue("Expected <= 1 beat on sustained bass and quiet hi-hats, got $beats", beats <= 1)
@@ -291,7 +291,7 @@ class SoundProcessorTest {
             val startUs = frame.toLong() * 1_000_000L / rate
             analyzer.analyzePcm16(buffer, 2, startUs, HapticMode.BEATS, 0.75f,
                 onBeat = { mediaTimeUs, _, _, _ -> detectedTimesUs.add(mediaTimeUs) },
-                onBass = null)
+                onTexture = null)
             frame += frames
         }
 
@@ -310,8 +310,12 @@ class SoundProcessorTest {
     @Test
     fun hapticAnalyzerTracksSustainedSubBassAndLeavesDryPcmUntouched() {
         val bassSamples = mutableListOf<Float>()
+        val sharpSamples = mutableListOf<Float>()
         val processor = SoundProcessor(
-            onHapticBass = { _, bass -> bassSamples.add(bass) },
+            onHapticTexture = { _, level, sharp ->
+                bassSamples.add(level)
+                sharpSamples.add(sharp)
+            },
             tuning = { PcmTuning(haptics = true, hapticsMode = HapticMode.BASS, hapticsSensitivity = .7f) },
         )
         processor.configure(AudioFormat(44100, 2, C.ENCODING_PCM_16BIT))
@@ -337,7 +341,9 @@ class SoundProcessorTest {
         }
         assertTrue(bassSamples.isNotEmpty())
         val lastBass = bassSamples.last()
+        val lastSharp = sharpSamples.last()
         assertTrue("Expected elevated sustained sub-bass, got $lastBass", lastBass > .3f)
+        assertTrue("Expected low sharpness on sub-bass, got $lastSharp", lastSharp < 0.25f)
     }
 
     @Test
@@ -348,6 +354,7 @@ class SoundProcessorTest {
         // 1. Loud multi-harmonic rock vocal (330..2640 Hz with vibrato and syllabic attack)
         val vocalAnalyzer = HapticBeatAnalyzer(rate)
         var vocalBeats = 0
+        var vocalMaxTex = 0f
         var phase = 0.0
         var frame = 0
         val vocalTotal = rate * 3
@@ -380,14 +387,16 @@ class SoundProcessorTest {
             val startUs = frame.toLong() * 1_000_000L / rate
             vocalAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.BEATS, 0.70f,
                 onBeat = { _, _, _, _ -> vocalBeats++ },
-                onBass = null)
+                onTexture = { _, level, _ -> if (frame > rate / 3) vocalMaxTex = maxOf(vocalMaxTex, level) })
             frame += frames
         }
         assertTrue("Expected <= 1 beat on rock vocal, got $vocalBeats", vocalBeats <= 1)
+        assertTrue("Expected quiet BEATS texture on rock vocal, got $vocalMaxTex", vocalMaxTex < 0.15f)
 
         // 2. Sharp acoustic guitar / piano chord strums without drums
         val strumAnalyzer = HapticBeatAnalyzer(rate)
         var strumBeats = 0
+        var strumMaxTex = 0f
         val chords = arrayOf(
             doubleArrayOf(110.0, 165.0, 220.0),
             doubleArrayOf(146.8, 220.0, 293.6),
@@ -420,10 +429,11 @@ class SoundProcessorTest {
             val startUs = frame.toLong() * 1_000_000L / rate
             strumAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.BEATS, 0.70f,
                 onBeat = { _, _, _, _ -> strumBeats++ },
-                onBass = null)
+                onTexture = { _, level, _ -> if (frame > rate / 3) strumMaxTex = maxOf(strumMaxTex, level) })
             frame += frames
         }
         assertTrue("Expected <= 1 beat on guitar/piano strums, got $strumBeats", strumBeats <= 1)
+        assertTrue("Expected quiet BEATS texture on guitar strums, got $strumMaxTex", strumMaxTex < 0.15f)
     }
 
     @Test
@@ -440,6 +450,7 @@ class SoundProcessorTest {
         )
         var kickBeats = 0
         var snareBeats = 0
+        var maxGrungeTex = 0f
         val beatTimesUs = mutableListOf<Long>()
         var phase = 0.0
         val totalFrames = rate * 4
@@ -501,12 +512,13 @@ class SoundProcessorTest {
                     if (isKick) kickBeats++ else snareBeats++
                     beatTimesUs.add(mediaTimeUs)
                 },
-                onBass = null)
+                onTexture = { _, level, _ -> maxGrungeTex = maxOf(maxGrungeTex, level) })
             frame += frames
         }
 
         assertTrue("Expected >= 3 kick beats in grunge mix, got $kickBeats", kickBeats >= 3)
         assertTrue("Expected >= 3 snare beats in grunge mix, got $snareBeats", snareBeats >= 3)
+        assertTrue("Expected strong percussive texture in grunge mix, got $maxGrungeTex", maxGrungeTex >= 0.45f)
         val onGridCount = beatTimesUs.count { tUs ->
             val nearest = ((tUs + 250_000L) / 500_000L) * 500_000L
             abs(tUs - nearest) <= 35_000L
@@ -515,6 +527,100 @@ class SoundProcessorTest {
             "Expected >= 80% beats within 35ms of 500ms drum grid, got $onGridCount / ${beatTimesUs.size} ($beatTimesUs)",
             beatTimesUs.isNotEmpty() && onGridCount * 100 >= beatTimesUs.size * 80,
         )
+    }
+
+    @Test
+    fun hapticAnalyzerBeatsModeShapesContinuousSharpnessAndRejectsSubBassHiHat() {
+        val rate = 44100
+        val chunkFrames = 1024
+        val rng = Random(99)
+
+        // 1. Clean alternating kicks (sharpness < 0.35) & snares (sharpness > 0.55) in BEATS mode
+        val drumAnalyzer = HapticBeatAnalyzer(rate)
+        var peakTex = 0f
+        val kickSharps = mutableListOf<Float>()
+        val snareSharps = mutableListOf<Float>()
+        val halfBeatSamples = rate / 2 // 1000ms kick, 500ms snare -> slow enough for sharpness to settle cleanly
+        val halfBeatUs = halfBeatSamples.toLong() * 1_000_000L / rate
+        var frame = 0
+        val totalDrumFrames = rate * 4
+        while (frame < totalDrumFrames) {
+            val frames = minOf(chunkFrames, totalDrumFrames - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val slot = g / halfBeatSamples
+                val pos = g % halfBeatSamples
+                val signal = if (pos < rate / 16) {
+                    val env = exp(-pos / (rate * 0.032))
+                    if (slot % 2 == 0) {
+                        val kf = 55.0 + 75.0 * exp(-pos / (rate * 0.016))
+                        sin(2.0 * PI * kf * pos / rate) * 24000 * env
+                    } else {
+                        (sin(2.0 * PI * 200.0 * pos / rate) * 0.35 + (rng.nextDouble() * 2.0 - 1.0) * 0.60) * 20000 * env
+                    }
+                } else {
+                    0.0
+                }
+                val sample = signal.roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            drumAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.BEATS, 0.70f,
+                onBeat = null,
+                onTexture = { mediaUs, level, sharp ->
+                    peakTex = maxOf(peakTex, level)
+                    if (level > 0.25f) {
+                        val slot = (mediaUs / halfBeatUs).toInt()
+                        val offsetInSlotUs = mediaUs % halfBeatUs
+                        if (offsetInSlotUs in 25_000L..120_000L) {
+                            if (slot % 2 == 0) kickSharps.add(sharp) else snareSharps.add(sharp)
+                        }
+                    }
+                })
+            frame += frames
+        }
+        assertTrue("Expected BEATS percussive texture peak >= 0.45, got $peakTex", peakTex >= 0.45f)
+        assertTrue("Expected kick texture samples, got none", kickSharps.isNotEmpty())
+        assertTrue("Expected snare texture samples, got none", snareSharps.isNotEmpty())
+        val minKickSharp = kickSharps.minOrNull() ?: 1f
+        val maxSnareSharp = snareSharps.maxOrNull() ?: 0f
+        assertTrue("Expected low sharpness on kicks (< 0.35), got min=$minKickSharp", minKickSharp < 0.35f)
+        assertTrue("Expected high sharpness on snares (> 0.55), got max=$maxSnareSharp", maxSnareSharp > 0.55f)
+
+        // 2. Sustained 60 Hz sub-bass + 9 kHz hi-hat should stay quiet in BEATS texture
+        val bassHatAnalyzer = HapticBeatAnalyzer(rate)
+        var maxBassHatTex = 0f
+        val hatPeriod = rate / 8
+        frame = 0
+        val totalBassHatFrames = rate * 2
+        while (frame < totalBassHatFrames) {
+            val frames = minOf(chunkFrames, totalBassHatFrames - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val swell = minOf(1.0, g / (rate * 0.35))
+                val bass = sin(g * 2.0 * PI * 60.0 / rate) * 19000 * swell
+                val hatPos = g % hatPeriod
+                val hat = if (hatPos < rate / 80) {
+                    sin(g * 2.0 * PI * 9000.0 / rate) * 3500 * (1.0 - hatPos.toDouble() / (rate / 80))
+                } else {
+                    0.0
+                }
+                val sample = (bass + hat).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            bassHatAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.BEATS, 0.75f,
+                onBeat = null,
+                onTexture = { _, level, _ -> if (frame > rate / 3) maxBassHatTex = maxOf(maxBassHatTex, level) })
+            frame += frames
+        }
+        assertTrue("Expected quiet BEATS texture on sustained sub-bass + hi-hat, got $maxBassHatTex", maxBassHatTex < 0.15f)
     }
 
     private fun pcm(samples: Int) = ByteBuffer.allocateDirect(samples * 2).order(ByteOrder.nativeOrder())

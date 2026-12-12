@@ -30,8 +30,8 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 internal enum class HapticMode(val id: Int, val title: String, val description: String) {
-    COMBO(0, "Ритм и бас", "Чёткие отстукивания в такт ритму и мягкая волна на глубоком басе."),
-    BEATS(1, "Только ритм", "Чёткие удары под бочку и рабочий барабан без реакции на бас и вокал."),
+    COMBO(0, "Ритм и бас", "Живая тактильная текстура ударных с акцентами и плавная волна глубокого баса."),
+    BEATS(1, "Только ритм", "Плавная тактильная текстура барабанов с чёткими акцентами без реакции на вокал и гитары."),
     BASS(2, "Глубокий бас", "Плавная тактильная волна только на низких частотах без реакции на вокал.");
 
     companion object {
@@ -101,8 +101,8 @@ private class BiquadFilter {
 }
 
 /**
- * 100 Hz 23-band Log-SuperFlux percussive onset detector with soft tempo focus window
- * and sustained sub-bass extractor. Zero heap allocations per buffer call on the audio thread.
+ * 100 Hz 23-band causal HPSS + Log-SuperFlux percussive onset & continuous tactile texture detector
+ * combined with a sustained sub-bass extractor. Zero heap allocations per buffer call on the audio thread.
  */
 internal class HapticBeatAnalyzer(sampleRate: Int) {
     private val rate = sampleRate.coerceAtLeast(8_000)
@@ -129,7 +129,11 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
     private val bandLog = FloatArray(NUM_BANDS)
     private val prevBandLog1 = FloatArray(NUM_BANDS)
     private val prevBandLog2 = FloatArray(NUM_BANDS)
-    private val slowBandLog = FloatArray(NUM_BANDS)
+    private val bandHist = FloatArray(NUM_BANDS * H_WIN)
+    private val bandMed = FloatArray(NUM_BANDS)
+    private val medianScratch = FloatArray(H_WIN)
+    private var bandHistIdx = 0
+    private var bandHistFilled = 0
     private val bandFlux = FloatArray(NUM_BANDS)
 
     private val onsetHistory = FloatArray(ONSET_HISTORY_LEN)
@@ -163,12 +167,19 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
 
     private var sustainedSubEnv = 0f
     private var subPeak = 0.12f
-    private var bassEmitCounter = 0
+    private var kickTexEnv = 0f
+    private var snareTexEnv = 0f
+    private var texPeakRef = 0.30f
+    private var texSharpSmooth = 0.22f
+    private var textureEmitCounter = 0
 
     private val subAttackAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.095f))
     private val subReleaseAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.110f))
     private val subPeakDecay = exp(-1f / (HOP_RATE_HZ * 2.5f))
-    private val bandSlowAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.12f))
+    private val kickTexDecay = exp(-1f / (HOP_RATE_HZ * 0.080f))
+    private val snareTexDecay = exp(-1f / (HOP_RATE_HZ * 0.055f))
+    private val texPeakDecay = exp(-1f / (HOP_RATE_HZ * 2.4f))
+    private val texSharpAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.024f))
     private val statsAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 1.5f))
     private val peakRefDecay = exp(-1f / (HOP_RATE_HZ * 2.6f))
 
@@ -205,7 +216,11 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         fftRingPos = 0
         prevBandLog1.fill(0f)
         prevBandLog2.fill(0f)
-        slowBandLog.fill(0f)
+        bandHist.fill(0f)
+        bandMed.fill(0f)
+        medianScratch.fill(0f)
+        bandHistIdx = 0
+        bandHistFilled = 0
         onsetHistory.fill(0f)
         historyIndex = 0
         historyFilled = 0
@@ -232,7 +247,11 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         lastBeatWasKick = true
         sustainedSubEnv = 0f
         subPeak = 0.12f
-        bassEmitCounter = 0
+        kickTexEnv = 0f
+        snareTexEnv = 0f
+        texPeakRef = 0.30f
+        texSharpSmooth = 0.22f
+        textureEmitCounter = 0
     }
 
     fun analyzePcm16(
@@ -242,7 +261,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         mode: HapticMode,
         sensitivity: Float,
         onBeat: ((mediaTimeUs: Long, strength: Float, sharpness: Float, isKick: Boolean) -> Unit)?,
-        onBass: ((mediaTimeUs: Long, bassLevel: Float) -> Unit)?,
+        onTexture: ((mediaTimeUs: Long, level: Float, sharpness: Float) -> Unit)?,
     ) {
         if (channels <= 0 || !buffer.hasRemaining()) return
         val copy = buffer.duplicate().order(ByteOrder.nativeOrder())
@@ -274,7 +293,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
 
             if (hopCount >= hopSamples) {
                 val frameMediaUs = bufferStartMediaUs + frameIndex.toLong() * 1_000_000L / rate
-                processHop(frameMediaUs, mode, sens, onBeat, onBass)
+                processHop(frameMediaUs, mode, sens, onBeat, onTexture)
                 sumTotalSq = 0.0
                 sumSubSq = 0.0
                 sumVocalSq = 0.0
@@ -324,15 +343,18 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         mode: HapticMode,
         sens: Float,
         onBeat: ((Long, Float, Float, Boolean) -> Unit)?,
-        onBass: ((Long, Float) -> Unit)?,
+        onTexture: ((Long, Float, Float) -> Unit)?,
     ) {
         val invN = 1.0 / hopCount
         val totalRms = sqrt(sumTotalSq * invN).toFloat()
         val subRms = sqrt(sumSubSq * invN).toFloat()
         val vocalBpRms = sqrt(sumVocalSq * invN).toFloat()
+        val fftMediaUs = maxOf(0L, hopMediaUs - fftCenterOffsetUs)
+
+        var kickNovelty = 0f
+        var snareNovelty = 0f
 
         if (mode != HapticMode.BASS) {
-            val fftMediaUs = maxOf(0L, hopMediaUs - fftCenterOffsetUs)
             computeFft()
 
             val magScale = 2f / FFT_SIZE
@@ -348,27 +370,47 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
                 bandLog[b] = ln(1f + 25f * r)
             }
 
+            // Causal HPSS temporal median harmonic floor per band (no heap allocations)
+            val hCount = minOf(H_WIN, bandHistFilled + 1)
+            for (b in 0 until NUM_BANDS) {
+                val base = b * H_WIN
+                bandHist[base + bandHistIdx] = bandLog[b]
+                for (k in 0 until hCount) {
+                    val v = bandHist[base + k]
+                    var p = k
+                    while (p > 0 && medianScratch[p - 1] > v) {
+                        medianScratch[p] = medianScratch[p - 1]
+                        p--
+                    }
+                    medianScratch[p] = v
+                }
+                bandMed[b] = medianScratch[hCount ushr 1]
+            }
+            bandHistIdx = (bandHistIdx + 1) % H_WIN
+            if (bandHistFilled < H_WIN) bandHistFilled++
+
             for (b in 0 until NUM_BANDS) {
                 val b0 = maxOf(0, b - 1)
                 val b1 = minOf(NUM_BANDS - 1, b + 1)
-                var ref = 0f
+                var refShort = 0f
+                var refHarm = 0f
                 for (nb in b0..b1) {
                     val p1 = prevBandLog1[nb]
                     val p2 = prevBandLog2[nb]
-                    if (p1 > ref) ref = p1
-                    if (p2 > ref) ref = p2
+                    val hm = bandMed[nb]
+                    if (p1 > refShort) refShort = p1
+                    if (p2 > refShort) refShort = p2
+                    if (hm > refHarm) refHarm = hm
                 }
                 val cur = bandLog[b]
-                val rise = maxOf(0f, cur - ref)
-                val lift = maxOf(0f, cur - slowBandLog[b])
+                val rise = maxOf(0f, cur - refShort)
+                val lift = maxOf(0f, cur - refHarm * 1.03f)
                 bandFlux[b] = minOf(rise, lift)
             }
 
             for (b in 0 until NUM_BANDS) {
-                val cur = bandLog[b]
                 prevBandLog2[b] = prevBandLog1[b]
-                prevBandLog1[b] = cur
-                slowBandLog[b] += (cur - slowBandLog[b]) * bandSlowAlpha
+                prevBandLog1[b] = bandLog[b]
             }
 
             var kickSq = 0f
@@ -428,7 +470,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
             val snareTop3 = (t1 + t2 + t3) / 3f
             val snareBodyFlux = maxOf(bandFlux[3], bandFlux[4])
 
-            val kickNovelty = if (
+            kickNovelty = if (
                 totalRms < 0.022f ||
                 kickRms < 0.035f ||
                 kickRms < vocalRms * 0.38f ||
@@ -440,7 +482,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
                 kickFlux
             }
 
-            val snareNovelty = if (
+            snareNovelty = if (
                 totalRms < 0.022f ||
                 snareRms < 0.026f ||
                 (hiHatRms > snareRms * 1.25f && snareBodyRms < snareRms * 0.50f)
@@ -555,20 +597,59 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
             }
         } else {
             pendingKind = 0
+            kickTexEnv = 0f
+            snareTexEnv = 0f
         }
 
+        var percTexLevel = 0f
+        if (mode != HapticMode.BASS) {
+            kickTexEnv = maxOf(kickTexEnv * kickTexDecay, kickNovelty * 1.10f)
+            snareTexEnv = maxOf(snareTexEnv * snareTexDecay, snareNovelty * 2.15f)
+            val instTex = sqrt(kickTexEnv * kickTexEnv + snareTexEnv * snareTexEnv)
+            texPeakRef = maxOf(0.30f, maxOf(instTex, texPeakRef * texPeakDecay))
+            val rawNorm = (instTex / maxOf(0.28f, texPeakRef * 0.82f)).coerceIn(0f, 1f)
+            val gate = 0.14f - sens * 0.06f
+            percTexLevel = if (rawNorm <= gate) 0f else ((rawNorm - gate) / (1f - gate)).pow(0.76f)
+            if (kickTexEnv + snareTexEnv > 0.02f) {
+                val targetSharp = ((0.14f * kickTexEnv + 0.82f * snareTexEnv) / (kickTexEnv + snareTexEnv)).coerceIn(0.10f, 0.88f)
+                texSharpSmooth += (targetSharp - texSharpSmooth) * texSharpAlpha
+            }
+        }
+
+        var bassLevel = 0f
         if (mode != HapticMode.BEATS) {
             val targetSub = if (subRms < 0.028f || subRms < vocalBpRms * 0.22f) 0f else subRms
             val envAlpha = if (targetSub > sustainedSubEnv) subAttackAlpha else subReleaseAlpha
             sustainedSubEnv += (targetSub - sustainedSubEnv) * envAlpha
             subPeak = maxOf(0.12f, maxOf(targetSub, subPeak * subPeakDecay))
+            val norm = ((sustainedSubEnv - 0.022f) / maxOf(0.08f, subPeak * 0.65f)).coerceIn(0f, 1f)
+            bassLevel = (norm.pow(1.3f) * (0.75f + 0.35f * sens)).coerceIn(0f, 1f)
+        }
 
-            bassEmitCounter++
-            if (bassEmitCounter >= BASS_EMIT_HOPS) {
-                bassEmitCounter = 0
-                val norm = ((sustainedSubEnv - 0.022f) / maxOf(0.08f, subPeak * 0.65f)).coerceIn(0f, 1f)
-                val bassLevel = (norm.pow(1.3f) * (0.75f + 0.35f * sens)).coerceIn(0f, 1f)
-                onBass?.invoke(hopMediaUs, bassLevel)
+        textureEmitCounter++
+        if (textureEmitCounter >= TEXTURE_EMIT_HOPS) {
+            textureEmitCounter = 0
+            when (mode) {
+                HapticMode.BASS -> {
+                    val sharp = (0.10f + bassLevel * 0.08f).coerceIn(0.08f, 0.22f)
+                    onTexture?.invoke(hopMediaUs, bassLevel, sharp)
+                }
+                HapticMode.BEATS -> {
+                    onTexture?.invoke(fftMediaUs, percTexLevel, texSharpSmooth)
+                }
+                HapticMode.COMBO -> {
+                    val bassPart = bassLevel * 0.62f
+                    val percPart = percTexLevel * 0.95f
+                    val hi = maxOf(bassPart, percPart)
+                    val lo = minOf(bassPart, percPart)
+                    val combinedLevel = (hi + lo * 0.25f).coerceIn(0f, 1f)
+                    val combinedSharp = if (bassPart + percPart > 0.005f) {
+                        ((bassPart * 0.10f + percPart * texSharpSmooth) / (bassPart + percPart)).coerceIn(0.08f, 0.88f)
+                    } else {
+                        0.12f
+                    }
+                    onTexture?.invoke(fftMediaUs, combinedLevel, combinedSharp)
+                }
             }
         }
     }
@@ -625,7 +706,8 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
 
     private companion object {
         const val HOP_RATE_HZ = 100
-        const val BASS_EMIT_HOPS = 3
+        const val TEXTURE_EMIT_HOPS = 2
+        const val H_WIN = 13
         const val FFT_SIZE = 1024
         const val FFT_MASK = FFT_SIZE - 1
         const val FFT_HALF = FFT_SIZE / 2
@@ -718,12 +800,14 @@ internal class MusicHaptics(context: Context) {
     private var beatHead = 0
     private var beatCount = 0
 
-    private val bassMediaUs = LongArray(RING_CAPACITY)
-    private val bassLevels = FloatArray(RING_CAPACITY)
-    private var bassHead = 0
-    private var bassCount = 0
+    private val texMediaUs = LongArray(RING_CAPACITY)
+    private val texLevels = FloatArray(RING_CAPACITY)
+    private val texSharpness = FloatArray(RING_CAPACITY)
+    private var texHead = 0
+    private var texCount = 0
 
-    @Volatile private var currentBassLevel = 0f
+    @Volatile private var currentTexLevel = 0f
+    @Volatile private var currentTexSharpness = 0.20f
     @Volatile private var lastSampleUptimeMs = 0L
 
     @Volatile private var enabled = false
@@ -733,7 +817,7 @@ internal class MusicHaptics(context: Context) {
     @Volatile private var tickerRunning = false
 
     private var lastBeatPlayedMs = 0L
-    private var lastBassPlayedMs = 0L
+    private var lastTexturePlayedMs = 0L
     private var lastFallbackPulseMs = 0L
 
     init {
@@ -797,10 +881,11 @@ internal class MusicHaptics(context: Context) {
         synchronized(ringLock) {
             beatHead = 0
             beatCount = 0
-            bassHead = 0
-            bassCount = 0
+            texHead = 0
+            texCount = 0
         }
-        currentBassLevel = 0f
+        currentTexLevel = 0f
+        currentTexSharpness = 0.20f
         lastSampleUptimeMs = 0L
         handler.post {
             cancelVibrator()
@@ -825,19 +910,20 @@ internal class MusicHaptics(context: Context) {
         }
     }
 
-    fun onBass(mediaTimeUs: Long, bassLevel: Float) {
+    fun onTexture(mediaTimeUs: Long, level: Float, sharpness: Float) {
         if (!enabled || !playing) return
         lastSampleUptimeMs = SystemClock.uptimeMillis()
         synchronized(ringLock) {
-            val tail = if (bassCount < RING_CAPACITY) {
-                (bassHead + bassCount++) % RING_CAPACITY
+            val tail = if (texCount < RING_CAPACITY) {
+                (texHead + texCount++) % RING_CAPACITY
             } else {
-                val slot = bassHead
-                bassHead = (bassHead + 1) % RING_CAPACITY
+                val slot = texHead
+                texHead = (texHead + 1) % RING_CAPACITY
                 slot
             }
-            bassMediaUs[tail] = mediaTimeUs
-            bassLevels[tail] = bassLevel
+            texMediaUs[tail] = mediaTimeUs
+            texLevels[tail] = level
+            texSharpness[tail] = sharpness
         }
     }
 
@@ -864,10 +950,11 @@ internal class MusicHaptics(context: Context) {
         synchronized(ringLock) {
             beatHead = 0
             beatCount = 0
-            bassHead = 0
-            bassCount = 0
+            texHead = 0
+            texCount = 0
         }
-        currentBassLevel = 0f
+        currentTexLevel = 0f
+        currentTexSharpness = 0.20f
         lastSampleUptimeMs = 0L
         cancelVibrator()
     }
@@ -896,12 +983,13 @@ internal class MusicHaptics(context: Context) {
                     dueIsKick = isKick
                 }
             }
-            while (bassCount > 0) {
-                val sampleUs = bassMediaUs[bassHead]
-                if (sampleUs > audibleUs + BASS_LEAD_US) break
-                currentBassLevel = bassLevels[bassHead]
-                bassHead = (bassHead + 1) % RING_CAPACITY
-                bassCount--
+            while (texCount > 0) {
+                val sampleUs = texMediaUs[texHead]
+                if (sampleUs > audibleUs + TEX_LEAD_US) break
+                currentTexLevel = texLevels[texHead]
+                currentTexSharpness = texSharpness[texHead]
+                texHead = (texHead + 1) % RING_CAPACITY
+                texCount--
             }
         }
 
@@ -911,14 +999,14 @@ internal class MusicHaptics(context: Context) {
         }
 
         val currentMode = mode
-        val bass = currentBassLevel
-        if (currentMode != HapticMode.BEATS &&
-            now - lastBeatPlayedMs >= 80L &&
-            now - lastBassPlayedMs >= 45L &&
+        val texLevel = currentTexLevel
+        val minLevel = if (currentMode == HapticMode.BASS) 0.20f else 0.08f
+        if (now - lastBeatPlayedMs >= 32L &&
+            now - lastTexturePlayedMs >= 24L &&
             now - lastSampleUptimeMs < 350L &&
-            bass > 0.20f
+            texLevel > minLevel
         ) {
-            playBass(bass, currentMode, intensity, now)
+            playTexture(texLevel, currentTexSharpness, currentMode, intensity, now)
         }
     }
 
@@ -957,16 +1045,23 @@ internal class MusicHaptics(context: Context) {
         }
     }
 
-    private fun playBass(bassLevel: Float, currentMode: HapticMode, userIntensity: Float, now: Long) {
+    private fun playTexture(level: Float, sharpness: Float, currentMode: HapticMode, userIntensity: Float, now: Long) {
         if (hasAmplitude) {
-            val maxAmp = if (currentMode == HapticMode.COMBO) 125f else 180f
-            val amp = (bassLevel * userIntensity * maxAmp).roundToInt().coerceIn(16, 190)
-            vibrate(VibrationEffect.createOneShot(45L, amp))
-            lastBassPlayedMs = now
-        } else if (currentMode == HapticMode.BASS && bassLevel * userIntensity > 0.55f && now - lastFallbackPulseMs >= 200L) {
+            val maxAmp = when (currentMode) {
+                HapticMode.BASS -> 180f
+                HapticMode.BEATS -> 155f
+                HapticMode.COMBO -> 160f
+            }
+            val sharpGain = if (currentMode == HapticMode.BASS) 1f else 0.90f + sharpness.coerceIn(0f, 1f) * 0.16f
+            val a0 = (level * userIntensity * maxAmp * sharpGain).roundToInt().coerceIn(14, 210)
+            val a1 = (a0 * 0.72f).roundToInt().coerceAtLeast(1)
+            val a2 = (a0 * 0.38f).roundToInt().coerceAtLeast(1)
+            vibrate(VibrationEffect.createWaveform(longArrayOf(24L, 20L, 20L), intArrayOf(a0, a1, a2), -1))
+            lastTexturePlayedMs = now
+        } else if (currentMode == HapticMode.BASS && level * userIntensity > 0.55f && now - lastFallbackPulseMs >= 200L) {
             vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
             lastFallbackPulseMs = now
-            lastBassPlayedMs = now
+            lastTexturePlayedMs = now
         }
     }
 
@@ -1002,7 +1097,7 @@ internal class MusicHaptics(context: Context) {
         private const val RING_CAPACITY = 256
         private const val TICK_MS = 8L
         private const val LEAD_WINDOW_US = 20_000L
-        private const val BASS_LEAD_US = 15_000L
+        private const val TEX_LEAD_US = 15_000L
         private const val STALE_WINDOW_US = 120_000L
 
         fun isSupported(context: Context): Boolean =
