@@ -169,6 +169,9 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
     private var subPeak = 0.12f
     private var kickTexEnv = 0f
     private var snareTexEnv = 0f
+    private var shimmerTexEnv = 0f
+    private var recentDrumHops = 0
+    private var shimmerGrooveHops = 0
     private var texPeakRef = 0.30f
     private var texSharpSmooth = 0.22f
     private var textureEmitCounter = 0
@@ -178,6 +181,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
     private val subPeakDecay = exp(-1f / (HOP_RATE_HZ * 2.5f))
     private val kickTexDecay = exp(-1f / (HOP_RATE_HZ * 0.080f))
     private val snareTexDecay = exp(-1f / (HOP_RATE_HZ * 0.055f))
+    private val shimmerDecay = exp(-1f / (HOP_RATE_HZ * 0.032f))
     private val texPeakDecay = exp(-1f / (HOP_RATE_HZ * 2.4f))
     private val texSharpAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.024f))
     private val statsAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 1.5f))
@@ -249,6 +253,9 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         subPeak = 0.12f
         kickTexEnv = 0f
         snareTexEnv = 0f
+        shimmerTexEnv = 0f
+        recentDrumHops = 0
+        shimmerGrooveHops = 0
         texPeakRef = 0.30f
         texSharpSmooth = 0.22f
         textureEmitCounter = 0
@@ -353,8 +360,11 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
 
         var kickNovelty = 0f
         var snareNovelty = 0f
+        var shimmerFlux = 0f
 
         if (mode != HapticMode.BASS) {
+            if (recentDrumHops > 0) recentDrumHops--
+            if (shimmerGrooveHops > 0) shimmerGrooveHops--
             computeFft()
 
             val magScale = 2f / FFT_SIZE
@@ -496,6 +506,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
             } else {
                 0f
             }
+            shimmerFlux = (bandFlux[21] + bandFlux[22]) * 0.5f + snareMeanFlux * 0.35f
 
             val combinedOnset = kickNovelty + snareNovelty * 2.2f
             onsetHistory[historyIndex] = combinedOnset
@@ -573,6 +584,8 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
                     if (pendingWaitHops <= 0 || currentNovelty < pendingScore * 0.5f) {
                         val isKick = pendingKind == 1
                         onBeat?.invoke(pendingMediaUs, pendingStrength, if (isKick) 0.24f else 0.76f, isKick)
+                        if (recentDrumHops > 0) shimmerGrooveHops = 140
+                        recentDrumHops = 120
                         val err = if (beatPhase < 0.5f) beatPhase else beatPhase - 1f
                         beatPhase = (beatPhase - err * 0.35f + 1f) % 1f
                         cooldownHops = if (isKick) 11 else 10
@@ -599,6 +612,9 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
             pendingKind = 0
             kickTexEnv = 0f
             snareTexEnv = 0f
+            shimmerTexEnv = 0f
+            recentDrumHops = 0
+            shimmerGrooveHops = 0
         }
 
         var percTexLevel = 0f
@@ -614,6 +630,12 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
                 val targetSharp = ((0.14f * kickTexEnv + 0.82f * snareTexEnv) / (kickTexEnv + snareTexEnv)).coerceIn(0.10f, 0.88f)
                 texSharpSmooth += (targetSharp - texSharpSmooth) * texSharpAlpha
             }
+            val shimmerTarget = if (shimmerGrooveHops > 0 && totalRms >= 0.025f) {
+                minOf(0.24f, shimmerFlux * 0.85f)
+            } else {
+                0f
+            }
+            shimmerTexEnv = maxOf(shimmerTexEnv * shimmerDecay, shimmerTarget)
         }
 
         var bassLevel = 0f
@@ -635,16 +657,19 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
                     onTexture?.invoke(hopMediaUs, bassLevel, sharp)
                 }
                 HapticMode.BEATS -> {
-                    onTexture?.invoke(fftMediaUs, percTexLevel, texSharpSmooth)
+                    val finalLevel = maxOf(percTexLevel, shimmerTexEnv)
+                    val finalSharp = if (percTexLevel >= shimmerTexEnv) texSharpSmooth else maxOf(texSharpSmooth, 0.86f)
+                    onTexture?.invoke(fftMediaUs, finalLevel, finalSharp)
                 }
                 HapticMode.COMBO -> {
-                    val bassPart = bassLevel * 0.62f
-                    val percPart = percTexLevel * 0.95f
+                    val bassPart = bassLevel * 0.78f
+                    val percPart = maxOf(percTexLevel * 0.95f, shimmerTexEnv)
+                    val percSharp = if (percTexLevel * 0.95f >= shimmerTexEnv) texSharpSmooth else 0.86f
                     val hi = maxOf(bassPart, percPart)
                     val lo = minOf(bassPart, percPart)
                     val combinedLevel = (hi + lo * 0.25f).coerceIn(0f, 1f)
                     val combinedSharp = if (bassPart + percPart > 0.005f) {
-                        ((bassPart * 0.10f + percPart * texSharpSmooth) / (bassPart + percPart)).coerceIn(0.08f, 0.88f)
+                        ((bassPart * 0.10f + percPart * percSharp) / (bassPart + percPart)).coerceIn(0.08f, 0.88f)
                     } else {
                         0.12f
                     }
@@ -816,9 +841,11 @@ internal class MusicHaptics(context: Context) {
     @Volatile private var playing = false
     @Volatile private var tickerRunning = false
 
-    private var lastBeatPlayedMs = 0L
-    private var lastTexturePlayedMs = 0L
+    private var nextTextureAllowedMs = 0L
+    private var textureEndMs = 0L
     private var lastFallbackPulseMs = 0L
+    private val batchLevels = FloatArray(MAX_TEX_BATCH)
+    private val batchSharps = FloatArray(MAX_TEX_BATCH)
 
     init {
         var thud = false
@@ -887,6 +914,8 @@ internal class MusicHaptics(context: Context) {
         currentTexLevel = 0f
         currentTexSharpness = 0.20f
         lastSampleUptimeMs = 0L
+        nextTextureAllowedMs = 0L
+        textureEndMs = 0L
         handler.post {
             cancelVibrator()
         }
@@ -956,6 +985,8 @@ internal class MusicHaptics(context: Context) {
         currentTexLevel = 0f
         currentTexSharpness = 0.20f
         lastSampleUptimeMs = 0L
+        nextTextureAllowedMs = 0L
+        textureEndMs = 0L
         cancelVibrator()
     }
 
@@ -965,8 +996,11 @@ internal class MusicHaptics(context: Context) {
         val audibleUs = clockSink?.audibleNowUs(now) ?: C.TIME_UNSET
         if (audibleUs == C.TIME_UNSET) return
 
+        val currentMode = mode
+        val minLevel = if (currentMode == HapticMode.BASS) 0.20f else 0.08f
         var dueStrength = 0f
         var dueIsKick = true
+        var batchCount = 0
 
         synchronized(ringLock) {
             while (beatCount > 0) {
@@ -991,22 +1025,47 @@ internal class MusicHaptics(context: Context) {
                 texHead = (texHead + 1) % RING_CAPACITY
                 texCount--
             }
+
+            if ((dueStrength == 0f || currentMode == HapticMode.BASS) &&
+                now >= nextTextureAllowedMs &&
+                now >= textureEndMs - 14L &&
+                now - lastSampleUptimeMs < 350L
+            ) {
+                val nextBeatUs = if (beatCount > 0) beatMediaUs[beatHead] else Long.MAX_VALUE
+                if (currentTexLevel > minLevel) {
+                    batchLevels[batchCount] = currentTexLevel
+                    batchSharps[batchCount] = currentTexSharpness
+                    batchCount++
+                }
+                while (batchCount < MAX_TEX_BATCH && texCount > 0) {
+                    val sampleUs = texMediaUs[texHead]
+                    if (sampleUs > audibleUs + TEX_LOOKAHEAD_US) break
+                    if (currentMode != HapticMode.BASS && sampleUs >= nextBeatUs - 15_000L) break
+                    val lvl = texLevels[texHead]
+                    val shp = texSharpness[texHead]
+                    if (lvl <= minLevel && batchCount > 0) break
+                    currentTexLevel = lvl
+                    currentTexSharpness = shp
+                    texHead = (texHead + 1) % RING_CAPACITY
+                    texCount--
+                    if (lvl > minLevel) {
+                        batchLevels[batchCount] = lvl
+                        batchSharps[batchCount] = shp
+                        batchCount++
+                    }
+                }
+            }
         }
 
-        if (dueStrength > 0f && mode != HapticMode.BASS) {
+        if (dueStrength > 0f && currentMode != HapticMode.BASS) {
             playBeat(dueStrength, dueIsKick, intensity, now)
+            nextTextureAllowedMs = now + if (dueIsKick) 44L else 26L
+            textureEndMs = 0L
             return
         }
 
-        val currentMode = mode
-        val texLevel = currentTexLevel
-        val minLevel = if (currentMode == HapticMode.BASS) 0.20f else 0.08f
-        if (now - lastBeatPlayedMs >= 32L &&
-            now - lastTexturePlayedMs >= 24L &&
-            now - lastSampleUptimeMs < 350L &&
-            texLevel > minLevel
-        ) {
-            playTexture(texLevel, currentTexSharpness, currentMode, intensity, now)
+        if (batchCount > 0) {
+            playTextureBatch(batchCount, currentMode, intensity, now)
         }
     }
 
@@ -1022,9 +1081,8 @@ internal class MusicHaptics(context: Context) {
                 else -> -1
             }
             if (primitive != -1) {
-                val pScale = if (isKick) scaled else (scaled * 0.88f).coerceIn(0.10f, 1f)
+                val pScale = if (isKick) scaled else (scaled * 0.90f).coerceIn(0.10f, 1f)
                 vibrate(VibrationEffect.startComposition().addPrimitive(primitive, pScale).compose())
-                lastBeatPlayedMs = now
                 return
             }
         }
@@ -1037,31 +1095,36 @@ internal class MusicHaptics(context: Context) {
                 VibrationEffect.createOneShot(12L, (amp * 0.85f).roundToInt().coerceIn(22, 255))
             }
             vibrate(effect)
-            lastBeatPlayedMs = now
         } else if (now - lastFallbackPulseMs >= 160L) {
             vibrate(VibrationEffect.createOneShot(if (isKick) 18L else 12L, VibrationEffect.DEFAULT_AMPLITUDE))
             lastFallbackPulseMs = now
-            lastBeatPlayedMs = now
         }
     }
 
-    private fun playTexture(level: Float, sharpness: Float, currentMode: HapticMode, userIntensity: Float, now: Long) {
+    private fun playTextureBatch(count: Int, currentMode: HapticMode, userIntensity: Float, now: Long) {
         if (hasAmplitude) {
             val maxAmp = when (currentMode) {
-                HapticMode.BASS -> 180f
-                HapticMode.BEATS -> 155f
-                HapticMode.COMBO -> 160f
+                HapticMode.BASS -> 185f
+                HapticMode.BEATS -> 165f
+                HapticMode.COMBO -> 175f
             }
-            val sharpGain = if (currentMode == HapticMode.BASS) 1f else 0.90f + sharpness.coerceIn(0f, 1f) * 0.16f
-            val a0 = (level * userIntensity * maxAmp * sharpGain).roundToInt().coerceIn(14, 210)
-            val a1 = (a0 * 0.72f).roundToInt().coerceAtLeast(1)
-            val a2 = (a0 * 0.38f).roundToInt().coerceAtLeast(1)
-            vibrate(VibrationEffect.createWaveform(longArrayOf(24L, 20L, 20L), intArrayOf(a0, a1, a2), -1))
-            lastTexturePlayedMs = now
-        } else if (currentMode == HapticMode.BASS && level * userIntensity > 0.55f && now - lastFallbackPulseMs >= 200L) {
+            val timings = LongArray(count + 1)
+            val amps = IntArray(count + 1)
+            var lastAmp = 14
+            for (i in 0 until count) {
+                val sharpGain = if (currentMode == HapticMode.BASS) 1f else 0.90f + batchSharps[i].coerceIn(0f, 1f) * 0.16f
+                lastAmp = (batchLevels[i] * userIntensity * maxAmp * sharpGain).roundToInt().coerceIn(14, 215)
+                timings[i] = TEX_STEP_MS
+                amps[i] = lastAmp
+            }
+            timings[count] = TEX_STEP_MS
+            amps[count] = (lastAmp * 0.42f).roundToInt().coerceAtLeast(1)
+            vibrate(VibrationEffect.createWaveform(timings, amps, -1))
+            textureEndMs = now + count * TEX_STEP_MS
+        } else if (currentMode == HapticMode.BASS && batchLevels[0] * userIntensity > 0.55f && now - lastFallbackPulseMs >= 200L) {
             vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
             lastFallbackPulseMs = now
-            lastTexturePlayedMs = now
+            textureEndMs = now + 20L
         }
     }
 
@@ -1098,7 +1161,10 @@ internal class MusicHaptics(context: Context) {
         private const val TICK_MS = 8L
         private const val LEAD_WINDOW_US = 20_000L
         private const val TEX_LEAD_US = 15_000L
+        private const val TEX_LOOKAHEAD_US = 110_000L
         private const val STALE_WINDOW_US = 120_000L
+        private const val MAX_TEX_BATCH = 5
+        private const val TEX_STEP_MS = 20L
 
         fun isSupported(context: Context): Boolean =
             resolveVibrator(context.applicationContext)?.hasVibrator() == true
