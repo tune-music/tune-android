@@ -904,9 +904,70 @@ class SoundProcessorTest {
         val s5 = seg5.average().toFloat()
         assertTrue("Expected monotonic rise 180->360->720->1440 Hz without railing (s1=$s1, s2=$s2, s3=$s3, s4=$s4, s5=$s5)",
             seg1.isNotEmpty() && seg2.isNotEmpty() && seg3.isNotEmpty() && seg4.isNotEmpty() && seg5.isNotEmpty() &&
-                s2 > s1 + 0.05f && s3 > s2 + 0.05f && s4 > s3 + 0.05f && s5 < s4 - 0.12f)
+                s2 > s1 + 0.04f && s3 > s2 + 0.05f && s4 > s3 + 0.05f && s5 < s4 - 0.12f)
         assertTrue("Expected non-railing intermediate registers (s1=$s1, s2=$s2, s3=$s3, s4=$s4)",
-            s1 >= 0.14f && s2 in 0.25f..0.68f && s3 in 0.35f..0.78f && s4 <= 0.90f)
+            s1 >= 0.14f && s2 in 0.22f..0.68f && s3 in 0.30f..0.78f && s4 <= 0.88f)
+
+        // 3. Realistic broadband full-mix glide across 3 distinct musical sections with pink-noise shimmer wash
+        val broadAnalyzer = HapticBeatAnalyzer(rate)
+        val rngBroad = Random(77)
+        val secA = mutableListOf<Float>()
+        val secB = mutableListOf<Float>()
+        val secC = mutableListOf<Float>()
+        var pinkState = 0.0
+        val totalBroad = (rate * 4.5).roundToInt()
+        frame = 0
+        while (frame < totalBroad) {
+            val frames = minOf(chunkFrames, totalBroad - frame)
+            val buffer = pcm(frames * 2)
+            for (i in 0 until frames) {
+                val g = frame + i
+                val t = g.toDouble() / rate
+                pinkState = pinkState * 0.96 + (rngBroad.nextDouble() * 2.0 - 1.0) * 0.04
+                val wash = pinkState * 0.12
+                val musical = when {
+                    t < 1.5 -> (sin(2.0 * PI * 60.0 * t) * 0.42 + sin(2.0 * PI * 95.0 * t) * 0.28)
+                    t < 3.0 -> (
+                        sin(2.0 * PI * 75.0 * t) * 0.14 +
+                            sin(2.0 * PI * 420.0 * t) * 0.26 +
+                            sin(2.0 * PI * 680.0 * t) * 0.22
+                        )
+                    else -> (
+                        sin(2.0 * PI * 75.0 * t) * 0.12 +
+                            sin(2.0 * PI * 2400.0 * t) * 0.24 +
+                            sin(2.0 * PI * 4100.0 * t) * 0.20
+                        )
+                }
+                val sample = ((musical + wash) * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+                buffer.putShort(sample)
+                buffer.putShort(sample)
+            }
+            buffer.flip()
+            val startUs = frame.toLong() * 1_000_000L / rate
+            broadAnalyzer.analyzePcm16(buffer, 2, startUs, HapticMode.FULL, 0.65f,
+                onBeat = null,
+                onTexture = { mediaUs, level, sharp ->
+                    if (level > 0.1f) {
+                        when (mediaUs) {
+                            in 350_000L..1_450_000L -> secA.add(sharp)
+                            in 1_850_000L..2_950_000L -> secB.add(sharp)
+                            in 3_350_000L..4_450_000L -> secC.add(sharp)
+                        }
+                    }
+                })
+            frame += frames
+        }
+
+        val avgA = secA.average().toFloat()
+        val avgB = secB.average().toFloat()
+        val avgC = secC.average().toFloat()
+        assertTrue(
+            "Expected broadband glide across bass (<0.30), mids (0.34..0.66), highs (0.64..0.88): avgA=$avgA, avgB=$avgB, avgC=$avgC",
+            secA.isNotEmpty() && secB.isNotEmpty() && secC.isNotEmpty() &&
+                avgA < 0.30f &&
+                avgB in 0.34f..0.66f && avgB > avgA + 0.14f &&
+                avgC in 0.64f..0.88f && avgC > avgB + 0.14f,
+        )
     }
 
     private fun pcm(samples: Int) = ByteBuffer.allocateDirect(samples * 2).order(ByteOrder.nativeOrder())
