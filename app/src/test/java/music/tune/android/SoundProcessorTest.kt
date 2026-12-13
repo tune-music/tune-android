@@ -846,15 +846,18 @@ class SoundProcessorTest {
 
         val avgBassSharp = bassSharps.average().toFloat()
         val avgBrightSharp = brightSharps.average().toFloat()
-        assertTrue("Expected low 60 Hz sharpness (< 0.15), got $avgBassSharp", bassSharps.isNotEmpty() && avgBassSharp < 0.15f)
-        assertTrue("Expected high 2800 Hz sharpness (> 0.80), got $avgBrightSharp", brightSharps.isNotEmpty() && avgBrightSharp > 0.80f)
+        assertTrue("Expected clean warm 60 Hz sharpness in 0.12..0.22, got $avgBassSharp", bassSharps.isNotEmpty() && avgBassSharp in 0.12f..0.22f)
+        assertTrue("Expected clean bright 2800 Hz sharpness in 0.80..0.92, got $avgBrightSharp", brightSharps.isNotEmpty() && avgBrightSharp in 0.80f..0.92f)
         assertTrue("Expected sharpness span >= 0.65, got ${avgBrightSharp - avgBassSharp}", avgBrightSharp - avgBassSharp >= 0.65f)
 
-        // 2. Full mix with steady 65 Hz bassline + warm chord bed + shifting melody (220 Hz -> 880 Hz + 1760 Hz)
+        // 2. Monotonic continuous melody tracking inside a full mix (65 Hz bass + chord pad + 5-step melody)
         val mixAnalyzer = HapticBeatAnalyzer(rate)
-        val lowRegSharps = mutableListOf<Float>()
-        val highRegSharps = mutableListOf<Float>()
-        val totalMix = (rate * 3.6).roundToInt()
+        val seg1 = mutableListOf<Float>()
+        val seg2 = mutableListOf<Float>()
+        val seg3 = mutableListOf<Float>()
+        val seg4 = mutableListOf<Float>()
+        val seg5 = mutableListOf<Float>()
+        val totalMix = rate * 5
         frame = 0
         while (frame < totalMix) {
             val frames = minOf(chunkFrames, totalMix - frame)
@@ -862,13 +865,16 @@ class SoundProcessorTest {
             for (i in 0 until frames) {
                 val g = frame + i
                 val t = g.toDouble() / rate
-                val bass = sin(2.0 * PI * 65.0 * t) * 0.34
-                val bed = (sin(2.0 * PI * 130.8 * t) + 0.7 * sin(2.0 * PI * 196.0 * t)) * 0.14
-                val melody = if (t < 2.0) {
-                    sin(2.0 * PI * 220.0 * t) * 0.24
-                } else {
-                    (sin(2.0 * PI * 880.0 * t) + 0.75 * sin(2.0 * PI * 1760.0 * t)) * 0.18
+                val bass = sin(2.0 * PI * 65.0 * t) * 0.30
+                val bed = (sin(2.0 * PI * 130.8 * t) + 0.7 * sin(2.0 * PI * 196.0 * t)) * 0.12
+                val melHz = when {
+                    t < 1.0 -> 180.0
+                    t < 2.0 -> 360.0
+                    t < 3.0 -> 720.0
+                    t < 4.0 -> 1440.0
+                    else -> 360.0
                 }
+                val melody = sin(2.0 * PI * melHz * t) * 0.24
                 val sample = ((bass + bed + melody) * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
                 buffer.putShort(sample)
                 buffer.putShort(sample)
@@ -879,19 +885,28 @@ class SoundProcessorTest {
                 onBeat = null,
                 onTexture = { mediaUs, level, sharp ->
                     if (level > 0.1f) {
-                        if (mediaUs in 500_000L..1_950_000L) lowRegSharps.add(sharp)
-                        if (mediaUs in 2_100_000L..3_500_000L) highRegSharps.add(sharp)
+                        when (mediaUs) {
+                            in 350_000L..950_000L -> seg1.add(sharp)
+                            in 1_250_000L..1_950_000L -> seg2.add(sharp)
+                            in 2_250_000L..2_950_000L -> seg3.add(sharp)
+                            in 3_250_000L..3_950_000L -> seg4.add(sharp)
+                            in 4_250_000L..4_950_000L -> seg5.add(sharp)
+                        }
                     }
                 })
             frame += frames
         }
 
-        val lowAvg = lowRegSharps.average().toFloat()
-        val highAvg = highRegSharps.average().toFloat()
-        assertTrue(
-            "Expected high-register melody sharpness to exceed low-register by >= 0.25 (low=$lowAvg, high=$highAvg)",
-            lowRegSharps.isNotEmpty() && highRegSharps.isNotEmpty() && (highAvg - lowAvg) >= 0.25f,
-        )
+        val s1 = seg1.average().toFloat()
+        val s2 = seg2.average().toFloat()
+        val s3 = seg3.average().toFloat()
+        val s4 = seg4.average().toFloat()
+        val s5 = seg5.average().toFloat()
+        assertTrue("Expected monotonic rise 180->360->720->1440 Hz without railing (s1=$s1, s2=$s2, s3=$s3, s4=$s4, s5=$s5)",
+            seg1.isNotEmpty() && seg2.isNotEmpty() && seg3.isNotEmpty() && seg4.isNotEmpty() && seg5.isNotEmpty() &&
+                s2 > s1 + 0.05f && s3 > s2 + 0.05f && s4 > s3 + 0.05f && s5 < s4 - 0.12f)
+        assertTrue("Expected non-railing intermediate registers (s1=$s1, s2=$s2, s3=$s3, s4=$s4)",
+            s1 >= 0.14f && s2 in 0.25f..0.68f && s3 in 0.35f..0.78f && s4 <= 0.90f)
     }
 
     private fun pcm(samples: Int) = ByteBuffer.allocateDirect(samples * 2).order(ByteOrder.nativeOrder())
