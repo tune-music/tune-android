@@ -126,10 +126,10 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
 
     private val bandLo = IntArray(NUM_BANDS)
     private val bandHi = IntArray(NUM_BANDS)
-    private val bandSharpTable = FloatArray(NUM_BANDS)
     private val bandRms = FloatArray(NUM_BANDS)
     private val bandLog = FloatArray(NUM_BANDS)
-    private val slowBandLog = FloatArray(NUM_BANDS)
+    private val slowBandRms = FloatArray(NUM_BANDS)
+    private val midScore = FloatArray(NUM_BANDS)
     private val fullPrevLog = FloatArray(NUM_BANDS)
     private val prevBandLog1 = FloatArray(NUM_BANDS)
     private val prevBandLog2 = FloatArray(NUM_BANDS)
@@ -201,7 +201,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
     private val fullPeakDecay = exp(-1f / (HOP_RATE_HZ * 4.0f))
     private val fullOutAttack = 1f - exp(-1f / (HOP_RATE_HZ * 0.016f))
     private val fullOutRelease = 1f - exp(-1f / (HOP_RATE_HZ * 0.065f))
-    private val fullSharpAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.032f))
+    private val fullSharpAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 0.028f))
     private val slowBandAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 1.6f))
     private val statsAlpha = 1f - exp(-1f / (HOP_RATE_HZ * 1.5f))
     private val peakRefDecay = exp(-1f / (HOP_RATE_HZ * 2.6f))
@@ -228,11 +228,6 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
             val hi = maxOf(lo, ((BAND_EDGES[b + 1] / binHz).roundToInt() - 1).coerceIn(1, FFT_HALF - 1))
             bandLo[b] = lo
             bandHi[b] = hi
-            bandSharpTable[b] = if (b <= 15) {
-                0.14f + 0.74f * (b.toFloat() / 15f).pow(0.90f)
-            } else {
-                0.88f + 0.04f * ((b - 15).toFloat() / (NUM_BANDS - 1 - 15).toFloat())
-            }
         }
     }
 
@@ -245,7 +240,8 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         prevBandLog1.fill(0f)
         prevBandLog2.fill(0f)
         fullPrevLog.fill(0f)
-        slowBandLog.fill(0f)
+        slowBandRms.fill(0f)
+        midScore.fill(0f)
         bandHist.fill(0f)
         bandMed.fill(0f)
         medianScratch.fill(0f)
@@ -676,9 +672,10 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
 
             if (mode == HapticMode.FULL) {
                 var wSumSq = 0f
+                var lowSq = 0f
+                var midSq = 0f
+                var highSq = 0f
                 var fluxSum = 0f
-                var toneW = 0f
-                var toneSharpNum = 0f
                 for (b in 0 until NUM_BANDS) {
                     val bw = when {
                         b <= 2 -> 1.35f
@@ -687,36 +684,20 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
                         b <= 20 -> 0.78f
                         else -> 0.45f
                     }
-                    val wr = bandRms[b] * bw
+                    val r = bandRms[b]
+                    val wr = r * bw
                     wSumSq += wr * wr
+                    when {
+                        b <= 2 -> lowSq += r * r
+                        b <= 11 -> midSq += r * r
+                        b <= 19 -> highSq += r * r
+                    }
                     val curLog = bandLog[b]
                     val d = maxOf(0f, curLog - fullPrevLog[b])
                     fullPrevLog[b] = curLog
-                    fluxSum += d * bw
-
-                    // Preserve absolute spectral register while letting active vocal/instrument notes
-                    // and harmonic peaks stand out above stationary bass or distortion beds.
-                    val pitchBandScale = when {
-                        b <= 15 -> 1.0f
-                        b <= 17 -> 0.50f
-                        else -> 0.15f
-                    }
-                    val activeLift = maxOf(0f, curLog - slowBandLog[b] * 0.96f)
-                    val localPeak = if (b in 2 until NUM_BANDS - 1) {
-                        maxOf(0f, curLog - 0.5f * (bandLog[b - 1] + bandLog[b + 1]))
-                    } else {
-                        0f
-                    }
-                    val tw = (curLog * 0.14f + activeLift * 2.40f + localPeak * 0.65f) * pitchBandScale
-                    toneW += tw
-                    toneSharpNum += tw * bandSharpTable[b]
+                    fluxSum += maxOf(0f, d - 0.06f) * bw
                 }
                 val bandEnergy = sqrt(wSumSq)
-                if (bandEnergy > 0.015f) {
-                    for (b in 0 until NUM_BANDS) {
-                        slowBandLog[b] += (bandLog[b] - slowBandLog[b]) * slowBandAlpha
-                    }
-                }
                 val fastAlpha = if (bandEnergy > fullFastEnv) fullFastAttack else fullFastRelease
                 fullFastEnv += (bandEnergy - fullFastEnv) * fastAlpha
                 fullMedEnv += (bandEnergy - fullMedEnv) * fullMedAlpha
@@ -728,16 +709,55 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
                 val targetLevel = if (bandEnergy < 0.012f) {
                     0f
                 } else {
-                    val macro = (fullFastEnv / ref).coerceIn(0f, 1f).pow(0.90f) * 0.40f
-                    val dynLift = ((fullFastEnv - fullMedEnv * 0.94f) / maxOf(0.035f, ref * 0.38f)).coerceIn(0f, 1f) * 0.46f
-                    val micro = (fluxSum / 5.5f).coerceIn(0f, 1f) * 0.56f
+                    val macro = (fullFastEnv / ref).coerceIn(0f, 1f).pow(1.35f) * 0.48f
+                    val dynLift = ((fullFastEnv - fullMedEnv * 0.96f) / maxOf(0.04f, ref * 0.42f)).coerceIn(0f, 1f) * 0.42f
+                    val micro = (fluxSum / 7.5f).coerceIn(0f, 1f) * 0.40f
                     ((macro + dynLift + micro) * (0.74f + 0.36f * sens)).coerceIn(0f, 1f)
                 }
                 val outAlpha = if (targetLevel > fullLevelSmooth) fullOutAttack else fullOutRelease
                 fullLevelSmooth += (targetLevel - fullLevelSmooth) * outAlpha
-                if (toneW > 0.05f) {
-                    val targetSharp = (toneSharpNum / toneW).coerceIn(0.14f, 0.90f)
+
+                val l = sqrt(lowSq) * 0.78f
+                val m = sqrt(midSq) * 1.25f
+                val h = sqrt(highSq) * 1.65f
+                var bestB = 3
+                var bestScore = -1f
+                for (b in 3..12) {
+                    val tilt = 0.75f + 0.55f * (b - 3) / 9f
+                    val cur = bandRms[b] * tilt
+                    val base = slowBandRms[b] * tilt
+                    val active = maxOf(0f, cur - base * 0.85f)
+                    val score = cur * 0.30f + active * 1.40f
+                    midScore[b] = score
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestB = b
+                    }
+                }
+                val sL = if (bestB > 3) midScore[bestB - 1] else 0f
+                val sC = midScore[bestB]
+                val sR = if (bestB < 12) midScore[bestB + 1] else 0f
+                val denom = sL - 2f * sC + sR
+                val offset = if (abs(denom) > 1e-6f && sC > sL && sC > sR) {
+                    (0.5f * (sL - sR) / denom).coerceIn(-0.5f, 0.5f)
+                } else {
+                    0f
+                }
+                val peakPos = (bestB + offset).coerceIn(3f, 12f)
+                val midPitchSharp = 0.26f + 0.52f * ((peakPos - 3f) / 9f)
+
+                val wL = l.pow(1.6f)
+                val wM = m.pow(1.6f)
+                val wH = h.pow(1.6f)
+                val wTotal = wL + wM + wH
+                if (wTotal > 1e-6f) {
+                    val targetSharp = ((wL * 0.14f + wM * midPitchSharp + wH * 0.88f) / wTotal).coerceIn(0.14f, 0.88f)
                     fullSharpSmooth += (targetSharp - fullSharpSmooth) * fullSharpAlpha
+                }
+                if (bandEnergy > 0.015f) {
+                    for (b in 0 until NUM_BANDS) {
+                        slowBandRms[b] += (bandRms[b] - slowBandRms[b]) * slowBandAlpha
+                    }
                 }
             }
         }
@@ -757,7 +777,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
             textureEmitCounter = 0
             when (mode) {
                 HapticMode.FULL -> {
-                    val lvl = maxOf(fullLevelSmooth, percTexLevel * 0.92f)
+                    val lvl = maxOf(fullLevelSmooth, percTexLevel * 0.85f)
                     onTexture?.invoke(fftMediaUs, lvl, fullSharpSmooth)
                 }
                 HapticMode.BASS -> {
