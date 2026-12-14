@@ -4671,7 +4671,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         item("Подменить трек", Symbol.EDIT) { openReplacement(ReplacementTarget("track", track.id, track.title, track)) }
         val downloadStatus = store.files.status.value[track.id]
         if (store.files.has(track)) item("Удалить с устройства", Symbol.TRASH, true) { action { store.files.remove(track) } }
-        else if (!track.unavailable && (downloadStatus == null || downloadStatus.error != null)) {
+        else if (store.files.canDownload(track) && (downloadStatus == null || downloadStatus.error != null)) {
             item(if (downloadStatus == null) "Скачать" else "Повторить загрузку", Symbol.DOWNLOAD) {
                 action { store.files.enqueue(listOf(track)); toast("Трек добавлен в загрузки") }
             }
@@ -4984,7 +4984,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             })
             add(settingsGroupView(
                 "Другие сервисы",
-                "Недоступные в Яндекс Музыке треки автоматически ищутся в открытых музыкальных каталогах и SoundCloud по исполнителю, названию и длительности."
+                "Недоступные в Яндекс Музыке треки автоматически ищутся в открытых музыкальных каталогах и SoundCloud по исполнителю, названию и длительности. Функция экспериментальная: срабатывает не для всех треков, иногда может найтись другая версия."
             ) {
                 toggle("Искать недоступные треки", store.externalFallbackEnabled) {
                     store.externalFallbackEnabled = it

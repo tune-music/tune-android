@@ -60,6 +60,19 @@ internal fun matchingDownload(requested: AudioEdition, saved: AudioEdition?, aut
     return requested == AudioEdition.ORIGINAL && saved == null
 }
 
+internal fun canDownloadTrack(
+    track: Track,
+    hasDownloaded: Boolean,
+    hasReplacement: Boolean,
+    hasPluginAudio: Boolean,
+    externalFallbackEnabled: Boolean,
+    isSynthetic: Boolean,
+): Boolean {
+    if (hasDownloaded) return false
+    if (!track.unavailable || hasReplacement || hasPluginAudio) return true
+    return externalFallbackEnabled && !isSynthetic && track.title.isNotBlank()
+}
+
 internal class MusicFiles(private val store: MusicStore) {
     private val context get() = store.context
     private val _status = MutableStateFlow<Map<String, DownloadStatus>>(emptyMap())
@@ -184,6 +197,19 @@ internal class MusicFiles(private val store: MusicStore) {
         return downloaded(uid, id) != null
     }
     fun has(track: Track): Boolean = hasId(track.id)
+
+    fun canDownload(track: Track): Boolean {
+        val uid = store.profile.value?.uid
+        val hasPlugin = uid != null && store.allowsPluginAudio(uid, track.id) && store.versions.hasAudio(track.id)
+        return canDownloadTrack(
+            track = track,
+            hasDownloaded = has(track),
+            hasReplacement = hasReplacement(track),
+            hasPluginAudio = hasPlugin,
+            externalFallbackEnabled = store.externalFallbackEnabled,
+            isSynthetic = store.versions.isSyntheticTrackId(track.id),
+        )
+    }
     fun hasReplacement(track: Track): Boolean {
         val uid = store.profile.value?.uid ?: return false
         if (fileIndexUid == uid && fileIndexReady) {
@@ -230,6 +256,7 @@ internal class MusicFiles(private val store: MusicStore) {
     suspend fun clearStreamCache() = withContext(Dispatchers.IO) {
         streamCache.clear()
         resolvedLocal.clear()
+        store.externalAudio.clearCache()
         streamCacheFiles().forEach { it.delete() }
     }
 
@@ -262,6 +289,7 @@ internal class MusicFiles(private val store: MusicStore) {
         sourceUrl: String? = null,
         audioRev: String? = null,
         audioDurationMs: Long? = null,
+        externalSource: String? = null,
     ) = synchronized(this) {
         val entries = downloadEntries(uid)
         val tracks = if (edition == null) {
@@ -272,6 +300,7 @@ internal class MusicFiles(private val store: MusicStore) {
             if (!audioRev.isNullOrBlank()) row.put("audioRev", audioRev)
             val savedDuration = audioDurationMs?.takeIf { it > 0 } ?: track.duration
             if (savedDuration > 0) row.put("audioDurationMs", savedDuration)
+            if (!externalSource.isNullOrBlank()) row.put("externalSource", externalSource)
             val existingIdx = entries.indexOfFirst { it.text("id") == track.id }
             if (existingIdx >= 0) {
                 entries.toMutableList().apply { set(existingIdx, row) }
@@ -375,7 +404,7 @@ internal class MusicFiles(private val store: MusicStore) {
     fun enqueue(tracks: List<Track>) {
         store.requireUser()
         if (store.offline) throw MusicError("Выключите офлайн-режим, чтобы скачать музыку")
-        tracks.distinctBy { it.id }.filterNot { it.unavailable || has(it) }.forEach { track ->
+        tracks.distinctBy { it.id }.filter { canDownload(it) }.forEach { track ->
             if (pending.putIfAbsent(track.id, track) == null) setStatus(track, null)
         }
         saveQueue()
@@ -496,16 +525,42 @@ internal class MusicFiles(private val store: MusicStore) {
                             alternatives.isNotEmpty() -> AudioEdition.ALTERNATE
                             else -> AudioEdition.ORIGINAL
                         }
+                        var externalSource: ExternalAudioSource? = null
                         if (replacement != null) {
                             install(target, id) { out -> replacement.inputStream().use { it.copyTo(out) } }
-                        } else {
-                            val stream = if (alternatives.isNotEmpty()) Stream(alternatives) else originalSource(uid, track.id, quality)
-                            fetch(stream, target, id, connection.wifi) { percent ->
+                        } else if (alternatives.isNotEmpty()) {
+                            fetch(Stream(alternatives), target, id, connection.wifi) { percent ->
                                 context.ensureActive()
                                 setStatus(track, percent)
                             }
+                        } else if (track.unavailable && !store.versions.isSyntheticTrackId(track.id)) {
+                            if (!store.externalFallbackEnabled) throw MusicError("Трек недоступен", 404)
+                            externalSource = downloadExternalToFile(uid, track, target, id, connection.wifi) { percent ->
+                                context.ensureActive()
+                                setStatus(track, percent)
+                            }
+                        } else {
+                            try {
+                                val stream = originalSource(uid, track.id, quality)
+                                fetch(stream, target, id, connection.wifi) { percent ->
+                                    context.ensureActive()
+                                    setStatus(track, percent)
+                                }
+                            } catch (error: MusicError) {
+                                if (error.status != 401 && store.externalFallbackEnabled && !store.offline &&
+                                    !store.versions.isSyntheticTrackId(track.id) && track.title.isNotBlank()
+                                ) {
+                                    externalSource = downloadExternalToFile(uid, track, target, id, connection.wifi) { percent ->
+                                        context.ensureActive()
+                                        setStatus(track, percent)
+                                    }
+                                } else {
+                                    throw error
+                                }
+                            }
                         }
                         deleteAlternateStreamCache(uid, track.id)
+                        existing(streamDirectory(uid), key(track.id, "external"))?.delete()
                         existing(streamDirectory(uid), key(track.id, quality))?.delete()
                         updatedTrack = store.versions.refreshTrackMetadata(track)
                         val canonUrl = if (edition == AudioEdition.ALTERNATE) store.versions.canonicalAudioUrl(track.id) else null
@@ -516,7 +571,7 @@ internal class MusicFiles(private val store: MusicStore) {
                             updatedTrack.duration
                         }
                         // Keep a complete file and its index entry even if cancellation races with the final move.
-                        updateIndex(uid, updatedTrack, edition, canonUrl, canonRev, canonDur)
+                        updateIndex(uid, updatedTrack, edition, canonUrl, canonRev, canonDur, externalSource?.name)
                     }
                     forcedReplace.remove(track.id)
                     _status.value = _status.value - track.id
@@ -708,26 +763,43 @@ internal class MusicFiles(private val store: MusicStore) {
         if (preference == "auto" || preference == "local") local(uid, track)?.let { return mark(ResolvedAudio(Uri.fromFile(it))) }
         val alternatives = if (preference == "original") emptyList() else alternateSources(uid, track)
         val edition = if (preference == "alternate" || alternatives.isNotEmpty()) AudioEdition.ALTERNATE else AudioEdition.ORIGINAL
-        downloaded(uid, track)?.takeIf {
+        val savedRow = downloaded(uid, track)?.let { file ->
             val matching = matchingDownload(edition, downloadEdition(uid, track),
                 automatic = preference != "original" && preference != "alternate", offline = offline)
-            if (!matching) return@takeIf false
+            if (!matching) return@let null
+            val row = downloadEntries(uid).firstOrNull { it.text("id") == track }
             if (!offline && edition == AudioEdition.ALTERNATE) {
-                if (track in forcedReplace) return@takeIf false
-                val row = downloadEntries(uid).firstOrNull { it.text("id") == track }
+                if (track in forcedReplace) return@let null
                 val oldTrack = row?.let { Track.parse(it) }
                 if (row != null && oldTrack != null && isDownloadedAudioStale(uid, track, row, oldTrack)) {
-                    return@takeIf false
+                    return@let null
                 }
             }
-            true
-        }?.let { return mark(ResolvedAudio(Uri.fromFile(it))) }
+            file to row
+        }
+        savedRow?.let { (file, row) ->
+            val extSrc = row?.text("externalSource")?.let { name ->
+                ExternalAudioSource.entries.firstOrNull { it.name == name }
+            }
+            if (extSrc != null) {
+                store.externalAudio.setActive(track, extSrc)
+                return mark(ResolvedAudio(Uri.fromFile(file)), external = true)
+            }
+            return mark(ResolvedAudio(Uri.fromFile(file)))
+        }
         val quality = store.streamQuality
         val directory = streamDirectory(uid)
         val id = key(track, if (edition == AudioEdition.ALTERNATE) "alternate:${store.versions.audioCacheTag(track)}" else quality)
         existing(directory, id)?.let {
             it.setLastModified(System.currentTimeMillis())
             return mark(ResolvedAudio(Uri.fromFile(it)))
+        }
+        if (edition == AudioEdition.ORIGINAL && store.externalFallbackEnabled) {
+            existing(directory, key(track, "external"))?.let {
+                it.setLastModified(System.currentTimeMillis())
+                store.externalAudio.restoreSource(track)
+                return mark(ResolvedAudio(Uri.fromFile(it)), external = true)
+            }
         }
         if (store.offline) throw MusicError("Включён офлайн-режим")
         if (edition == AudioEdition.ALTERNATE && alternatives.isEmpty()) throw MusicError("Версия недоступна")
@@ -759,23 +831,51 @@ internal class MusicFiles(private val store: MusicStore) {
         return mark(ResolvedAudio(Uri.fromFile(file)))
     }
 
-    private fun resolveExternal(uid: String, track: Track, directory: File, forceFile: Boolean): ResolvedAudio {
-        val hit = store.externalAudio.resolve(track) ?: throw MusicError("Трек не найден в других сервисах", 404)
-        val cacheId = key(track.id, "external:${hit.source.name}")
+    private fun downloadExternalToFile(
+        uid: String,
+        track: Track,
+        target: File,
+        id: String,
+        wifi: Network?,
+        progress: (Int) -> Unit,
+    ): ExternalAudioSource {
+        val cached = existing(streamDirectory(uid), key(track.id, "external"))
+        if (cached != null) {
+            install(target, id) { out -> cached.inputStream().use { it.copyTo(out) } }
+            progress(100)
+            return store.externalAudio.savedSource(track.id) ?: ExternalAudioSource.LMUSIC
+        }
+        val hit = store.externalAudio.resolve(track)
+            ?: throw MusicError("Трек не найден в других сервисах", 404)
         if (hit.isHls) {
-            existing(directory, cacheId)?.let {
-                it.setLastModified(System.currentTimeMillis())
-                return ResolvedAudio(Uri.fromFile(it))
+            install(target, id) { out ->
+                store.externalAudio.downloadHlsAudio(hit.url, hit.headers, out)
             }
-            val file = install(directory, cacheId) { output ->
+            progress(100)
+        } else {
+            fetch(Stream(listOf(hit.url)), target, id, wifi, headers = hit.headers, progress = progress)
+        }
+        store.externalAudio.rememberSource(track.id, hit.source)
+        return hit.source
+    }
+
+    private fun resolveExternal(uid: String, track: Track, directory: File, forceFile: Boolean): ResolvedAudio {
+        val cacheId = key(track.id, "external")
+        existing(directory, cacheId)?.let {
+            it.setLastModified(System.currentTimeMillis())
+            store.externalAudio.restoreSource(track.id)
+            return ResolvedAudio(Uri.fromFile(it))
+        }
+        val hit = store.externalAudio.resolve(track) ?: throw MusicError("Трек не найден в других сервисах", 404)
+        val file = if (hit.isHls) {
+            install(directory, cacheId) { output ->
                 store.externalAudio.downloadHlsAudio(hit.url, hit.headers, output)
             }
-            trim(directory, file)
-            return ResolvedAudio(Uri.fromFile(file))
+        } else {
+            fetch(Stream(listOf(hit.url)), directory, cacheId, headers = hit.headers)
         }
-        if (!forceFile) return ResolvedAudio(Uri.parse(hit.url), hit.headers)
-        val file = fetch(Stream(listOf(hit.url)), directory, cacheId, headers = hit.headers)
         trim(directory, file)
+        store.externalAudio.rememberSource(track.id, hit.source)
         return ResolvedAudio(Uri.fromFile(file))
     }
 

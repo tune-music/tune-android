@@ -275,6 +275,26 @@ internal class ExternalAudio(private val store: MusicStore) {
         clearActive()
     }
 
+    fun setActive(trackId: String, source: ExternalAudioSource) {
+        _activeSources.value = _activeSources.value + (trackId to source)
+    }
+
+    fun rememberSource(trackId: String, source: ExternalAudioSource) {
+        store.preferences.edit().putString("extSrc:$trackId", source.name).apply()
+        setActive(trackId, source)
+    }
+
+    fun savedSource(trackId: String): ExternalAudioSource? {
+        val name = store.preferences.getString("extSrc:$trackId", null) ?: return null
+        return ExternalAudioSource.entries.firstOrNull { it.name == name }
+    }
+
+    fun restoreSource(trackId: String): ExternalAudioSource? {
+        val source = savedSource(trackId) ?: return null
+        setActive(trackId, source)
+        return source
+    }
+
     fun resolve(track: Track): ExternalAudioHit? {
         val now = System.currentTimeMillis()
         positiveCache[track.id]?.takeIf { now - it.fetchedAtMs < HIT_TTL_MS }?.let { cached ->
