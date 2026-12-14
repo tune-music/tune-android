@@ -2,7 +2,7 @@
 
 Нативный клиент Яндекс Музыки для Android 8.0 и новее на Kotlin (Android Views и Media3).
 
-[Сайт](https://tune-music.github.io/tune/) · [Скачать APK](https://github.com/tune-music/tune-android/releases/latest) · [Тестовая сборка (dev)](https://github.com/tune-music/tune-android/releases/tag/dev)
+[Сайт](https://tune-music.github.io/) · [Скачать APK](https://github.com/tune-music/tune-android/releases/latest) · [Тестовая сборка (dev)](https://github.com/tune-music/tune-android/releases/tag/dev)
 
 > Тестовая версия (`dev`) устанавливается рядом со стабильной и обновляется отдельно.
 
