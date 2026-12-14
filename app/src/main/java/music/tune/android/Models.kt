@@ -43,8 +43,10 @@ internal data class Track(
     val waveBpm: Float? = null,
     val waveEnergy: Float? = null,
     val similarArtists: List<String> = emptyList(),
+    val chart: ChartInfo? = null,
 ) {
     val artistText get() = artists.joinToString(", ") { it.title }
+    val copyLabel get() = listOf(artistText, title).filter(String::isNotBlank).joinToString(" — ")
     val isPodcastEpisode get() = mediaType == "podcast_episode" || album?.isPodcast == true
     val fullId get() = album?.let { "$id:${it.id}" } ?: id
     val url get() = album?.let { "https://music.yandex.ru/album/${it.id}/track/$id" }
@@ -67,6 +69,7 @@ internal data class Track(
         .put("year", year)
         .put("language", language)
         .put("similarArtists", if (similarArtists.isNotEmpty()) JSONArray(similarArtists) else null)
+        .put("chart", chart?.stored())
         .put("artists", JSONArray(artists.map { it.stored() }))
         .put("albums", JSONArray(listOfNotNull(album?.stored())))
 
@@ -112,7 +115,23 @@ internal data class Track(
                 year = year,
                 language = language,
                 similarArtists = similarArtists,
+                chart = ChartInfo.parse(data.optJSONObject("chart") ?: data.optJSONObject("chartPosition")),
             )
+        }
+    }
+}
+
+internal data class ChartInfo(val position: Int, val progress: String? = null, val shift: Int = 0) {
+    fun stored(): JSONObject = JSONObject().put("position", position).put("progress", progress).put("shift", shift)
+
+    companion object {
+        fun parse(data: JSONObject?): ChartInfo? {
+            if (data == null) return null
+            val position = data.optInt("position", 0)
+            if (position <= 0) return null
+            val progress = data.text("progress")?.lowercase(Locale.ROOT)
+            val shift = data.optInt("shift", 0)
+            return ChartInfo(position, progress, shift)
         }
     }
 }

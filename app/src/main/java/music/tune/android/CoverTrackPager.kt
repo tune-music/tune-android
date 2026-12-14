@@ -30,7 +30,7 @@ internal class CoverTrackPager(private val ui: TuneUi, private val onTone: (Int)
         }
     }
 
-    private var pages = List(3) { Page() }
+    private var pages: List<Page> = emptyList()
     private var coverSize = 0
     private var offset = 0f
     private var dragBaseOffset = 0f
@@ -43,6 +43,7 @@ internal class CoverTrackPager(private val ui: TuneUi, private val onTone: (Int)
     }
 
     init {
+        pages = List(3) { Page() }
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         clipChildren = false
         clipToPadding = false

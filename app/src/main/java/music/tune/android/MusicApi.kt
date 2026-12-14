@@ -468,9 +468,20 @@ internal class MusicApi(
             val source = item.optJSONObject("track") ?: item
             val restored = track(source) ?: (source.text("id") ?: item.text("id") ?: item.text("trackId"))?.let { restoredTrack(it) }
             val date = entryDate(item.text("timestamp") ?: item.text("addedAt"))
-            restored?.copy(addedAt = date)?.let { it to date }
+            val chartInfo = ChartInfo.parse(item.optJSONObject("chart") ?: item.optJSONObject("chartPosition"))
+            restored?.copy(addedAt = date, chart = chartInfo)?.let { it to date }
         }
-        val mergedTracks = mergeTimedPlaylist(localTracks, remoteTracks, forceDesc = (card.id == "3" && card.owner == libUid)) { it.id }
+        val isChartPlaylist = parsed.title.contains("чарт", ignoreCase = true) ||
+            card.title.contains("чарт", ignoreCase = true) ||
+            (card.owner == "414787002" && card.id == "1076")
+        val enrichedRemote = if (isChartPlaylist && remoteTracks.none { it.first.chart != null }) {
+            val marks = optional { chartMarks() }.orEmpty()
+            if (marks.isEmpty()) remoteTracks else remoteTracks.mapIndexed { index, (track, date) ->
+                val mark = marks[track.id] ?: ChartInfo(index + 1)
+                track.copy(chart = mark) to date
+            }
+        } else remoteTracks
+        val mergedTracks = mergeTimedPlaylist(localTracks, enrichedRemote, forceDesc = (card.id == "3" && card.owner == libUid)) { it.id }
         return MusicPage(
             parsed.copy(trackCount = mergedTracks.size),
             mergedTracks,
@@ -963,8 +974,33 @@ internal class MusicApi(
             .mapNotNull { (id, title) -> groups[id]?.let { Shelf(title, it) } }
     }
 
+    private fun chartPayload(): JSONObject? {
+        for (path in listOf("landing3/chart", "landing3/chart/russia")) {
+            val root = optional { get(path).objectValue() } ?: continue
+            val chart = root.optJSONObject("chart")
+            if (chart != null) return chart
+        }
+        return null
+    }
+
+    fun chartCard(): Card? = chartPayload()?.let { Card.playlist(it) }
+
+    fun chartMarks(): Map<String, ChartInfo> {
+        val chart = chartPayload() ?: return emptyMap()
+        val result = LinkedHashMap<String, ChartInfo>()
+        chart.arr("tracks").objects().forEachIndexed { index, item ->
+            val trackObj = item.optJSONObject("track") ?: item
+            val id = trackObj.text("id") ?: item.text("id") ?: return@forEachIndexed
+            val mark = ChartInfo.parse(item.optJSONObject("chart") ?: item.optJSONObject("chartPosition"))
+                ?: ChartInfo(index + 1)
+            result[id] = mark
+        }
+        return result
+    }
+
     fun homeShelf(title: String, path: String): Shelf {
         val value = get(path).objectValue()
+        val chartCard = value.optJSONObject("chart")?.let { Card.playlist(it) }
         val items = value.arr("items").objects() +
             listOf("waves", "inStyleTabs").flatMap { group ->
                 value.arr(group).objects().flatMap { it.arr("items").objects() }
@@ -980,7 +1016,10 @@ internal class MusicApi(
                 card.copy(subtitle = item.arr("artists").objects().mapNotNull { it.text("name") }.joinToString(", ").ifBlank { card.subtitle })
             }
         }
-        return Shelf(title, (releases + cards).distinctBy { it.key })
+        val shelfTitle = if (chartCard != null && (title.isBlank() || title == "Подборки")) {
+            chartCard.title.ifBlank { "Чарт" }
+        } else title
+        return Shelf(shelfTitle, (listOfNotNull(chartCard) + releases + cards).distinctBy { it.key })
     }
 
     fun clips(): List<Card> = get("clips/will/like", "page" to "0", "pageSize" to "50").objectValue()

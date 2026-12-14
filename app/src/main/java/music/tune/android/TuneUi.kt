@@ -288,7 +288,7 @@ private object ButtonAccessibility : View.AccessibilityDelegate() {
 internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = null, private val showPlaceholder: Boolean = true) : FrameLayout(context) {
     private val image = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
     private val placeholder = IconView(context, Symbol.NOTE, Palette.muted)
-    private var lastOffline = false
+    private var lastOffline = (context.applicationContext as? TuneApp)?.store?.offline == true
     private var lastCover: String? = null
     private var lastSize: Int = 0
     private var loaded = false
@@ -379,7 +379,7 @@ internal enum class Symbol {
     LYRICS, REPEAT, REPEAT_ONE, SHUFFLE, CLOCK, HISTORY, ADD, CLOSE, MINUS_CIRCLE, SHARE,
     ARROW_UP, ARROW_DOWN, ARROW_UP_LEFT, VIDEO, CONCERT, LINK, OUTPUT, MOON, THUMB_DOWN, THUMB_DOWN_FILLED,
     ACCOUNT, PERSON_MINUS, GEAR, STATS, TRASH, EDIT, FILTER, SORT, REORDER, PHOTO, SPEAKER, CIRCLE, CHECK_CIRCLE,
-    FILE, DOWNLOAD_CIRCLE, LOCK, UNLOCK, EYE_OFF, WIFI_OFF, MIC_MUSIC, MIC, BOOK, BALLOON, GRID
+    FILE, DOWNLOAD_CIRCLE, LOCK, UNLOCK, EYE_OFF, WIFI_OFF, MIC_MUSIC, MIC, BOOK, BALLOON, GRID, COPY
 }
 
 internal class IconView(context: Context, var symbol: Symbol, var tint: Int) : View(context) {
@@ -716,6 +716,19 @@ internal fun drawSymbol(
                 canvas.drawRoundRect(3.5f, 13.3f, 10.7f, 20.5f, 2f, 2f, paint)
                 canvas.drawRoundRect(13.3f, 13.3f, 20.5f, 20.5f, 2f, 2f, paint)
                 paint.style = Paint.Style.STROKE
+            }
+            Symbol.COPY -> {
+                canvas.drawRoundRect(8.5f, 8.5f, 20f, 21f, 2.2f, 2.2f, paint)
+                path.rewind()
+                path.moveTo(8.5f, 15.5f)
+                path.lineTo(5.8f, 15.5f)
+                path.quadTo(4f, 15.5f, 4f, 13.7f)
+                path.lineTo(4f, 4.8f)
+                path.quadTo(4f, 3f, 5.8f, 3f)
+                path.lineTo(13.7f, 3f)
+                path.quadTo(15.5f, 3f, 15.5f, 4.8f)
+                path.lineTo(15.5f, 8.5f)
+                canvas.drawPath(path, paint)
             }
         }
         canvas.restore()
