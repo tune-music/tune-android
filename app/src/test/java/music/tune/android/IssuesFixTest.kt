@@ -95,12 +95,34 @@ class IssuesFixTest {
     }
 
     @Test
-    fun externalMirrorValidationAndDurationParser() {
-        assertEquals("https://piped.example.com", externalMirror("piped.example.com/"))
-        assertEquals("https://inv.example.org", externalMirror("https://inv.example.org/"))
-        assertNull(externalMirror("http://insecure.example.com"))
-        assertNull(externalMirror("https://user:pass@example.com"))
-        assertNull(externalMirror("https://example.com?foo=1"))
+    fun externalParsersDecryptAndDurationParser() {
+        assertEquals("A & B 'C' \"D\"", unescapeHtml("A &amp; B &#039;C&#x27; &quot;D&quot;"))
+
+        val lmusicHtml = """
+            <div class="c-card-mp3 js-item-mp3" data-mp3_id="196320" data-artist_name="Linkin Park" data-song_name="Numb &amp; Encore" data-src_url="/api/stream/196320">
+            <div class="c-card-mp3__duration"> 03:08 </div></div>
+        """.trimIndent()
+        val lm = parseLMusicHtml(lmusicHtml)
+        assertEquals(1, lm.size)
+        assertEquals("Linkin Park", lm[0].artist)
+        assertEquals("Numb & Encore", lm[0].title)
+        assertEquals(188_000L, lm[0].durationMs)
+        assertEquals("https://lmusic.kz/api/stream/196320", lm[0].streamUrl)
+
+        val mp3pmHtml = """
+            <li class="cplayer-sound-item" data-sound-id="42" data-sound-url="https://cs1.mp3.pm/listen/42/test.mp3">
+            <h4><i class="cplayer-data-sound-author">Кино</i><b class="cplayer-data-sound-title">Группа крови</b></h4>
+            <em class="cplayer-data-sound-time">04:45</em></li>
+        """.trimIndent()
+        val pm = parseMp3PmHtml(mp3pmHtml)
+        assertEquals(1, pm.size)
+        assertEquals("Кино", pm[0].artist)
+        assertEquals("Группа крови", pm[0].title)
+        assertEquals(285_000L, pm[0].durationMs)
+        assertEquals("https://cs1.mp3.pm/listen/42/test.mp3", pm[0].streamUrl)
+
+        val decrypted = decryptJioSaavnUrl("ID2ieOjCrwfgWvL5sXl4B1ImC5QfbsDyzZ5KJLZM74Q7xeoOWtbIg7H3l2Edz+pycJUmjMcRR0zf3g486mI4ERw7tS9a8Gtq")
+        assertTrue(decrypted != null && decrypted.startsWith("https://") && decrypted.endsWith(".mp4"))
 
         assertEquals(225_000L, parseDurationTextMs("3:45"))
         assertEquals(3_723_000L, parseDurationTextMs("1:02:03"))

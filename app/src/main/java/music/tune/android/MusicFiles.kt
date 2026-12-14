@@ -761,8 +761,19 @@ internal class MusicFiles(private val store: MusicStore) {
 
     private fun resolveExternal(uid: String, track: Track, directory: File, forceFile: Boolean): ResolvedAudio {
         val hit = store.externalAudio.resolve(track) ?: throw MusicError("Трек не найден в других сервисах", 404)
-        if (!forceFile) return ResolvedAudio(Uri.parse(hit.url), hit.headers)
         val cacheId = key(track.id, "external:${hit.source.name}")
+        if (hit.isHls) {
+            existing(directory, cacheId)?.let {
+                it.setLastModified(System.currentTimeMillis())
+                return ResolvedAudio(Uri.fromFile(it))
+            }
+            val file = install(directory, cacheId) { output ->
+                store.externalAudio.downloadHlsAudio(hit.url, hit.headers, output)
+            }
+            trim(directory, file)
+            return ResolvedAudio(Uri.fromFile(file))
+        }
+        if (!forceFile) return ResolvedAudio(Uri.parse(hit.url), hit.headers)
         val file = fetch(Stream(listOf(hit.url)), directory, cacheId, headers = hit.headers)
         trim(directory, file)
         return ResolvedAudio(Uri.fromFile(file))

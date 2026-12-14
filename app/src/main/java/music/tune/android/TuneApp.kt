@@ -186,15 +186,6 @@ internal class MusicStore(val context: Context) {
             _catalogVersion.value++
         }
 
-    var externalMirror: String?
-        get() = preferences.getString("externalMirror", null)?.let(::externalMirror)
-        set(value) {
-            val normalized = value?.let(::externalMirror).orEmpty()
-            if (preferences.getString("externalMirror", "").orEmpty() == normalized) return
-            preferences.edit().putString("externalMirror", normalized).apply()
-            externalAudio.clearCache()
-        }
-
     var wifiOnly: Boolean
         get() = preferences.getBoolean("wifiOnly", false)
         set(value) {

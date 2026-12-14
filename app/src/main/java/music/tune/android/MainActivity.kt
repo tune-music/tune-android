@@ -4984,29 +4984,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             })
             add(settingsGroupView(
                 "Другие сервисы",
-                "Недоступные в Яндекс Музыке треки автоматически ищутся в YouTube Music и SoundCloud по исполнителю, названию и длительности. Зеркало Piped или Invidious проверяется первым."
+                "Недоступные в Яндекс Музыке треки автоматически ищутся в открытых музыкальных каталогах и SoundCloud по исполнителю, названию и длительности."
             ) {
                 toggle("Искать недоступные треки", store.externalFallbackEnabled) {
                     store.externalFallbackEnabled = it
                     settings(loadAi = false, force = true)
-                }
-                if (store.externalFallbackEnabled) {
-                    line("Зеркало Piped / Invidious", store.externalMirror?.removePrefix("https://") ?: "Не задано", chevron = true) {
-                        tuneInput("Зеркало Piped / Invidious", store.externalMirror.orEmpty(), "https://pipedapi.kavin.rocks", allowEmpty = true) { input ->
-                            if (input.isBlank()) {
-                                store.externalMirror = null
-                                settings(loadAi = false, force = true)
-                            } else {
-                                val normalized = externalMirror(input)
-                                if (normalized == null) {
-                                    toast("Введите адрес HTTPS")
-                                } else {
-                                    store.externalMirror = normalized
-                                    settings(loadAi = false, force = true)
-                                }
-                            }
-                        }
-                    }
                 }
             })
             add(settingsGroupView("Оформление") {
