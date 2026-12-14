@@ -127,6 +127,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
     @Volatile private var forceFile: String? = null
     @Volatile private var activeTrackId: String? = null
+    private var externalSkips = 0
     private lateinit var musicHaptics: MusicHaptics
 
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -156,7 +157,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val resolving = ResolvingDataSource.Factory(upstream) { spec ->
             val (uid, track) = spec.uri.pathSegments.takeIf { it.size == 2 }
                 ?: throw MusicError("Не удалось открыть трек")
-            spec.withUri(store.files.resolve(uid, track, track == forceFile))
+            val resolved = store.files.resolveAudio(uid, track, track == forceFile)
+            if (resolved.headers.isEmpty()) spec.withUri(resolved.uri)
+            else spec.buildUpon().setUri(resolved.uri).setHttpRequestHeaders(resolved.headers).build()
         }
         player = ExoPlayer.Builder(this, soundRenderers(enableHaptics = true)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
@@ -177,7 +180,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             warm = { item ->
                 val uid = activeUser
                 val track = QueueItems.track(item)
-                if (uid != null && track != null) store.files.resolve(uid, track.id, false)
+                if (uid != null && track != null) {
+                    store.files.remember(listOf(track))
+                    store.files.resolve(uid, track.id, false)
+                }
             },
             sleepAtEnd = { sleepAtEnd })
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
@@ -274,7 +280,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         override fun onSetMediaItems(
             session: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-            if (controller.packageName == packageName) return super.onSetMediaItems(session, controller, mediaItems, startIndex, startPositionMs)
+            if (controller.packageName == packageName) {
+                store.files.remember(mediaItems.mapNotNull { QueueItems.track(it) })
+                return super.onSetMediaItems(session, controller, mediaItems, startIndex, startPositionMs)
+            }
             val request = mediaItems.singleOrNull()
             val id = request?.mediaId.orEmpty()
             return mediaResult({ MediaSession.MediaItemsWithStartPosition(emptyList(), 0, 0) }) {
@@ -288,6 +297,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 val target = id.substringAfterLast('/', "")
                 val playable = tracks.filter { store.canPlay(it) }
                 if (activeUser != uid || playable.isEmpty()) throw MusicError("Нет доступных треков")
+                store.files.remember(playable)
                 val position = playable.indexOfFirst { it.id == target }.coerceAtLeast(0)
                 MediaSession.MediaItemsWithStartPosition(playable.map { QueueItems.make(it, context, uid) }, position, 0)
             }
@@ -313,6 +323,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             mediaSession: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: List<MediaItem>
         ): ListenableFuture<List<MediaItem>> {
             val uid = activeUser
+            val tracks = mediaItems.mapNotNull { QueueItems.track(it) }
+            store.files.remember(tracks)
             val items = if (uid == null || controller.packageName != packageName) emptyList() else mediaItems.mapNotNull { item ->
                 QueueItems.track(item)?.let { QueueItems.make(it, QueueItems.context(item), uid) }
             }
@@ -444,6 +456,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         activeTrackId = mediaItem?.mediaId
+        QueueItems.track(mediaItem)?.let { store.files.remember(listOf(it)) }
         val automatic = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ||
             crossfade?.transitioning == true
@@ -491,6 +504,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
         activeTrackId = player.currentMediaItem?.mediaId
+        if (isPlaying) externalSkips = 0
         musicHaptics.setPlaying(isPlaying)
         NowPlayingWidget.update(this, QueueItems.track(player.currentMediaItem), isPlaying)
         if (isPlaying) beginListen()
@@ -539,6 +553,14 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         if (detail == null && !store.offline && forceFile != track.id) {
             forceFile = track.id
             player.prepare()
+            return
+        }
+        if ((detail?.status == 404 || track.unavailable) && player.hasNextMediaItem() && externalSkips < 5) {
+            externalSkips++
+            store.message("Не удалось найти «${track.title}», пропускаем")
+            player.seekToNextMediaItem()
+            player.prepare()
+            player.play()
             return
         }
         store.message(detail?.message ?: "Не удалось воспроизвести «${track.title}»")

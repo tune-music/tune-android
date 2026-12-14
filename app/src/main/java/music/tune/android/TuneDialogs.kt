@@ -22,20 +22,22 @@ internal fun MainActivity.tuneInput(
     multiline: Boolean = false,
     positive: String = "Готово",
     dark: Boolean = false,
+    allowEmpty: Boolean = false,
     confirm: (String) -> Unit
 ) {
     val style = if (dark) TuneUi(this) else ui
     val dialog = tuneDialog(style)
     val field = style.dialogField(value, hint, multiline)
     fun submit() {
-        val text = field.text.toString().trim().takeIf(String::isNotEmpty) ?: return
+        val raw = field.text.toString().trim()
+        val text = if (allowEmpty) raw else raw.takeIf(String::isNotEmpty) ?: return
         dialog.dismiss()
         confirm(text)
     }
     val body = style.dialogBody(title)
     body.addView(field, style.full().apply { setMargins(style.dp(18), style.dp(2), style.dp(18), style.dp(16)) })
     val done = style.dialogButton(positive, accent = true, click = ::submit)
-    field.bindSubmit(done, ::submit)
+    field.bindSubmit(done, ::submit, allowEmpty = allowEmpty)
     body.addView(style.dialogButtons(style.dialogButton("Отмена") { dialog.dismiss() }, done), style.full())
     dialog.showEditor(style, body, field)
 }
@@ -96,9 +98,9 @@ private fun TuneUi.dialogField(value: String, hint: String, multiline: Boolean =
         setSelection(value.length)
 }
 
-private fun EditText.bindSubmit(done: TextView, submit: () -> Unit, useImeDone: Boolean = true) {
+private fun EditText.bindSubmit(done: TextView, submit: () -> Unit, useImeDone: Boolean = true, allowEmpty: Boolean = false) {
     fun validate() {
-        done.isEnabled = text.isNotBlank()
+        done.isEnabled = allowEmpty || text.isNotBlank()
         done.alpha = if (done.isEnabled) 1f else .45f
     }
     doAfterTextChanged { validate() }

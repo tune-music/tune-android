@@ -59,6 +59,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private var topTone = Palette.lifted
     private var toneAnimator: ValueAnimator? = null
     private val backdrop = SmoothGradientDrawable(Palette.lifted, 0xff0d0d0d.toInt())
+    private var viewReady = false
     private val art = CoverTrackPager(ui) { tone -> animateTone(tone) }
     private val lyricBody = ui.column()
     private val lyricScroll = LyricsScroll().apply {
@@ -199,9 +200,22 @@ internal class PlayerPanel(private val activity: MainActivity) {
         }
         controls.addView(ui.row().apply {
             addView(ui.column().apply {
-                addView(title.apply { label.setOnClickListener { activity.currentTrack()?.let(activity::openTrackAlbum) } }, ui.full())
+                val copyTitle: (View) -> Boolean = { view ->
+                    activity.currentTrack()?.let { track ->
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        activity.copyTrackTitle(track)
+                    }
+                    true
+                }
+                addView(title.apply {
+                    label.setOnClickListener { activity.currentTrack()?.let(activity::openTrackAlbum) }
+                    label.setOnLongClickListener(copyTitle)
+                }, ui.full())
                 addView(ui.space(6))
-                addView(artist.apply { setOnClickListener { activity.currentTrack()?.let(activity::openTrackArtist) } })
+                addView(artist.apply {
+                    setOnClickListener { activity.currentTrack()?.let(activity::openTrackArtist) }
+                    setOnLongClickListener(copyTitle)
+                })
             }, ui.weight())
             addView(dislike)
             addView(like)
@@ -255,7 +269,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         background = backdrop
         isClickable = true
         addView(container, FrameLayout.LayoutParams(-1, -1))
-    }
+    }.also { viewReady = true }
 
     fun applyInsets(bars: Insets) {
         container.setPadding(bars.left, ui.dp(8) + bars.top, bars.right, bars.bottom)
@@ -264,7 +278,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private fun animateTone(target: Int) {
         if (topTone == target) return
         toneAnimator?.cancel()
-        if (!ValueAnimator.areAnimatorsEnabled() || !view.isAttachedToWindow) {
+        if (!viewReady || !ValueAnimator.areAnimatorsEnabled() || !view.isAttachedToWindow) {
             topTone = target
             backdrop.setColors(target, 0xff0d0d0d.toInt())
             return
@@ -419,7 +433,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         updateStatusIcons()
     }
 
-    private fun updateStatusIcons() {
+    internal fun updateStatusIcons() {
         val track = activity.currentTrack() ?: return
         val uid = store.profile.value?.uid
         val edition = uid?.let { store.files.selectedVersion(it, track.id) } ?: "auto"
@@ -497,6 +511,11 @@ internal class PlayerPanel(private val activity: MainActivity) {
                 }
             }
         }
+        store.externalAudio.activeSources.value[track.id]?.let { source ->
+            addPill(Symbol.LINK, source.shortName, active = true, label = "Источник: ${source.displayName}") {
+                activity.toast("Играет из ${source.displayName}")
+            }
+        }
         if (soundActive) {
             val speedLabel = if (speedChanged) {
                 NumberFormat.getNumberInstance(Locale.forLanguageTag("ru")).apply {
@@ -522,7 +541,15 @@ internal class PlayerPanel(private val activity: MainActivity) {
             val position = timeLabel(player.currentPosition)
             if (elapsed.text != position) elapsed.text = position
             seek.progress = if (length > 0) (player.currentPosition * 1000 / length).toInt().coerceIn(0, 1000) else 0
-            seek.secondaryProgress = if (length > 0) (player.bufferedPosition * 1000 / length).toInt().coerceAtLeast(0).coerceAtMost(1000) else 0
+            val track = activity.currentTrack()
+            val uid = store.profile.value?.uid
+            val local = uid != null && track != null && (store.files.isPlayingLocal(uid, track.id) ||
+                (store.offline && (store.files.has(track) || store.files.hasReplacement(track))))
+            seek.secondaryProgress = when {
+                length <= 0 -> 0
+                local -> 1000
+                else -> (player.bufferedPosition * 1000 / length).toInt().coerceIn(0, 1000)
+            }
         }
         if (store.sleepTimer.value.stopAtMs != null) updateStatusIcons()
         if (!showingLyrics || !timedLyrics) return

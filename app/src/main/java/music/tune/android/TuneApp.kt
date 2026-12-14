@@ -108,6 +108,7 @@ internal class MusicStore(val context: Context) {
     val ynison = Ynison(this)
     val uploads = UserUploads(this)
     val externalLyrics = ExternalLyrics(this)
+    val externalAudio = ExternalAudio(this)
     private val searchCache = SearchCache(context.cacheDir)
     private val artistCoverCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val trackFiltersMemory = java.util.concurrent.ConcurrentHashMap<String, List<TrackFilter>>()
@@ -174,6 +175,24 @@ internal class MusicStore(val context: Context) {
             profile.value?.uid?.let(::applyCatalogLibraryOverlay)
             _catalogVersion.value++
             scope.launch(Dispatchers.IO) { files.syncReplacements() }
+        }
+
+    var externalFallbackEnabled: Boolean
+        get() = preferences.getBoolean("externalFallback", true)
+        set(value) {
+            if (value == externalFallbackEnabled) return
+            preferences.edit().putBoolean("externalFallback", value).apply()
+            if (!value) externalAudio.clearActive()
+            _catalogVersion.value++
+        }
+
+    var externalMirror: String?
+        get() = preferences.getString("externalMirror", null)?.let(::externalMirror)
+        set(value) {
+            val normalized = value?.let(::externalMirror).orEmpty()
+            if (preferences.getString("externalMirror", "").orEmpty() == normalized) return
+            preferences.edit().putString("externalMirror", normalized).apply()
+            externalAudio.clearCache()
         }
 
     var wifiOnly: Boolean
@@ -302,7 +321,8 @@ internal class MusicStore(val context: Context) {
     fun canPlay(track: Track): Boolean {
         if (!track.unavailable || files.hasReplacement(track) || files.has(track)) return true
         val uid = profile.value?.uid ?: return false
-        return allowsPluginAudio(uid, track.id) && versions.hasAudio(track.id)
+        if (allowsPluginAudio(uid, track.id) && versions.hasAudio(track.id)) return true
+        return externalFallbackEnabled && !offline && track.title.isNotBlank() && !versions.isSyntheticTrackId(track.id)
     }
 
     private fun rawApi(credential: String, triggerSync: Boolean): MusicApi {
@@ -1290,22 +1310,57 @@ internal class MusicStore(val context: Context) {
         }
     }
 
-    suspend fun details(card: Card, onCached: ((MusicPage) -> Unit)? = null): MusicPage = cached("page:${card.key}", ::encodePage, { value ->
-        val savedCard = Card.fromCache(value.obj("card")) ?: return@cached null
-        val tracks = value.arr("tracks").objects().mapNotNull { Track.parse(it) }
-        val extraTracks = value.arr("extraTracks").objects().mapNotNull { Track.parse(it) }
-        val shelves = decodeShelves(value.arr("shelves"))
-        MusicPage(savedCard, tracks, shelves, value.text("description"), value.arr("disks").items().mapNotNull { (it as? Number)?.toInt() },
-            value.opt("publicPlaylist") as? Boolean, value.optJSONObject("latestRelease")?.let(Card::fromCache), extraTracks = extraTracks)
-    }, onCached) {
-        online {
-            when (card.kind) {
-                Kind.ALBUM -> album(card)
-                Kind.PLAYLIST -> playlist(card)
-                Kind.ARTIST -> artist(card)
-                else -> MusicPage(card, emptyList())
+    fun downloadedForArtist(card: Card): List<Track> = files.downloaded().filter { track ->
+        track.artists.any {
+            (card.id.isNotBlank() && it.id == card.id) ||
+                (card.title.isNotBlank() && it.title.equals(card.title, ignoreCase = true))
+        }
+    }
+
+    fun downloadedForAlbum(card: Card): List<Track> =
+        if (card.id.isBlank()) emptyList() else files.downloaded().filter { it.album?.id == card.id }
+
+    fun offlineFallbackPage(card: Card): MusicPage? = when (card.kind) {
+        Kind.ARTIST -> {
+            val tracks = downloadedForArtist(card)
+            if (tracks.isEmpty()) null else {
+                val albums = tracks.mapNotNull { it.album }.distinctBy { it.key }
+                val shelves = if (albums.isNotEmpty()) listOf(Shelf("Скачанные альбомы", albums)) else emptyList()
+                val cover = card.cover ?: tracks.firstNotNullOfOrNull { it.cover }
+                MusicPage(card.copy(cover = cover), tracks, shelves)
             }
         }
+        Kind.ALBUM -> {
+            val tracks = downloadedForAlbum(card)
+            if (tracks.isEmpty()) null else {
+                val cover = card.cover ?: tracks.firstNotNullOfOrNull { it.cover }
+                MusicPage(card.copy(cover = cover), tracks)
+            }
+        }
+        else -> null
+    }
+
+    suspend fun details(card: Card, onCached: ((MusicPage) -> Unit)? = null): MusicPage = try {
+        cached("page:${card.key}", ::encodePage, { value ->
+            val savedCard = Card.fromCache(value.obj("card")) ?: return@cached null
+            val tracks = value.arr("tracks").objects().mapNotNull { Track.parse(it) }
+            val extraTracks = value.arr("extraTracks").objects().mapNotNull { Track.parse(it) }
+            val shelves = decodeShelves(value.arr("shelves"))
+            MusicPage(savedCard, tracks, shelves, value.text("description"), value.arr("disks").items().mapNotNull { (it as? Number)?.toInt() },
+                value.opt("publicPlaylist") as? Boolean, value.optJSONObject("latestRelease")?.let(Card::fromCache), extraTracks = extraTracks)
+        }, onCached) {
+            online {
+                when (card.kind) {
+                    Kind.ALBUM -> album(card)
+                    Kind.PLAYLIST -> playlist(card)
+                    Kind.ARTIST -> artist(card)
+                    else -> MusicPage(card, emptyList())
+                }
+            }
+        }
+    } catch (error: java.io.IOException) {
+        if (error is MusicError && error.status in setOf(401, 403, 404)) throw error
+        offlineFallbackPage(card) ?: throw error
     }
 
     suspend fun localLyricsSearch(query: String, queue: List<Track>): List<Track> = withContext(Dispatchers.IO) {
@@ -1383,7 +1438,16 @@ internal class MusicStore(val context: Context) {
         val personal = async { loadShelves(sources.getOrNull(0).orEmpty()) }
         val trends = async { loadShelves(sources.getOrNull(1).orEmpty()) }
         val recent = async { optional { online { history(limit = 8) } }.orEmpty() }
-        val page = HomePage(personal.await(), trends.await(), recent.await())
+        var trendShelves = trends.await()
+        val hasChart = trendShelves.any { shelf ->
+            shelf.cards.any { it.kind == Kind.PLAYLIST && it.title.contains("чарт", ignoreCase = true) }
+        }
+        if (!hasChart) {
+            optional { online { chartCard() } }?.let { chart ->
+                trendShelves = listOf(Shelf(chart.title.ifBlank { "Чарт" }, listOf(chart))) + trendShelves
+            }
+        }
+        val page = HomePage(personal.await(), trendShelves, recent.await())
         if (page.hasContent) withContext(Dispatchers.IO) {
             optional {
                 homeFile(uid).writeText(JSONObject().put("personal", encodeShelves(page.personal)).put("trends", encodeShelves(page.trends))

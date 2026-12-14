@@ -51,6 +51,10 @@ internal enum class DownloadWait(val label: String) {
 
 internal enum class AudioEdition { ORIGINAL, ALTERNATE, LOCAL }
 
+internal data class ResolvedAudio(val uri: Uri, val headers: Map<String, String> = emptyMap()) {
+    val local get() = uri.scheme == "file"
+}
+
 internal fun matchingDownload(requested: AudioEdition, saved: AudioEdition?, automatic: Boolean, offline: Boolean): Boolean {
     if (requested == saved || (automatic && offline)) return true
     return requested == AudioEdition.ORIGINAL && saved == null
@@ -73,6 +77,8 @@ internal class MusicFiles(private val store: MusicStore) {
     private val activeAssets = mutableSetOf<Pair<String, String>>()
     private val forcedReplace = ConcurrentHashMap.newKeySet<String>()
     private val streamCache = ConcurrentHashMap<String, Pair<Long, Stream>>()
+    private val resolvedLocal = ConcurrentHashMap<String, Boolean>()
+    private val knownTracks = ConcurrentHashMap<String, Track>()
     @Volatile private var coverIndexUid: String? = null
     @Volatile private var coverFolder: File? = null
     private val savedCoverNames = ConcurrentHashMap.newKeySet<String>()
@@ -223,6 +229,7 @@ internal class MusicFiles(private val store: MusicStore) {
 
     suspend fun clearStreamCache() = withContext(Dispatchers.IO) {
         streamCache.clear()
+        resolvedLocal.clear()
         streamCacheFiles().forEach { it.delete() }
     }
 
@@ -636,6 +643,7 @@ internal class MusicFiles(private val store: MusicStore) {
                 }
             }
         }
+        resolvedLocal.remove("$uid:${track.id}")
         _revision.value++
     }
 
@@ -647,6 +655,7 @@ internal class MusicFiles(private val store: MusicStore) {
                 input.use { it.copyTo(out) }
             }
         }
+        resolvedLocal.remove("$uid:${track.id}")
         _revision.value++
     }
 
@@ -658,6 +667,7 @@ internal class MusicFiles(private val store: MusicStore) {
                 audioFileNames.remove(it.name)
             }
         }
+        resolvedLocal.remove("$uid:${track.id}")
         _revision.value++
     }
 
@@ -675,13 +685,27 @@ internal class MusicFiles(private val store: MusicStore) {
         return (local(uid, track.id) ?: downloaded(uid, track.id))?.extension
     }
 
+    fun isPlayingLocal(uid: String, trackId: String): Boolean = resolvedLocal["$uid:$trackId"] == true
+
+    fun remember(tracks: Iterable<Track>) {
+        if (knownTracks.size > 2000) knownTracks.clear()
+        tracks.forEach { knownTracks[it.id] = it }
+    }
+
+    fun resolve(uid: String, track: String, forceFile: Boolean): Uri = resolveAudio(uid, track, forceFile).uri
+
     // Called by ExoPlayer on its loader thread, including when it preloads a new item.
-    fun resolve(uid: String, track: String, forceFile: Boolean): Uri {
+    fun resolveAudio(uid: String, track: String, forceFile: Boolean): ResolvedAudio {
+        fun mark(result: ResolvedAudio, external: Boolean = false): ResolvedAudio {
+            resolvedLocal["$uid:$track"] = result.local
+            if (!external) store.externalAudio.clearActive(track)
+            return result
+        }
         if (store.profile.value?.uid != uid) throw MusicError("Войдите через Яндекс", 401)
         val savedPreference = selectedVersion(uid, track)
         val preference = if (savedPreference == "alternate" && !store.allowsPluginAudio(uid, track)) "auto" else savedPreference
         val offline = store.offline
-        if (preference == "auto" || preference == "local") local(uid, track)?.let { return Uri.fromFile(it) }
+        if (preference == "auto" || preference == "local") local(uid, track)?.let { return mark(ResolvedAudio(Uri.fromFile(it))) }
         val alternatives = if (preference == "original") emptyList() else alternateSources(uid, track)
         val edition = if (preference == "alternate" || alternatives.isNotEmpty()) AudioEdition.ALTERNATE else AudioEdition.ORIGINAL
         downloaded(uid, track)?.takeIf {
@@ -697,24 +721,51 @@ internal class MusicFiles(private val store: MusicStore) {
                 }
             }
             true
-        }?.let { return Uri.fromFile(it) }
+        }?.let { return mark(ResolvedAudio(Uri.fromFile(it))) }
         val quality = store.streamQuality
         val directory = streamDirectory(uid)
         val id = key(track, if (edition == AudioEdition.ALTERNATE) "alternate:${store.versions.audioCacheTag(track)}" else quality)
         existing(directory, id)?.let {
             it.setLastModified(System.currentTimeMillis())
-            return Uri.fromFile(it)
+            return mark(ResolvedAudio(Uri.fromFile(it)))
         }
         if (store.offline) throw MusicError("Включён офлайн-режим")
         if (edition == AudioEdition.ALTERNATE && alternatives.isEmpty()) throw MusicError("Версия недоступна")
-        val info = if (edition == AudioEdition.ALTERNATE) Stream(alternatives) else originalSource(uid, track, quality)
+        val meta = knownTracks[track]
+        if (edition == AudioEdition.ORIGINAL && meta?.unavailable == true && !store.versions.isSyntheticTrackId(track)) {
+            if (!store.externalFallbackEnabled) throw MusicError("Трек недоступен", 404)
+            return mark(resolveExternal(uid, meta, directory, forceFile), external = true)
+        }
+        val info = if (edition == AudioEdition.ALTERNATE) {
+            Stream(alternatives)
+        } else {
+            try {
+                originalSource(uid, track, quality)
+            } catch (error: MusicError) {
+                if (error.status != 401 && meta != null && store.externalFallbackEnabled && !store.offline &&
+                    !store.versions.isSyntheticTrackId(track)
+                ) {
+                    return mark(resolveExternal(uid, meta, directory, forceFile), external = true)
+                }
+                throw error
+            }
+        }
         if (!forceFile && info.key == null && (edition == AudioEdition.ORIGINAL || info.urls.size == 1)) {
             val address = info.urls.firstOrNull { it.startsWith("https://") } ?: throw MusicError("Неверная ссылка на трек")
-            return Uri.parse(address)
+            return mark(ResolvedAudio(Uri.parse(address)))
         }
         val file = fetch(info, directory, id)
         trim(directory, file)
-        return Uri.fromFile(file)
+        return mark(ResolvedAudio(Uri.fromFile(file)))
+    }
+
+    private fun resolveExternal(uid: String, track: Track, directory: File, forceFile: Boolean): ResolvedAudio {
+        val hit = store.externalAudio.resolve(track) ?: throw MusicError("Трек не найден в других сервисах", 404)
+        if (!forceFile) return ResolvedAudio(Uri.parse(hit.url), hit.headers)
+        val cacheId = key(track.id, "external:${hit.source.name}")
+        val file = fetch(Stream(listOf(hit.url)), directory, cacheId, headers = hit.headers)
+        trim(directory, file)
+        return ResolvedAudio(Uri.fromFile(file))
     }
 
     private fun alternateSources(uid: String, id: String): List<String> {
@@ -740,13 +791,21 @@ internal class MusicFiles(private val store: MusicStore) {
         return resolved
     }
 
-    private fun fetch(source: Stream, directory: File, id: String, wifi: Network? = null, progress: (Int) -> Unit = {}): File {
+    private fun fetch(
+        source: Stream,
+        directory: File,
+        id: String,
+        wifi: Network? = null,
+        headers: Map<String, String> = emptyMap(),
+        progress: (Int) -> Unit = {},
+    ): File {
         var last: IOException? = null
         for (address in source.urls) {
             try {
                 val connection = secureConnection(address, wifi)
                 try {
                     connection.readTimeout = 40_000
+                    headers.forEach { (k, v) -> connection.setRequestProperty(k, v) }
                     if (connection.responseCode !in 200..299) throw MusicError("Сервер не отдал аудиофайл")
                     val total = connection.contentLengthLong
                     if (total > MAX_FILE_SIZE) throw MusicError("Аудиофайл слишком большой")

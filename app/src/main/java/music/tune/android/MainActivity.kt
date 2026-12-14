@@ -51,8 +51,10 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -97,7 +99,7 @@ private enum class TrackOrder(val label: String) {
 }
 
 private enum class SearchPagination { MORE, LOADING, RETRY }
-private const val PODCAST_FILTER = 5
+private const val PODCAST_FILTER = 6
 
 private data class SearchPage(
     val results: SearchResults,
@@ -483,6 +485,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 } }
                 launch { store.savedPlaylists.collect { if (route.screen == Screen.LIBRARY && userId != null) library() } }
                 launch { store.waveExtras.cards.collect { updateWordCard() } }
+                launch { store.externalAudio.activeSources.collect { playerPanel?.updateStatusIcons() } }
                 launch { store.waveExtras.wheel.collect { waveHead?.bindWheel() } }
                 launch { store.ynison.state.collect {
                     if (route.screen == Screen.DEVICES && userId != null) devices()
@@ -1470,7 +1473,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         suggestionJob?.cancel()
         val rail = suggestions ?: return
         rail.removeAllViews()
-        if (query.length < 2 || store.offline || "://" in query || FILTERS[searchFilter].second == "lyrics") return
+        if (query.length < 2 || store.offline || !hasNetwork() || "://" in query ||
+            FILTERS[searchFilter].second in setOf("lyrics", "downloaded")) return
         fun show(hints: List<String>) {
             if (hints.isNotEmpty()) rail.addView(horizontal(hints.map { hint ->
                 ui.row().apply {
@@ -1598,7 +1602,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val type = FILTERS[searchFilter].second
         val filter = searchFilter
         val previous = searchPages[filter]
-        if (append && (previous?.results?.hasMore != true || store.offline)) return
+        val isOffline = store.offline || !hasNetwork()
+        if (append && (previous?.results?.hasMore != true || isOffline || type == "downloaded")) return
         val page = if (append) requireNotNull(previous).number + 1 else 0
         if (!append && previous != null && !refreshFirstPage) {
             searchRows(pagination = if (previous.retry) SearchPagination.RETRY else SearchPagination.MORE)
@@ -1617,7 +1622,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     toast(error)
                     searchRows(keepScroll = true, pagination = SearchPagination.RETRY)
                 }
-                visibleResults -> if (!store.offline) toast(error)
+                visibleResults -> if (!isOffline) toast(error)
                 else -> rows(listOf(Row.Layout {
                     ui.pagePlaceholder(Symbol.WIFI_OFF, "Не удалось выполнить поиск", error) { loadSearch() }
                 }))
@@ -1628,6 +1633,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 rows(listOf(shortcut(Symbol.LINK, query) { openLink(uri) }))
                 return@action
             }
+            if (type == "downloaded") {
+                val local = withContext(Dispatchers.IO) { searchDownloadedTracks(query, store.files.downloaded(), "downloaded") }
+                searchPages[filter] = SearchPage(local, 0)
+                searchRows(keepScroll = visibleResults)
+                return@action
+            }
             if (!append && previous == null) {
                 val cached = if (type == "lyrics") null else store.cachedSearch(query, type)
                 if (cached != null) {
@@ -1635,8 +1646,25 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     searchPages[filter] = SearchPage(cached.copy(hasMore = hasMore), 0)
                     searchRows()
                     visibleResults = true
-                } else rows(listOf(Row.Layout { ui.loadingRows(8) }))
-                if (store.offline && cached != null) return@action
+                } else if (!isOffline) rows(listOf(Row.Layout { ui.loadingRows(8) }))
+                if (isOffline) {
+                    val local = if (type == "lyrics") {
+                        val player = controller
+                        val queue = if (player == null) emptyList() else (0 until minOf(player.mediaItemCount, 500)).mapNotNull { QueueItems.track(player.getMediaItemAt(it)) }
+                        SearchResults(store.localLyricsSearch(query, queue), emptyList(), hasMore = false)
+                    } else {
+                        withContext(Dispatchers.IO) { searchDownloadedTracks(query, store.files.downloaded(), type) }
+                    }
+                    val merged = SearchResults(
+                        (local.tracks + cached?.tracks.orEmpty()).distinctBy { it.id },
+                        (local.cards + cached?.cards.orEmpty()).distinctBy { it.key },
+                        cached?.best,
+                        hasMore = false,
+                    )
+                    searchPages[filter] = SearchPage(merged, 0)
+                    searchRows()
+                    return@action
+                }
             }
             if (debounce) delay(300)
             val found = if (type == "lyrics") {
@@ -1653,7 +1681,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
                 SearchResults((highlights + remote?.tracks.orEmpty()).distinctBy { it.id }, emptyList(),
                     hasMore = remote?.let { it.hasMore ?: (it.tracks.size >= 25) } ?: false)
-            } else store.searchPage(query, type, page)
+            } else try {
+                store.searchPage(query, type, page)
+            } catch (error: java.io.IOException) {
+                if (append || (error is MusicError && error.status in setOf(401, 403, 404))) throw error
+                val local = withContext(Dispatchers.IO) { searchDownloadedTracks(query, store.files.downloaded(), type) }
+                if (local.tracks.isEmpty() && local.cards.isEmpty() && hasNetwork()) throw error
+                local
+            }
             val more = found.hasMore ?: (found.tracks.size + found.cards.size >= 25)
             val base = previous?.results
             val result = if (append && base != null) SearchResults(
@@ -1679,8 +1714,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun searchRows(keepScroll: Boolean = false, pagination: SearchPagination = SearchPagination.MORE) {
         val searchResult = searchPages[searchFilter]?.results ?: return
+        val filterType = FILTERS[searchFilter].second
         val all = searchFilter == 0
         val podcastFilter = searchFilter == PODCAST_FILTER
+        val trackIndex = FILTERS.indexOfFirst { it.second == "track" }
         val songs = searchResult.songs
         val episodes = searchResult.episodes
         val podcasts = searchResult.podcasts
@@ -1692,13 +1729,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 val podcast = (best as? SearchBest.Song)?.track?.isPodcastEpisode == true
                 add(Row.Layout { bestResult(best, if (podcast) episodes else songs, if (podcast) podcastContext else searchContext) })
             }
-            if ((all || searchFilter == 1 || FILTERS[searchFilter].second == "lyrics") && songs.isNotEmpty()) {
-                if (all) add(if (songs.size > 5 || searchResult.hasMore == true) section("Треки", "Все") { searchType(1) } else heading("Треки"))
+            if ((all || filterType in setOf("track", "downloaded", "lyrics")) && songs.isNotEmpty()) {
+                if (all) add(if (songs.size > 5 || searchResult.hasMore == true) section("Треки", "Все") { searchType(trackIndex) } else heading("Треки"))
                 val tracks = trackRows(songs, searchContext)
                 addAll(if (all) tracks.take(5) else tracks)
             }
-            listOf(Kind.ARTIST, Kind.ALBUM, Kind.PLAYLIST).forEachIndexed { index, kind ->
-                if (!all && searchFilter != index + 2) return@forEachIndexed
+            listOf(Kind.ARTIST to "artist", Kind.ALBUM to "album", Kind.PLAYLIST to "playlist").forEach { (kind, kindType) ->
+                val kindFilter = FILTERS.indexOfFirst { it.second == kindType }
+                if (!all && searchFilter != kindFilter) return@forEach
                 val group = searchResult.cards.filter { it.kind == kind && !it.isPodcast }
                 if (group.isNotEmpty()) {
                     val label = when (kind) {
@@ -1706,7 +1744,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         else -> kind.label
                     }
                     if (all) {
-                        add(if (group.size > 3 || searchResult.hasMore == true) section(label, "Все") { searchType(index + 2) } else heading(label))
+                        add(if (group.size > 3 || searchResult.hasMore == true) section(label, "Все") { searchType(kindFilter) } else heading(label))
                         add(shelfRow(group))
                     } else addAll(gridRows(group))
                 }
@@ -1726,9 +1764,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
             if (isEmpty()) add(Row.Layout {
                 ui.pagePlaceholder(Symbol.SEARCH, "Ничего не найдено",
-                    if (FILTERS[searchFilter].second == "lyrics") "Попробуйте другую строку из песни." else "")
+                    when (filterType) {
+                        "lyrics" -> "Попробуйте другую строку из песни."
+                        "downloaded" -> "Скачайте треки для офлайн-поиска."
+                        else -> ""
+                    })
             })
-            if (searchResult.hasMore == true && searchFilter != 0 && !store.offline) add(Row.Layout {
+            if (searchResult.hasMore == true && !all && !store.offline && hasNetwork() && filterType != "downloaded") add(Row.Layout {
                 if (pagination == SearchPagination.LOADING) ui.searchPageProgress()
                 else ui.row().apply {
                     gravity = Gravity.CENTER
@@ -1816,7 +1858,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 loadRows(loading = {
                     listOf(Row.Layout { listHeader(emptyList(), context, null, card = card, loading = true) }, Row.Layout { ui.loadingRows() })
                 }) {
-                    val tracks = store.online { artistTracks(card.id) }
+                    val tracks = try {
+                        store.online { artistTracks(card.id) }
+                    } catch (error: java.io.IOException) {
+                        if (error is MusicError && error.status in setOf(401, 403, 404)) throw error
+                        store.downloadedForArtist(card).ifEmpty { throw error }
+                    }
                     loadTrackChips("artist-tracks:${card.id}", tracks)
                     trackList = TrackList(tracks, context, card = card)
                     listRows(requireNotNull(trackList))
@@ -2624,13 +2671,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     track.id in store.likes.value || track.album?.key in store.savedCards.value
                 }
             }
+            val downloaded = store.downloadedForArtist(artist)
             val remote = try {
                 store.cachedTracks("artist-familiar:${artist.id}:$wave") { store.online { artistFamiliar(artist.id, wave) } }
             } catch (error: java.io.IOException) {
-                if (local.isEmpty()) throw error
+                if (local.isEmpty() && downloaded.isEmpty()) throw error
                 emptyList()
             }
-            val selected = (remote + local).distinctBy { it.id }
+            val selected = (remote + local + downloaded).distinctBy { it.id }
             loadTrackChips(chipPlace, selected)
             val data = TrackList(selected, context, card = artist)
             trackList = data
@@ -2756,14 +2804,21 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (displayed.isNotEmpty()) {
                 val owned = page.card.takeIf { it.kind == Kind.PLAYLIST && it.owner == userId }
                 if (page.card.kind == Kind.ARTIST) {
-                    add(section("Популярные треки", "Все") { push(Screen.ARTIST_TRACKS, page.card) })
-                    if (trackChips.isNotEmpty()) add(trackChipsRow())
-                    val chipIds = activeChipTracks()
-                    if (chipIds != null) {
-                        val filtered = page.tracks.filter { it.id in chipIds }
-                        addAll(trackRows(filtered, context))
+                    val isOffline = store.offline || !hasNetwork()
+                    val savedArtistTracks = if (isOffline) store.downloadedForArtist(page.card) else emptyList()
+                    if (isOffline && savedArtistTracks.isNotEmpty()) {
+                        add(heading("Скачанные треки"))
+                        addAll(trackRows(savedArtistTracks, context))
                     } else {
-                        addAll(trackRows(page.tracks, context).take(5))
+                        add(section("Популярные треки", "Все") { push(Screen.ARTIST_TRACKS, page.card) })
+                        if (trackChips.isNotEmpty()) add(trackChipsRow())
+                        val chipIds = activeChipTracks()
+                        if (chipIds != null) {
+                            val filtered = page.tracks.filter { it.id in chipIds }
+                            addAll(trackRows(filtered, context))
+                        } else {
+                            addAll(trackRows(page.tracks, context).take(5))
+                        }
                     }
                 } else if (page.card.isPodcast) {
                     add(heading("Выпуски"))
@@ -4589,6 +4644,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
         actionMenu(anchor, items)
     }
 
+    internal fun copyTrackTitle(track: Track) {
+        val text = track.copyLabel
+        if (text.isBlank()) return
+        getSystemService(android.content.ClipboardManager::class.java)
+            .setPrimaryClip(android.content.ClipData.newPlainText("Трек", text))
+        toast("Скопировано")
+    }
+
     internal fun trackMenu(track: Track, playlist: Card? = null, anchor: View? = null) {
         val options = mutableListOf<MenuAction>()
         fun item(title: String, icon: Symbol, destructive: Boolean = false, run: () -> Unit) {
@@ -4635,6 +4698,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             startWave(listOf("track:${track.id}"), "Волна по треку «${track.title}»")
         }
         item("Поделиться", Symbol.SHARE) { share(track.url) }
+        item("Скопировать исполнителя и название", Symbol.COPY) { copyTrackTitle(track) }
         store.files.extension(track)?.let { ext ->
             item("Сохранить аудиофайл", Symbol.FILE) { export(track, ext) }
         }
@@ -4917,6 +4981,33 @@ class MainActivity : ComponentActivity(), Player.Listener {
             })
             add(settingsGroupView(footer = "Дополнительные треки, альбомы, исполнители и плейлисты из каталога Tune. У таких треков значок T.") {
                 toggle("Каталог Tune", store.catalogEnabled, change = ::setCatalogEnabled)
+            })
+            add(settingsGroupView(
+                "Другие сервисы",
+                "Недоступные в Яндекс Музыке треки автоматически ищутся в YouTube Music и SoundCloud по исполнителю, названию и длительности. Зеркало Piped или Invidious проверяется первым."
+            ) {
+                toggle("Искать недоступные треки", store.externalFallbackEnabled) {
+                    store.externalFallbackEnabled = it
+                    settings(loadAi = false, force = true)
+                }
+                if (store.externalFallbackEnabled) {
+                    line("Зеркало Piped / Invidious", store.externalMirror?.removePrefix("https://") ?: "Не задано", chevron = true) {
+                        tuneInput("Зеркало Piped / Invidious", store.externalMirror.orEmpty(), "https://pipedapi.kavin.rocks", allowEmpty = true) { input ->
+                            if (input.isBlank()) {
+                                store.externalMirror = null
+                                settings(loadAi = false, force = true)
+                            } else {
+                                val normalized = externalMirror(input)
+                                if (normalized == null) {
+                                    toast("Введите адрес HTTPS")
+                                } else {
+                                    store.externalMirror = normalized
+                                    settings(loadAi = false, force = true)
+                                }
+                            }
+                        }
+                    }
+                }
             })
             add(settingsGroupView("Оформление") {
                 settingsPicker("Тема", appearance, appearanceOptions) {
@@ -5691,6 +5782,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         val selected = tracks.withIndex().filter { store.canPlay(it.value) }
         val start = selected.indexOfFirst { it.index == index }.coerceAtLeast(0)
+        store.files.remember(selected.map { it.value })
         val items = selected.map { QueueItems.make(it.value, source) }
         withPlayer {
             if (shuffle != null) shuffleModeEnabled = shuffle
@@ -5711,6 +5803,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun enqueue(tracks: List<Track>, next: Boolean) {
         val available = tracks.filter { store.canPlay(it) }
         if (available.isEmpty()) { toast("Нет доступных треков"); return }
+        store.files.remember(available)
         withPlayer {
             if (mediaItemCount == 0) playTracks(available, 0, PlayContext(name = "Очередь"))
             else {
@@ -5978,6 +6071,19 @@ class MainActivity : ComponentActivity(), Player.Listener {
             gravity = Gravity.CENTER
             fontFeatureSettings = "tnum"
         }
+        private val chartRank = ui.text("", 14, ui.palette.text, bold = true).apply {
+            gravity = Gravity.CENTER
+            fontFeatureSettings = "tnum"
+        }
+        private val chartTrend = ui.text("", 9, ui.palette.muted, bold = true).apply {
+            gravity = Gravity.CENTER
+        }
+        private val chartSlot = ui.column().apply {
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            addView(chartRank, ui.full())
+            addView(chartTrend, ui.full())
+        }
         private val selection = IconView(this@MainActivity, Symbol.CIRCLE, ui.palette.muted).apply { iconSize = 23; visibility = View.GONE }
         private val playback = PlayingBars(this@MainActivity, ui.palette.accentText)
         private val overlay = FrameLayout(this@MainActivity).apply {
@@ -6010,6 +6116,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             setPadding(ui.dp(16), ui.dp(5), if (track) ui.dp(6) else ui.dp(16), ui.dp(5))
             background = ui.touch(showSelection = track)
             val size = if (track) 50 else 56
+            if (track) addView(chartSlot, LinearLayout.LayoutParams(ui.dp(30), ui.dp(40)).apply { marginEnd = ui.dp(8) })
             addView(leading, LinearLayout.LayoutParams(ui.dp(size), ui.dp(size)))
             addView(ui.column().apply {
                 setPadding(ui.dp(12), 0, ui.dp(4), 0)
@@ -6078,6 +6185,40 @@ class MainActivity : ComponentActivity(), Player.Listener {
             title.bind(track)
             val playing = currentTrack()?.id == track.id
             val checked = selecting && track.id in selectedTracks
+            val chart = track.chart?.takeIf {
+                row.number == null && !selecting && route.screen == Screen.DETAILS &&
+                    trackOrder == TrackOrder.ORIGINAL && trackFilter.isBlank() && !onlyDownloaded
+            }
+            if (chart != null) {
+                chartSlot.visibility = View.VISIBLE
+                chartRank.text = chart.position.toString()
+                chartRank.setTextColor(if (playing) ui.palette.accentText else ui.palette.text)
+                when (chart.progress) {
+                    "up" -> {
+                        chartTrend.text = "▲"
+                        chartTrend.setTextColor(0xff22c55e.toInt())
+                        chartTrend.visibility = View.VISIBLE
+                    }
+                    "down" -> {
+                        chartTrend.text = "▼"
+                        chartTrend.setTextColor(0xffef4444.toInt())
+                        chartTrend.visibility = View.VISIBLE
+                    }
+                    "new" -> {
+                        chartTrend.text = "NEW"
+                        chartTrend.setTextColor(ui.palette.accentText)
+                        chartTrend.visibility = View.VISIBLE
+                    }
+                    "same" -> {
+                        chartTrend.text = "—"
+                        chartTrend.setTextColor(ui.palette.muted)
+                        chartTrend.visibility = View.VISIBLE
+                    }
+                    else -> chartTrend.visibility = View.GONE
+                }
+            } else {
+                chartSlot.visibility = View.GONE
+            }
             number.text = row.number?.toString().orEmpty()
             number.visibility = if (row.number != null && !selecting && !playing) View.VISIBLE else View.GONE
             selection.visibility = if (selecting) View.VISIBLE else View.GONE
@@ -6189,7 +6330,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             "settingLanguage:not-russian" to "Иностранный",
             "settingLanguage:without-words" to "Без слов",
         )
-        private val FILTERS = listOf("Всё" to "track,album,artist,playlist,podcast,podcast_episode", "Треки" to "track",
+        private val FILTERS = listOf("Всё" to "track,album,artist,playlist,podcast,podcast_episode",
+            "Скачанные" to "downloaded", "Треки" to "track",
             "Исполнители" to "artist", "Альбомы" to "album", "Плейлисты" to "playlist",
             "Подкасты" to "podcast", "По тексту" to "lyrics")
     }
