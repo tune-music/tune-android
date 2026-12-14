@@ -2,6 +2,7 @@ package music.tune.android
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -127,5 +128,19 @@ class IssuesFixTest {
         assertEquals(225_000L, parseDurationTextMs("3:45"))
         assertEquals(3_723_000L, parseDurationTextMs("1:02:03"))
         assertEquals(0L, parseDurationTextMs("invalid"))
+    }
+
+    @Test
+    fun canDownloadTrackAllowsUnavailableWhenExternalFallbackEnabled() {
+        val available = Track(id = "1", title = "Обычный")
+        val unavailable = Track(id = "2", title = "Недоступный", unavailable = true)
+
+        assertFalse(canDownloadTrack(available, hasDownloaded = true, hasReplacement = false, hasPluginAudio = false, externalFallbackEnabled = true, isSynthetic = false))
+        assertTrue(canDownloadTrack(available, hasDownloaded = false, hasReplacement = false, hasPluginAudio = false, externalFallbackEnabled = false, isSynthetic = false))
+        assertTrue(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = false, hasPluginAudio = false, externalFallbackEnabled = true, isSynthetic = false))
+        assertFalse(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = false, hasPluginAudio = false, externalFallbackEnabled = false, isSynthetic = false))
+        assertFalse(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = false, hasPluginAudio = false, externalFallbackEnabled = true, isSynthetic = true))
+        assertTrue(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = true, hasPluginAudio = false, externalFallbackEnabled = false, isSynthetic = false))
+        assertTrue(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = false, hasPluginAudio = true, externalFallbackEnabled = false, isSynthetic = false))
     }
 }
