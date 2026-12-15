@@ -3,7 +3,12 @@ package music.tune.android
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.Call
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.Dns
 import okhttp3.FormBody
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -14,6 +19,7 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.IOException
 import java.io.OutputStream
+import java.net.Inet4Address
 import java.net.URLEncoder
 import java.util.Base64
 import java.util.Locale
@@ -179,13 +185,22 @@ internal fun extractMpegTsAudio(data: ByteArray, audioPidBox: IntArray, output: 
     }
 }
 
+private val IPV4_FIRST_DNS = object : Dns {
+    override fun lookup(hostname: String): List<java.net.InetAddress> {
+        val addresses = Dns.SYSTEM.lookup(hostname)
+        val v4 = addresses.filterIsInstance<Inet4Address>()
+        val rest = addresses.filterNot { it is Inet4Address }
+        return if (v4.isEmpty()) rest else v4 + rest
+    }
+}
+
 internal fun resolveHttpsUrl(raw: String, baseUrl: String): String? {
     val trimmed = raw.trim()
     if (trimmed.isEmpty()) return null
     val resolved = if (trimmed.startsWith("https://")) {
         trimmed
     } else {
-        try {
+        baseUrl.toHttpUrlOrNull()?.resolve(trimmed)?.toString() ?: try {
             java.net.URI(baseUrl).resolve(trimmed).toString()
         } catch (_: Exception) {
             return null
@@ -569,13 +584,60 @@ internal class ExternalAudio(private val store: MusicStore) {
         }
     }
 
+    private data class CachedOptions(
+        val options: List<ExternalAudioOption>,
+        val fetchedAtMs: Long,
+    )
+
+    private val cookieJar = object : CookieJar {
+        private val lock = Any()
+        private val entries = LinkedHashMap<String, Cookie>()
+
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            val now = System.currentTimeMillis()
+            synchronized(lock) {
+                for (cookie in cookies) {
+                    val key = "${cookie.domain}|${cookie.path}|${cookie.name}"
+                    if (cookie.expiresAt <= now) {
+                        entries.remove(key)
+                    } else {
+                        entries[key] = cookie
+                    }
+                }
+            }
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> {
+            val now = System.currentTimeMillis()
+            synchronized(lock) {
+                val it = entries.values.iterator()
+                val matched = mutableListOf<Cookie>()
+                while (it.hasNext()) {
+                    val cookie = it.next()
+                    if (cookie.expiresAt <= now) {
+                        it.remove()
+                    } else if (cookie.matches(url)) {
+                        matched += cookie
+                    }
+                }
+                return matched
+            }
+        }
+    }
+
     private val client = OkHttpClient.Builder()
+        .dns(IPV4_FIRST_DNS)
+        .cookieJar(cookieJar)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .build()
+    private val downloadClient = client.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(16, TimeUnit.SECONDS)
-        .writeTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .build()
     private val scJsClient = client.newBuilder()
-        .readTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
         .build()
     private val resolvePool = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "tune-ext-audio").apply { isDaemon = true }
@@ -586,6 +648,7 @@ internal class ExternalAudio(private val store: MusicStore) {
 
     private val positiveCache = ConcurrentHashMap<String, ExternalAudioHit>()
     private val pinnedHits = ConcurrentHashMap<String, ExternalAudioHit>()
+    private val optionsCache = ConcurrentHashMap<String, CachedOptions>()
     private val negativeCache = ConcurrentHashMap<String, Long>()
     private val _activeSources = MutableStateFlow<Map<String, ExternalAudioSource>>(emptyMap())
     val activeSources = _activeSources.asStateFlow()
@@ -617,6 +680,7 @@ internal class ExternalAudio(private val store: MusicStore) {
     fun clearCache() {
         positiveCache.clear()
         pinnedHits.clear()
+        optionsCache.clear()
         negativeCache.clear()
         clearActive()
     }
@@ -634,6 +698,7 @@ internal class ExternalAudio(private val store: MusicStore) {
                 .putString("vkUserName", display)
                 .apply()
             _vkAccount.value = display
+            optionsCache.clear()
             negativeCache.clear()
         }
     }
@@ -800,7 +865,19 @@ internal class ExternalAudio(private val store: MusicStore) {
         return raceProviders(tier2)
     }
 
-    fun searchAllOptions(track: Track): List<ExternalAudioOption> {
+    fun cachedOptions(trackId: String): List<ExternalAudioOption>? {
+        val cached = optionsCache[trackId] ?: return null
+        if (System.currentTimeMillis() - cached.fetchedAtMs >= HIT_TTL_MS) {
+            optionsCache.remove(trackId, cached)
+            return null
+        }
+        return cached.options
+    }
+
+    fun searchAllOptions(track: Track, forceRefresh: Boolean = false): List<ExternalAudioOption> {
+        if (!forceRefresh) {
+            cachedOptions(track.id)?.let { return it }
+        }
         val artistPrefix = track.artists.firstOrNull()?.title.orEmpty()
         val rawQuery = "$artistPrefix ${track.title}".trim()
         if (rawQuery.isBlank()) return emptyList()
@@ -877,7 +954,7 @@ internal class ExternalAudio(private val store: MusicStore) {
                 }
             })
         }
-        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(6)
         val all = mutableListOf<ExternalAudioOption>()
         try {
             repeat(futures.size) {
@@ -899,7 +976,7 @@ internal class ExternalAudio(private val store: MusicStore) {
 
         val seen = HashSet<String>()
         val perSource = HashMap<ExternalAudioSource, Int>()
-        return all
+        val result = all
             .sortedWith(
                 compareByDescending<ExternalAudioOption> { it.score }
                     .thenBy {
@@ -916,6 +993,10 @@ internal class ExternalAudio(private val store: MusicStore) {
                 true
             }
             .take(50)
+        if (result.isNotEmpty()) {
+            optionsCache[track.id] = CachedOptions(result, System.currentTimeMillis())
+        }
+        return result
     }
 
     fun resolveOption(option: ExternalAudioOption): ExternalAudioHit? {
@@ -995,7 +1076,7 @@ internal class ExternalAudio(private val store: MusicStore) {
         if (!url.startsWith("https://")) throw MusicError("Неверный адрес файла")
         val builder = Request.Builder().url(url).get()
         headers.forEach { (k, v) -> builder.header(k, v) }
-        val dlClient = client.newBuilder()
+        val dlClient = downloadClient.newBuilder()
             .readTimeout(40, TimeUnit.SECONDS)
             .apply { if (network != null) socketFactory(network.socketFactory) }
             .build()
@@ -1048,7 +1129,7 @@ internal class ExternalAudio(private val store: MusicStore) {
                 resolvePool.submit(Callable {
                     val builder = Request.Builder().url(seg.url).get()
                     headers.forEach { (k, v) -> builder.header(k, v) }
-                    val raw = client.newCall(builder.build()).execute().use { response ->
+                    val raw = downloadClient.newCall(builder.build()).execute().use { response ->
                         if (!response.isSuccessful) throw MusicError("Ошибка загрузки потока")
                         val body = response.body ?: throw MusicError("Пустой фрагмент потока")
                         body.bytes()
@@ -1790,6 +1871,7 @@ internal class ExternalAudio(private val store: MusicStore) {
         private val VK_HEADERS = mapOf("User-Agent" to WEB_UA, "Origin" to "https://vk.ru", "Referer" to "https://vk.ru/")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val vkClient = OkHttpClient.Builder()
+            .dns(IPV4_FIRST_DNS)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
             .build()
