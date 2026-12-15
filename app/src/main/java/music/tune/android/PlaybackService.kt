@@ -385,7 +385,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 QueueItems.RELOAD_VERSION -> {
                     if (player.currentMediaItem?.mediaId == args.getString("track")) {
                         val position = if (args.getBoolean("reset", false)) 0L else player.currentPosition
-                        val mayPlay = player.playWhenReady
+                        val mayPlay = player.playWhenReady || args.getBoolean("autoplay", false)
                         crossfade?.settingsChanged()
                         forceFile = null
                         player.stop()

@@ -754,6 +754,7 @@ internal class ExternalAudio(private val store: MusicStore) {
                 return hit to result
             } catch (error: IOException) {
                 failed.add(hit.source)
+                pinnedHits.remove(track.id)
                 positiveCache.remove(track.id)
                 clearActive(track.id)
                 lastError = (error as? MusicError) ?: MusicError("Ошибка загрузки трека", cause = error)
@@ -1795,27 +1796,37 @@ internal class ExternalAudio(private val store: MusicStore) {
 
         fun exchangeVkWebToken(cookie: String): VkSessionData? {
             if (cookie.isBlank()) return null
-            val form = FormBody.Builder()
-                .add("version", "1")
-                .add("app_id", VK_APP_ID)
-                .build()
-            val req = Request.Builder()
-                .url("https://login.vk.ru/?act=web_token")
-                .post(form)
-                .header("Cookie", cookie)
-                .header("Origin", "https://vk.ru")
-                .header("Referer", "https://vk.ru/")
-                .header("User-Agent", WEB_UA)
-                .build()
-            val data = try {
-                vkClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return null
-                    val text = resp.body?.string() ?: return null
-                    optional { JSONObject(text) }?.optJSONObject("data")
+            val endpoints = listOf(
+                Triple("https://login.vk.ru/?act=web_token", "https://vk.ru", "https://vk.ru/"),
+                Triple("https://login.vk.com/?act=web_token", "https://vk.com", "https://vk.com/"),
+            )
+            var data: JSONObject? = null
+            for ((endpoint, origin, referer) in endpoints) {
+                val form = FormBody.Builder()
+                    .add("version", "1")
+                    .add("app_id", VK_APP_ID)
+                    .build()
+                val req = Request.Builder()
+                    .url(endpoint)
+                    .post(form)
+                    .header("Cookie", cookie)
+                    .header("Origin", origin)
+                    .header("Referer", referer)
+                    .header("User-Agent", WEB_UA)
+                    .build()
+                data = try {
+                    vkClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val text = resp.body?.string() ?: return@use null
+                        optional { JSONObject(text) }?.optJSONObject("data")
+                            ?.takeIf { !it.text("access_token").isNullOrBlank() }
+                    }
+                } catch (_: IOException) {
+                    null
                 }
-            } catch (_: IOException) {
-                null
-            } ?: return null
+                if (data != null) break
+            }
+            if (data == null) return null
             val token = data.text("access_token")?.takeIf(String::isNotBlank) ?: return null
             val expiresSec = data.optLong("expires", 0L)
             var userName = ""
