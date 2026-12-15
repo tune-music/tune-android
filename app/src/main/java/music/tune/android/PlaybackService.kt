@@ -579,6 +579,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             if (activeUser != uid || store.offline || QueueItems.context(player.currentMediaItem) != source || !player.playWhenReady) return@launch
             val tracks = live.tracks.filterNot { it.id == player.currentMediaItem?.mediaId }
             if (tracks.isEmpty()) return@launch
+            store.files.remember(tracks)
             val current = player.currentMediaItemIndex
             player.replaceMediaItems(current + 1, player.mediaItemCount,
                 tracks.map { QueueItems.make(it, source.copy(wave = live.session), uid) })
@@ -662,6 +663,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 val more = waveMix.incorporate(uid, context, next, queue.takeLast(80))
                 if (activeUser != uid || QueueItems.context(player.currentMediaItem).wave != wave) return@launch
                 if (more.isNotEmpty()) {
+                    store.files.remember(more)
                     player.addMediaItems(more.map { QueueItems.make(it, context, uid) })
                     if (index > 50 && player.currentMediaItemIndex > 50) player.removeMediaItems(0, player.currentMediaItemIndex - 30)
                     if (pendingWave == wave || player.playbackState == Player.STATE_ENDED && player.playWhenReady) {
@@ -773,15 +775,18 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     private fun restore(uid: String) {
         val raw = store.preferences.getString("queue:$uid", null) ?: return
+        val restoredTracks = mutableListOf<Track>()
         val items = optional {
             JSONArray(raw).objects().mapNotNull { entry ->
                 val track = Track.parse(JSONObject(entry.getString("track"))) ?: return@mapNotNull null
                 val source = JSONObject(entry.getString("context"))
+                restoredTracks.add(track)
                 QueueItems.make(track, PlayContext(source.text("kind") ?: "various", source.text("item"),
                     source.text("name").orEmpty(), source.text("wave"), source.text("color")), uid)
             }
         }.orEmpty()
         if (items.isEmpty()) return
+        store.files.remember(restoredTracks)
         val index = store.preferences.getInt("queueIndex:$uid", 0).coerceIn(items.indices)
         val position = store.preferences.getLong("queuePosition:$uid", 0)
         player.setMediaItems(items, index, position)

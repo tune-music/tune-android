@@ -208,6 +208,70 @@ class IssuesFixTest {
         val scReupload = ExternalAudioCandidate("2075186512", "ICEGERGERT - Genetica", "максим", 211_847L, ExternalAudioSource.SOUNDCLOUD)
         assertTrue(scoreExternalCandidate(genetica, scOfficial) >= 60)
         assertTrue(scoreExternalCandidate(genetica, scReupload) >= 60)
+
+        val oggItem = JSONObject("""
+            {
+              "media": {
+                "transcodings": [
+                  { "url": "https://api-v2.soundcloud.com/sq-mpegurl", "snipped": false, "quality": "sq", "format": { "protocol": "hls", "mime_type": "audio/mpegurl" } },
+                  { "url": "https://api-v2.soundcloud.com/sq-opus", "snipped": false, "quality": "sq", "format": { "protocol": "hls", "mime_type": "audio/ogg; codecs=\"opus\"" } }
+                ]
+              }
+            }
+        """.trimIndent())
+        assertEquals(
+            listOf("https://api-v2.soundcloud.com/sq-opus", "https://api-v2.soundcloud.com/sq-mpegurl"),
+            selectSoundCloudTranscodings(oggItem).map { it.url },
+        )
+    }
+
+    @Test
+    fun mp3UkAndHitmotopParsersResolveRelativeUrlsAndScore() {
+        val mp3ukHtml = """
+            <div class="track-item fx-row" data-track="/load/5fee7b4750803636.mp3" data-title="Genetica" data-artist="icegergert">
+                <div class="track-time">03:30</div>
+            </div>
+        """.trimIndent()
+        val mp3uk = parseMp3UkHtml(mp3ukHtml, "https://icegergert-genetica.mp3uk.net/")
+        assertEquals(1, mp3uk.size)
+        assertEquals("https://icegergert-genetica.mp3uk.net/load/5fee7b4750803636.mp3", mp3uk[0].streamUrl)
+        assertEquals("Genetica", mp3uk[0].title)
+        assertEquals("icegergert", mp3uk[0].artist)
+        assertEquals(210_000L, mp3uk[0].durationMs)
+
+        val genetica = Track(
+            id = "gen1",
+            title = "Genetica",
+            artists = listOf(
+                Card(Kind.ARTIST, "a1", "ICEGERGERT"),
+                Card(Kind.ARTIST, "a2", "KNIGGHT"),
+                Card(Kind.ARTIST, "a3", "A-This"),
+            ),
+            duration = 211_000L,
+        )
+        assertTrue(scoreExternalCandidate(genetica, mp3uk[0]) >= 60)
+
+        val hitmotopHtml = """
+            <li class="tracks__item track mustoggler" data-musmeta='{"id":"4815","artist":"Linkin Park","title":"Numb","url":"/get/cuts/lp/Linkin_Park_-_Numb.mp3"}'>
+                <div class="track__fulltime">03:07</div>
+            </li>
+            <li class="tracks__item track mustoggler" data-musmeta="{&quot;id&quot;:99,&quot;artist&quot;:&quot;Кино &amp; Ко&quot;,&quot;title&quot;:&quot;Ночь&quot;,&quot;url&quot;:&quot;https://cdn.hitmotop.com/noch.mp3&quot;}">
+                <div class="track__fulltime">05:29</div>
+            </li>
+        """.trimIndent()
+        val hitmotop = parseHitmotopHtml(hitmotopHtml)
+        assertEquals(2, hitmotop.size)
+        assertEquals("4815", hitmotop[0].id)
+        assertEquals("Linkin Park", hitmotop[0].artist)
+        assertEquals("Numb", hitmotop[0].title)
+        assertEquals("https://rus.hitmotop.com/get/cuts/lp/Linkin_Park_-_Numb.mp3", hitmotop[0].streamUrl)
+        assertEquals(187_000L, hitmotop[0].durationMs)
+
+        assertEquals("99", hitmotop[1].id)
+        assertEquals("Кино & Ко", hitmotop[1].artist)
+        assertEquals("Ночь", hitmotop[1].title)
+        assertEquals("https://cdn.hitmotop.com/noch.mp3", hitmotop[1].streamUrl)
+        assertEquals(329_000L, hitmotop[1].durationMs)
     }
 
     @Test
