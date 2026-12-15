@@ -14,7 +14,12 @@ import java.io.OutputStream
 import java.net.URLEncoder
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
@@ -22,11 +27,14 @@ import kotlin.math.abs
 import kotlin.math.ceil
 
 internal enum class ExternalAudioSource(val shortName: String, val displayName: String) {
+    MP3UK("MP3uk", "MP3uk"),
+    HITMOTOP("Hitmotop", "Hitmotop"),
     LMUSIC("LMusic", "LMusic"),
     MP3PM("MP3.pm", "MP3.pm"),
     JIOSAAVN("JioSaavn", "JioSaavn"),
     SOUNDCLOUD("SoundCloud", "SoundCloud"),
     YOUTUBE_MUSIC("YT Music", "YouTube Music"),
+    AUDIUS("Audius", "Audius"),
     INVIDIOUS("Invidious", "Invidious"),
 }
 
@@ -118,7 +126,8 @@ internal fun selectSoundCloudTranscodings(item: JSONObject): List<SoundCloudTran
             proto == "hls" && mime.startsWith("audio/mpeg") && "mpegurl" !in mime -> 1 to true
             proto == "hls" && "audio/mp4" in mime && quality == "sq" -> 2 to true
             proto == "hls" && "audio/mp4" in mime -> 3 to true
-            proto == "hls" && "audio/mpegurl" in mime -> 4 to true
+            proto == "hls" && "audio/ogg" in mime -> 4 to true
+            proto == "hls" && "audio/mpegurl" in mime -> 5 to true
             else -> return@mapNotNull null
         }
         SoundCloudTranscoding(url = url, isHls = isHls, priority = priority)
@@ -147,6 +156,17 @@ private val MP3PM_URL_RE = Regex("data-sound-url=\"([^\"]+)\"")
 private val MP3PM_ARTIST_RE = Regex("cplayer-data-sound-author[^>]*>([^<]*)<")
 private val MP3PM_TITLE_RE = Regex("cplayer-data-sound-title[^>]*>([^<]*)<")
 private val MP3PM_DUR_RE = Regex("cplayer-data-sound-time[^>]*>([^<]*)<")
+
+private val MP3UK_ITEM_SPLIT = Regex("class=\"track-item\\s")
+private val MP3UK_TRACK_RE = Regex("data-track=\"([^\"]+)\"")
+private val MP3UK_TITLE_RE = Regex("data-title=\"([^\"]*)\"")
+private val MP3UK_ARTIST_RE = Regex("data-artist=\"([^\"]*)\"")
+private val MP3UK_DUR_RE = Regex("track-time[^>]*>\\s*([0-9:]+)\\s*<")
+
+private val HITMOTOP_ITEM_SPLIT = Regex("class=\"tracks__item")
+private val HITMOTOP_META_SINGLE_RE = Regex("data-musmeta='([^']+)'")
+private val HITMOTOP_META_DOUBLE_RE = Regex("data-musmeta=\"([^\"]+)\"")
+private val HITMOTOP_DUR_RE = Regex("track__fulltime[^>]*>\\s*([0-9:]+)\\s*<")
 
 private const val JIOSAAVN_DES_KEY = "38346591"
 
@@ -230,6 +250,54 @@ internal fun parseMp3PmHtml(html: String): List<ExternalAudioCandidate> {
             streamUrl = url,
         )
     }.toList()
+}
+
+internal fun parseMp3UkHtml(html: String, baseUrl: String): List<ExternalAudioCandidate> {
+    val chunks = html.split(MP3UK_ITEM_SPLIT)
+    if (chunks.size <= 1) return emptyList()
+    return chunks.drop(1).mapNotNull { block ->
+        val rawTrack = MP3UK_TRACK_RE.find(block)?.groupValues?.getOrNull(1)?.let(::unescapeHtml)?.trim()
+            ?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+        val url = resolveHttpsUrl(rawTrack, baseUrl) ?: return@mapNotNull null
+        val title = MP3UK_TITLE_RE.find(block)?.groupValues?.getOrNull(1)?.let(::unescapeHtml)?.trim()
+            ?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+        val artist = MP3UK_ARTIST_RE.find(block)?.groupValues?.getOrNull(1)?.let(::unescapeHtml).orEmpty().trim()
+        val durationMs = parseDurationTextMs(MP3UK_DUR_RE.find(block)?.groupValues?.getOrNull(1))
+        ExternalAudioCandidate(
+            id = rawTrack,
+            title = title,
+            artist = artist,
+            durationMs = durationMs,
+            source = ExternalAudioSource.MP3UK,
+            streamUrl = url,
+        )
+    }
+}
+
+internal fun parseHitmotopHtml(html: String): List<ExternalAudioCandidate> {
+    val chunks = html.split(HITMOTOP_ITEM_SPLIT)
+    if (chunks.size <= 1) return emptyList()
+    return chunks.drop(1).mapNotNull { block ->
+        val rawMeta = HITMOTOP_META_SINGLE_RE.find(block)?.groupValues?.getOrNull(1)
+            ?: HITMOTOP_META_DOUBLE_RE.find(block)?.groupValues?.getOrNull(1)
+            ?: return@mapNotNull null
+        val json = optional { JSONObject(unescapeHtml(rawMeta)) } ?: return@mapNotNull null
+        val rawUrl = json.text("url")?.trim().orEmpty()
+        val url = resolveHttpsUrl(rawUrl, "https://rus.hitmotop.com/") ?: return@mapNotNull null
+        val title = json.text("title")?.let(::unescapeHtml)?.trim()
+            ?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+        val artist = json.text("artist")?.let(::unescapeHtml).orEmpty().trim()
+        val id = json.text("id")?.takeIf(String::isNotBlank) ?: url
+        val durationMs = parseDurationTextMs(HITMOTOP_DUR_RE.find(block)?.groupValues?.getOrNull(1))
+        ExternalAudioCandidate(
+            id = id,
+            title = title,
+            artist = artist,
+            durationMs = durationMs,
+            source = ExternalAudioSource.HITMOTOP,
+            streamUrl = url,
+        )
+    }
 }
 
 internal fun decryptJioSaavnUrl(encrypted: String): String? {
@@ -320,6 +388,13 @@ internal class ExternalAudio(private val store: MusicStore) {
         .readTimeout(7, TimeUnit.SECONDS)
         .writeTimeout(7, TimeUnit.SECONDS)
         .build()
+    private val scJsClient = client.newBuilder()
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+    private val resolvePool = Executors.newFixedThreadPool(8) { runnable ->
+        Thread(runnable, "tune-ext-audio").apply { isDaemon = true }
+    }
+    private val scClientIdLock = Any()
 
     private val positiveCache = ConcurrentHashMap<String, ExternalAudioHit>()
     private val negativeCache = ConcurrentHashMap<String, Long>()
@@ -379,12 +454,18 @@ internal class ExternalAudio(private val store: MusicStore) {
         val query = "${track.artists.firstOrNull()?.title.orEmpty()} ${track.title}".trim()
         if (query.isBlank()) return null
 
-        val hit = tryLMusic(track, query)
-            ?: tryMp3Pm(track, query)
-            ?: tryJioSaavn(track, query)
-            ?: trySoundCloud(track, query)
-            ?: tryYouTubeMusic(track, query)
-            ?: tryInvidiousAuto(track, query)
+        val hit = raceProviders(listOf(
+            { tryMp3Uk(track, query) },
+            { tryHitmotop(track, query) },
+            { tryLMusic(track, query) },
+            { tryMp3Pm(track, query) },
+            { tryJioSaavn(track, query) },
+            { trySoundCloud(track, query) },
+            { tryYouTubeMusic(track, query) },
+        )) ?: raceProviders(listOf(
+            { tryAudius(track, query) },
+            { tryInvidiousAuto(track, query) },
+        ))
 
         if (hit != null) {
             positiveCache[track.id] = hit
@@ -398,18 +479,66 @@ internal class ExternalAudio(private val store: MusicStore) {
         return hit
     }
 
+    private fun raceProviders(providers: List<() -> ExternalAudioHit?>): ExternalAudioHit? {
+        if (providers.isEmpty()) return null
+        val completion = ExecutorCompletionService<ExternalAudioHit?>(resolvePool)
+        val futures = providers.map { provider -> completion.submit(Callable { provider() }) }
+        try {
+            repeat(futures.size) {
+                val future = completion.take()
+                val hit = try {
+                    future.get()
+                } catch (_: CancellationException) {
+                    null
+                } catch (_: ExecutionException) {
+                    null
+                }
+                if (hit != null) {
+                    futures.forEach { it.cancel(true) }
+                    return hit
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            futures.forEach { it.cancel(true) }
+        } finally {
+            futures.forEach { if (!it.isDone) it.cancel(true) }
+        }
+        return null
+    }
+
     fun downloadHlsAudio(m3u8Url: String, headers: Map<String, String>, output: OutputStream) {
         val playlist = getText(m3u8Url, headers, maxChars = 1024 * 1024)
             ?: throw MusicError("Не удалось загрузить поток")
         val segments = parseHlsStreamUrls(playlist, m3u8Url)
         if (segments.isEmpty()) throw MusicError("Пустой аудиопоток")
-        for (segmentUrl in segments) {
-            val builder = Request.Builder().url(segmentUrl).get()
-            headers.forEach { (k, v) -> builder.header(k, v) }
-            client.newCall(builder.build()).execute().use { response ->
-                if (!response.isSuccessful) throw MusicError("Ошибка загрузки потока")
-                val body = response.body ?: throw MusicError("Пустой фрагмент потока")
-                body.byteStream().use { it.copyTo(output) }
+        for (batchStart in segments.indices step 6) {
+            val batchEnd = minOf(batchStart + 6, segments.size)
+            val futures = (batchStart until batchEnd).map { idx ->
+                val segmentUrl = segments[idx]
+                resolvePool.submit(Callable {
+                    val builder = Request.Builder().url(segmentUrl).get()
+                    headers.forEach { (k, v) -> builder.header(k, v) }
+                    client.newCall(builder.build()).execute().use { response ->
+                        if (!response.isSuccessful) throw MusicError("Ошибка загрузки потока")
+                        val body = response.body ?: throw MusicError("Пустой фрагмент потока")
+                        body.bytes()
+                    }
+                })
+            }
+            try {
+                for (future in futures) {
+                    val bytes = try {
+                        future.get()
+                    } catch (e: ExecutionException) {
+                        throw (e.cause as? MusicError) ?: MusicError("Ошибка загрузки потока")
+                    }
+                    output.write(bytes)
+                }
+            } catch (t: Throwable) {
+                futures.forEach { it.cancel(true) }
+                if (t is InterruptedException) Thread.currentThread().interrupt()
+                throw t
             }
         }
     }
@@ -435,20 +564,18 @@ internal class ExternalAudio(private val store: MusicStore) {
         }
     }
 
-    private fun tryLMusic(track: Track, query: String): ExternalAudioHit? {
-        val headers = mapOf("User-Agent" to WEB_UA, "Referer" to "https://lmusic.kz/")
-        val html = getText(
-            "https://lmusic.kz/search?q=${encode(query)}",
-            headers = mapOf("User-Agent" to WEB_UA, "Accept-Language" to "ru-RU,ru;q=0.9"),
-            maxChars = 1024 * 1024,
-        ) ?: return null
-        val candidates = parseLMusicHtml(html)
+    private fun probeRankedCandidates(
+        track: Track,
+        candidates: List<ExternalAudioCandidate>,
+        headers: Map<String, String>,
+        source: ExternalAudioSource,
+    ): ExternalAudioHit? {
         for (candidate in rankCandidates(track, candidates).take(2)) {
             val url = candidate.streamUrl ?: continue
             val probe = probeStream(url, headers)
             if (probe.ok) {
                 return ExternalAudioHit(
-                    source = ExternalAudioSource.LMUSIC,
+                    source = source,
                     url = url,
                     headers = headers,
                     title = candidate.title,
@@ -461,6 +588,39 @@ internal class ExternalAudio(private val store: MusicStore) {
         return null
     }
 
+    private fun tryMp3Uk(track: Track, query: String): ExternalAudioHit? {
+        val (_, html, finalUrl) = getTextWithFinalUrl(
+            "https://mp3uk.net/search?q=${encode(query)}",
+            headers = mapOf("User-Agent" to WEB_UA, "Accept-Language" to "ru-RU,ru;q=0.9"),
+            maxChars = 1024 * 1024,
+        )
+        if (html == null) return null
+        val candidates = parseMp3UkHtml(html, finalUrl)
+        val headers = mapOf("User-Agent" to WEB_UA, "Referer" to finalUrl)
+        return probeRankedCandidates(track, candidates, headers, ExternalAudioSource.MP3UK)
+    }
+
+    private fun tryHitmotop(track: Track, query: String): ExternalAudioHit? {
+        val html = getText(
+            "https://rus.hitmotop.com/search?q=${encode(query)}",
+            headers = mapOf("User-Agent" to WEB_UA, "Accept-Language" to "ru-RU,ru;q=0.9"),
+            maxChars = 1024 * 1024,
+        ) ?: return null
+        val candidates = parseHitmotopHtml(html)
+        val headers = mapOf("User-Agent" to WEB_UA, "Referer" to "https://rus.hitmotop.com/")
+        return probeRankedCandidates(track, candidates, headers, ExternalAudioSource.HITMOTOP)
+    }
+
+    private fun tryLMusic(track: Track, query: String): ExternalAudioHit? {
+        val headers = mapOf("User-Agent" to WEB_UA, "Referer" to "https://lmusic.kz/")
+        val html = getText(
+            "https://lmusic.kz/search?q=${encode(query)}",
+            headers = mapOf("User-Agent" to WEB_UA, "Accept-Language" to "ru-RU,ru;q=0.9"),
+            maxChars = 1024 * 1024,
+        ) ?: return null
+        return probeRankedCandidates(track, parseLMusicHtml(html), headers, ExternalAudioSource.LMUSIC)
+    }
+
     private fun tryMp3Pm(track: Track, query: String): ExternalAudioHit? {
         val headers = mapOf("User-Agent" to WEB_UA, "Referer" to "https://mp3.pm/")
         val html = getText(
@@ -468,23 +628,32 @@ internal class ExternalAudio(private val store: MusicStore) {
             headers = mapOf("User-Agent" to WEB_UA, "Accept-Language" to "ru-RU,ru;q=0.9"),
             maxChars = 1024 * 1024,
         ) ?: return null
-        val candidates = parseMp3PmHtml(html)
-        for (candidate in rankCandidates(track, candidates).take(2)) {
-            val url = candidate.streamUrl ?: continue
-            val probe = probeStream(url, headers)
-            if (probe.ok) {
-                return ExternalAudioHit(
-                    source = ExternalAudioSource.MP3PM,
-                    url = url,
-                    headers = headers,
-                    title = candidate.title,
-                    artist = candidate.artist,
-                    durationMs = candidate.durationMs,
-                    supportsRange = probe.supportsRange,
-                )
-            }
+        return probeRankedCandidates(track, parseMp3PmHtml(html), headers, ExternalAudioSource.MP3PM)
+    }
+
+    private fun tryAudius(track: Track, query: String): ExternalAudioHit? {
+        val headers = mapOf("User-Agent" to WEB_UA)
+        val json = getJson(
+            "https://api.audius.co/v1/tracks/search?query=${encode(query)}",
+            headers = headers,
+        ) as? JSONObject ?: return null
+        val candidates = json.arr("data").objects().mapNotNull { item ->
+            val id = item.text("id")?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val title = item.text("title")?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            val user = item.obj("user")
+            val artist = user.text("name")?.trim()?.takeIf(String::isNotEmpty)
+                ?: user.text("handle")?.trim().orEmpty()
+            val durationMs = item.optLong("duration", 0L).coerceAtLeast(0L) * 1000L
+            ExternalAudioCandidate(
+                id = id,
+                title = title,
+                artist = artist,
+                durationMs = durationMs,
+                source = ExternalAudioSource.AUDIUS,
+                streamUrl = "https://api.audius.co/v1/tracks/${encode(id)}/stream",
+            )
         }
-        return null
+        return probeRankedCandidates(track, candidates, headers, ExternalAudioSource.AUDIUS)
     }
 
     private fun tryJioSaavn(track: Track, query: String): ExternalAudioHit? {
@@ -663,7 +832,8 @@ internal class ExternalAudio(private val store: MusicStore) {
                 ?.obj("text")?.arr("runs")?.objects().orEmpty()
             val parts = subtitleRuns.mapNotNull { it.text("text")?.trim() }.filter { it.isNotBlank() && it != "•" }
             val durationMs = parts.lastOrNull()?.let(::parseDurationTextMs) ?: 0L
-            val artist = parts.firstOrNull { parseDurationTextMs(it) == 0L && it.lowercase(Locale.ROOT) !in setOf("трек", "song", "видео", "video") }.orEmpty()
+            val skipWords = setOf("трек", "песня", "сингл", "альбом", "song", "single", "album", "видео", "video")
+            val artist = parts.firstOrNull { parseDurationTextMs(it) == 0L && it.lowercase(Locale.ROOT) !in skipWords }.orEmpty()
             ExternalAudioCandidate(videoId, title, artist, durationMs, ExternalAudioSource.YOUTUBE_MUSIC)
         }
     }
@@ -671,12 +841,12 @@ internal class ExternalAudio(private val store: MusicStore) {
     private fun resolveYouTubePlayer(candidate: ExternalAudioCandidate): ExternalAudioHit? {
         val clients = listOf(
             Pair(
-                JSONObject().put("clientName", "ANDROID_VR").put("clientVersion", "1.60.19").put("androidSdkVersion", 32).put("hl", "ru").put("gl", "RU"),
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            ),
-            Pair(
                 JSONObject().put("clientName", "IOS").put("clientVersion", "20.10.4").put("deviceModel", "iPhone16,2").put("hl", "ru").put("gl", "RU"),
                 "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+            ),
+            Pair(
+                JSONObject().put("clientName", "ANDROID_VR").put("clientVersion", "1.60.19").put("androidSdkVersion", 32).put("hl", "ru").put("gl", "RU"),
+                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
             ),
         )
         for ((clientObj, ua) in clients) {
@@ -780,7 +950,7 @@ internal class ExternalAudio(private val store: MusicStore) {
         return found
     }
 
-    private fun soundCloudClientId(forceRefresh: Boolean): String? {
+    private fun soundCloudClientId(forceRefresh: Boolean): String? = synchronized(scClientIdLock) {
         val now = System.currentTimeMillis()
         if (!forceRefresh) {
             scClientId?.takeIf { now - scClientIdAt < SC_ID_TTL_MS }?.let { return it }
@@ -788,7 +958,8 @@ internal class ExternalAudio(private val store: MusicStore) {
         val html = getText("https://soundcloud.com", mapOf("User-Agent" to WEB_UA)) ?: return null
         val scripts = Regex("""https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js""").findAll(html).map { it.value }.toList().asReversed()
         for (scriptUrl in scripts.take(12)) {
-            val js = getText(scriptUrl, mapOf("User-Agent" to WEB_UA), maxChars = 8 * 1024 * 1024) ?: continue
+            val js = getTextWithFinalUrl(scriptUrl, mapOf("User-Agent" to WEB_UA), maxChars = 8 * 1024 * 1024, httpClient = scJsClient).second
+                ?: continue
             val found = SC_CLIENT_ID_JSON_RE.find(js)?.groupValues?.getOrNull(1)
                 ?: SC_CLIENT_ID_QUERY_RE.find(js)?.groupValues?.getOrNull(1)
                 ?: continue
@@ -831,18 +1002,29 @@ internal class ExternalAudio(private val store: MusicStore) {
         getTextWithStatus(url, headers, maxChars).second
 
     private fun getTextWithStatus(url: String, headers: Map<String, String> = emptyMap(), maxChars: Int = 512 * 1024): Pair<Int, String?> {
-        if (!url.startsWith("https://")) return 0 to null
+        val (code, body, _) = getTextWithFinalUrl(url, headers, maxChars)
+        return code to body
+    }
+
+    private fun getTextWithFinalUrl(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        maxChars: Int = 512 * 1024,
+        httpClient: OkHttpClient = client,
+    ): Triple<Int, String?, String> {
+        if (!url.startsWith("https://")) return Triple(0, null, url)
         val builder = Request.Builder().url(url).get()
         headers.forEach { (k, v) -> builder.header(k, v) }
         return try {
-            client.newCall(builder.build()).execute().use { response ->
+            httpClient.newCall(builder.build()).execute().use { response ->
+                val finalUrl = response.request.url.toString()
                 val code = response.code
-                if (code !in 200..299) return code to null
+                if (code !in 200..299) return Triple(code, null, finalUrl)
                 val body = response.body?.string()?.takeIf { it.length <= maxChars }
-                code to body
+                Triple(code, body, finalUrl)
             }
         } catch (_: IOException) {
-            0 to null
+            Triple(0, null, url)
         }
     }
 
@@ -874,7 +1056,7 @@ internal class ExternalAudio(private val store: MusicStore) {
 
     companion object {
         private const val HIT_TTL_MS = 25 * 60_000L
-        private const val MISS_TTL_MS = 10 * 60_000L
+        private const val MISS_TTL_MS = 60_000L
         private const val SC_ID_TTL_MS = 24 * 60 * 60_000L
         private const val INVIDIOUS_TTL_MS = 6 * 60 * 60_000L
         private const val WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
