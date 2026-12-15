@@ -2,10 +2,12 @@ package music.tune.android
 
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -17,10 +19,12 @@ import java.util.Locale
 import java.util.concurrent.Callable
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
@@ -383,17 +387,30 @@ internal fun scoreExternalCandidate(track: Track, candidate: ExternalAudioCandid
 }
 
 internal class ExternalAudio(private val store: MusicStore) {
+    private class RaceCancelScope {
+        val cancelled = AtomicBoolean(false)
+        val calls = CopyOnWriteArrayList<Call>()
+
+        fun cancel() {
+            if (cancelled.compareAndSet(false, true)) {
+                calls.forEach { it.cancel() }
+                calls.clear()
+            }
+        }
+    }
+
     private val client = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(7, TimeUnit.SECONDS)
-        .writeTimeout(7, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
         .build()
     private val scJsClient = client.newBuilder()
-        .readTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .build()
-    private val resolvePool = Executors.newFixedThreadPool(8) { runnable ->
+    private val resolvePool = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "tune-ext-audio").apply { isDaemon = true }
     }
+    private val activeRaceScope = ThreadLocal<RaceCancelScope?>()
     private val scClientIdLock = Any()
 
     private val positiveCache = ConcurrentHashMap<String, ExternalAudioHit>()
@@ -454,18 +471,20 @@ internal class ExternalAudio(private val store: MusicStore) {
         val query = "${track.artists.firstOrNull()?.title.orEmpty()} ${track.title}".trim()
         if (query.isBlank()) return null
 
-        val hit = raceProviders(listOf(
-            { tryMp3Uk(track, query) },
-            { tryHitmotop(track, query) },
-            { tryLMusic(track, query) },
-            { tryMp3Pm(track, query) },
-            { tryJioSaavn(track, query) },
-            { trySoundCloud(track, query) },
-            { tryYouTubeMusic(track, query) },
-        )) ?: raceProviders(listOf(
-            { tryAudius(track, query) },
-            { tryInvidiousAuto(track, query) },
-        ))
+        var hit = raceProviders(tier1Providers(track, query, includeSoundCloud = true))
+            ?: raceProviders(listOf(
+                { tryAudius(track, query) },
+                { tryInvidiousAuto(track, query) },
+            ))
+        if (hit == null) {
+            val stripped = stripTrackParens(track.title)
+            if (stripped.isNotBlank() && stripped != track.title) {
+                val fallbackQuery = "${track.artists.firstOrNull()?.title.orEmpty()} $stripped".trim()
+                if (fallbackQuery.isNotBlank() && fallbackQuery != query) {
+                    hit = raceProviders(tier1Providers(track, fallbackQuery, includeSoundCloud = false))
+                }
+            }
+        }
 
         if (hit != null) {
             positiveCache[track.id] = hit
@@ -479,10 +498,31 @@ internal class ExternalAudio(private val store: MusicStore) {
         return hit
     }
 
+    private fun tier1Providers(track: Track, query: String, includeSoundCloud: Boolean): List<() -> ExternalAudioHit?> = buildList {
+        add { tryMp3Uk(track, query) }
+        add { tryHitmotop(track, query) }
+        add { tryLMusic(track, query) }
+        add { tryMp3Pm(track, query) }
+        add { tryJioSaavn(track, query) }
+        if (includeSoundCloud) add { trySoundCloud(track, query) }
+        add { tryYouTubeMusic(track, query) }
+    }
+
     private fun raceProviders(providers: List<() -> ExternalAudioHit?>): ExternalAudioHit? {
         if (providers.isEmpty()) return null
+        val scope = RaceCancelScope()
         val completion = ExecutorCompletionService<ExternalAudioHit?>(resolvePool)
-        val futures = providers.map { provider -> completion.submit(Callable { provider() }) }
+        val futures = providers.map { provider ->
+            completion.submit(Callable {
+                val prev = activeRaceScope.get()
+                activeRaceScope.set(scope)
+                try {
+                    if (scope.cancelled.get()) null else provider()
+                } finally {
+                    activeRaceScope.set(prev)
+                }
+            })
+        }
         try {
             repeat(futures.size) {
                 val future = completion.take()
@@ -494,17 +534,62 @@ internal class ExternalAudio(private val store: MusicStore) {
                     null
                 }
                 if (hit != null) {
+                    scope.cancel()
                     futures.forEach { it.cancel(true) }
                     return hit
                 }
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+            scope.cancel()
             futures.forEach { it.cancel(true) }
         } finally {
+            scope.cancel()
             futures.forEach { if (!it.isDone) it.cancel(true) }
         }
         return null
+    }
+
+    fun downloadDirectAudio(
+        url: String,
+        headers: Map<String, String>,
+        output: OutputStream,
+        maxFileSize: Long,
+        network: android.net.Network? = null,
+        progress: (Int) -> Unit = {},
+    ) {
+        if (!url.startsWith("https://")) throw MusicError("Неверный адрес файла")
+        val builder = Request.Builder().url(url).get()
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        val dlClient = client.newBuilder()
+            .readTimeout(40, TimeUnit.SECONDS)
+            .apply { if (network != null) socketFactory(network.socketFactory) }
+            .build()
+        try {
+            dlClient.newCall(builder.build()).execute().use { response ->
+                if (!response.isSuccessful) throw MusicError("Сервер не отдал аудиофайл")
+                val body = response.body ?: throw MusicError("Пустой аудиофайл")
+                val total = body.contentLength()
+                if (total > maxFileSize) throw MusicError("Аудиофайл слишком большой")
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    var read = 0L
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count == -1) break
+                        read += count
+                        if (read > maxFileSize) throw MusicError("Аудиофайл слишком большой")
+                        output.write(buffer, 0, count)
+                        progress(if (total > 0) (100 * read / total).toInt().coerceIn(0, 99) else 0)
+                    }
+                    if (total > 0 && total != read) throw MusicError("Скачивание прервалось")
+                }
+            }
+        } catch (error: MusicError) {
+            throw error
+        } catch (error: IOException) {
+            throw MusicError("Не удалось получить файл трека", cause = error)
+        }
     }
 
     fun downloadHlsAudio(m3u8Url: String, headers: Map<String, String>, output: OutputStream) {
@@ -548,7 +633,7 @@ internal class ExternalAudio(private val store: MusicStore) {
         val builder = Request.Builder().url(url).get().header("Range", "bytes=0-1")
         headers.forEach { (k, v) -> builder.header(k, v) }
         return try {
-            client.newCall(builder.build()).execute().use { response ->
+            executeCall(builder.build()).use { response ->
                 val code = response.code
                 if (code != 200 && code != 206) return StreamProbeResult(false, false)
                 val ct = response.header("Content-Type")?.lowercase(Locale.ROOT)?.substringBefore(';')?.trim().orEmpty()
@@ -998,6 +1083,23 @@ internal class ExternalAudio(private val store: MusicStore) {
         }
     }
 
+    private fun executeCall(request: Request, httpClient: OkHttpClient = client): Response {
+        val scope = activeRaceScope.get()
+        if (scope?.cancelled?.get() == true) throw IOException("Cancelled")
+        val call = httpClient.newCall(request)
+        scope?.calls?.add(call)
+        if (scope?.cancelled?.get() == true) {
+            scope.calls.remove(call)
+            call.cancel()
+            throw IOException("Cancelled")
+        }
+        return try {
+            call.execute()
+        } finally {
+            scope?.calls?.remove(call)
+        }
+    }
+
     private fun getText(url: String, headers: Map<String, String> = emptyMap(), maxChars: Int = 512 * 1024): String? =
         getTextWithStatus(url, headers, maxChars).second
 
@@ -1016,7 +1118,7 @@ internal class ExternalAudio(private val store: MusicStore) {
         val builder = Request.Builder().url(url).get()
         headers.forEach { (k, v) -> builder.header(k, v) }
         return try {
-            httpClient.newCall(builder.build()).execute().use { response ->
+            executeCall(builder.build(), httpClient).use { response ->
                 val finalUrl = response.request.url.toString()
                 val code = response.code
                 if (code !in 200..299) return Triple(code, null, finalUrl)
@@ -1042,7 +1144,7 @@ internal class ExternalAudio(private val store: MusicStore) {
         val builder = Request.Builder().url(url).post(reqBody)
         headers.forEach { (k, v) -> builder.header(k, v) }
         return try {
-            client.newCall(builder.build()).execute().use { response ->
+            executeCall(builder.build()).use { response ->
                 if (!response.isSuccessful) return null
                 val text = response.body?.string() ?: return null
                 optional { JSONObject(text) }

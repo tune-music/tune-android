@@ -35,6 +35,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
@@ -91,7 +92,9 @@ internal class MusicFiles(private val store: MusicStore) {
     private val forcedReplace = ConcurrentHashMap.newKeySet<String>()
     private val streamCache = ConcurrentHashMap<String, Pair<Long, Stream>>()
     private val resolvedLocal = ConcurrentHashMap<String, Boolean>()
-    private val knownTracks = ConcurrentHashMap<String, Track>()
+    private val knownTracks = Collections.synchronizedMap(object : LinkedHashMap<String, Track>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Track>?) = size > 4000
+    })
     @Volatile private var coverIndexUid: String? = null
     @Volatile private var coverFolder: File? = null
     private val savedCoverNames = ConcurrentHashMap.newKeySet<String>()
@@ -743,8 +746,9 @@ internal class MusicFiles(private val store: MusicStore) {
     fun isPlayingLocal(uid: String, trackId: String): Boolean = resolvedLocal["$uid:$trackId"] == true
 
     fun remember(tracks: Iterable<Track>) {
-        if (knownTracks.size > 2000) knownTracks.clear()
-        tracks.forEach { knownTracks[it.id] = it }
+        synchronized(knownTracks) {
+            tracks.forEach { knownTracks[it.id] = it }
+        }
     }
 
     fun resolve(uid: String, track: String, forceFile: Boolean): Uri = resolveAudio(uid, track, forceFile).uri
@@ -813,9 +817,9 @@ internal class MusicFiles(private val store: MusicStore) {
         } else {
             try {
                 originalSource(uid, track, quality)
-            } catch (error: MusicError) {
-                if (error.status != 401 && meta != null && store.externalFallbackEnabled && !store.offline &&
-                    !store.versions.isSyntheticTrackId(track)
+            } catch (error: IOException) {
+                if ((error as? MusicError)?.status != 401 && meta != null && store.externalFallbackEnabled &&
+                    !store.offline && !store.versions.isSyntheticTrackId(track)
                 ) {
                     return mark(resolveExternal(uid, meta, directory, forceFile), external = true)
                 }
@@ -853,7 +857,9 @@ internal class MusicFiles(private val store: MusicStore) {
             }
             progress(100)
         } else {
-            fetch(Stream(listOf(hit.url)), target, id, wifi, headers = hit.headers, progress = progress)
+            install(target, id) { out ->
+                store.externalAudio.downloadDirectAudio(hit.url, hit.headers, out, MAX_FILE_SIZE, wifi, progress)
+            }
         }
         store.externalAudio.rememberSource(track.id, hit.source)
         return hit.source
@@ -872,7 +878,9 @@ internal class MusicFiles(private val store: MusicStore) {
                 store.externalAudio.downloadHlsAudio(hit.url, hit.headers, output)
             }
         } else {
-            fetch(Stream(listOf(hit.url)), directory, cacheId, headers = hit.headers)
+            install(directory, cacheId) { output ->
+                store.externalAudio.downloadDirectAudio(hit.url, hit.headers, output, MAX_FILE_SIZE)
+            }
         }
         trim(directory, file)
         store.externalAudio.rememberSource(track.id, hit.source)

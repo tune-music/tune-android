@@ -26,20 +26,33 @@ internal data class FadeWindow(val start: Long, val end: Long, val incomingStart
 
 private fun Double.toMillis(): Long = (this * 1000.0).roundToLong()
 
-internal fun fadeWindow(current: Track, next: Track, duration: Long, setting: Int, mix: Boolean): FadeWindow? {
+internal fun fadeWindow(
+    current: Track,
+    next: Track,
+    duration: Long,
+    setting: Int,
+    mix: Boolean,
+    ignoreCurrentFade: Boolean = false,
+    ignoreNextFade: Boolean = false,
+): FadeWindow? {
     if (setting == 0 || listOf(current.mediaType, next.mediaType, current.album?.releaseType, next.album?.releaseType)
             .any { it in setOf("podcast", "audiobook", "podcast_episode", "audiobook_chapter") }) return null
     val currentLength = (duration.takeIf { it > 0 } ?: current.duration) / 1000.0
     if (currentLength < 30.0) return null
     val nextLength = next.duration / 1000.0
     if (nextLength > 0.0 && nextLength < 30.0) return null
+    val currentMismatch = duration > 0 && current.duration > 0 && abs(duration - current.duration) > 2_500L
+    val currentFade = if (ignoreCurrentFade || currentMismatch) null else current.fade
+    val currentMixFade = if (ignoreCurrentFade || currentMismatch) null else current.mixFade
+    val nextFade = if (ignoreNextFade) null else next.fade
+    val nextMixFade = if (ignoreNextFade) null else next.mixFade
 
     if (setting > 0) {
         val span = setting.coerceIn(1, 12).toDouble()
-        val outEnd = current.fade?.outStop?.takeIf {
+        val outEnd = currentFade?.outStop?.takeIf {
             it >= currentLength * 0.5 && it <= currentLength && currentLength - it <= 15.0
         } ?: currentLength
-        val rawInStart = (next.fade?.inStart ?: 0.0).coerceIn(0.0, 2.5)
+        val rawInStart = (nextFade?.inStart ?: 0.0).coerceIn(0.0, 2.5)
         val inStart = if (rawInStart < 0.08 || (nextLength > 0.0 && rawInStart >= nextLength * 0.15)) 0.0 else rawInStart
         val outStart = maxOf(0.0, outEnd - span)
         if (outEnd - outStart < 0.3 || outStart < currentLength * 0.5) return null
@@ -48,8 +61,8 @@ internal fun fadeWindow(current: Track, next: Track, duration: Long, setting: In
     }
 
     if (mix) {
-        val marked = current.mixFade ?: current.fade
-        val incoming = next.mixFade ?: next.fade
+        val marked = currentMixFade ?: currentFade
+        val incoming = nextMixFade ?: nextFade
         if (marked != null) {
             val outEnd = marked.outStop.coerceIn(0.0, currentLength)
             val outStart = marked.outStart.coerceIn(0.0, outEnd)
@@ -64,8 +77,8 @@ internal fun fadeWindow(current: Track, next: Track, duration: Long, setting: In
         }
     }
 
-    val marked = current.fade
-    val incoming = next.fade
+    val marked = currentFade
+    val incoming = nextFade
     val outEnd = if (marked != null && marked.outStop >= currentLength * 0.5) minOf(marked.outStop, currentLength) else currentLength
     val rawOut = if (marked != null) maxOf(0.0, outEnd - marked.outStart) else 4.0
     val baseOut = rawOut.coerceIn(0.4, 6.0)
@@ -97,11 +110,13 @@ internal class Crossfade(
     private val restoreGain: () -> Unit,
     private val warm: (MediaItem) -> Unit = {},
     private val sleepAtEnd: () -> Boolean = { false },
+    private val ignoreFade: (Track) -> Boolean = { false },
 ) : Player.Listener {
     private var running: Job? = null
     private var auxiliary: ExoPlayer? = null
     private var handingOff = false
     private var attempted: Pair<MediaItem, Int>? = null
+    private var scheduledDuration: Long = C.TIME_UNSET
     private var activeTarget: MediaItem? = null
     var mixing: Boolean = false
         private set
@@ -116,12 +131,23 @@ internal class Crossfade(
         val nextIndex = main.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET && it != main.currentMediaItemIndex } ?: return
         val to = main.getMediaItemAt(nextIndex)
         if (attempted == (from to nextIndex)) return
+        if ((main.duration <= 0L || main.duration == C.TIME_UNSET) && main.playbackState != Player.STATE_READY) return
         val current = QueueItems.track(from) ?: return
         val next = QueueItems.track(to) ?: return
         val context = QueueItems.context(from)
         val mix = context.kind == "radio" && context.item?.split(',')?.any { it.startsWith("mix-") } == true
-        val window = fadeWindow(current, next, main.duration, setting(), mix) ?: return
+        val actualDuration = main.duration
+        val window = fadeWindow(
+            current,
+            next,
+            actualDuration,
+            setting(),
+            mix,
+            ignoreCurrentFade = ignoreFade(current),
+            ignoreNextFade = ignoreFade(next),
+        ) ?: return
         if (main.currentPosition > window.end - 500) return
+        scheduledDuration = actualDuration
         running = scope.launch {
             val job = currentCoroutineContext()[Job]
             var reschedule = false
@@ -271,7 +297,10 @@ internal class Crossfade(
             nextIndex in 0 until main.mediaItemCount && main.getMediaItemAt(nextIndex) == to
 
     private fun cancel(reset: Boolean = true) {
-        if (reset) attempted = null
+        if (reset) {
+            attempted = null
+            scheduledDuration = C.TIME_UNSET
+        }
         val previous = running
         previous?.cancel()
         scope.launch {
@@ -291,8 +320,18 @@ internal class Crossfade(
 
     override fun onTimelineChanged(timeline: Timeline, reason: Int) {
         if (handingOff) return
-        if (reason != Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) return
-        cancel()
+        when (reason) {
+            Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED -> cancel()
+            Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE -> {
+                if (mixing) return
+                val liveDuration = main.duration
+                if (liveDuration > 0L && liveDuration != C.TIME_UNSET &&
+                    (running == null || scheduledDuration <= 0L || abs(liveDuration - scheduledDuration) > 1_000L)
+                ) {
+                    cancel()
+                }
+            }
+        }
     }
 
     override fun onEvents(player: Player, events: Player.Events) {
@@ -320,6 +359,15 @@ internal class Crossfade(
             if (main.isPlaying) schedule() else {
                 auxiliary?.pause()
                 cancel(reset = false)
+            }
+        } else if (events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) &&
+            main.isPlaying && main.playbackState == Player.STATE_READY
+        ) {
+            val liveDuration = main.duration
+            if (running == null || (liveDuration > 0L && liveDuration != C.TIME_UNSET &&
+                    (scheduledDuration <= 0L || abs(liveDuration - scheduledDuration) > 1_000L))
+            ) {
+                cancel()
             }
         }
     }

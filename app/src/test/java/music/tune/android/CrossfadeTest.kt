@@ -74,4 +74,25 @@ class CrossfadeTest {
         val bShortIn = b.copy(mixFade = FadePoints(2.0, 2.3, 195.0, 205.0))
         assertEquals(FadeWindow(185_000, 195_000, 2_000, 12_000), fadeWindow(a, bShortIn, 200_000, setting = -1, mix = true))
     }
+
+    @Test
+    fun ignoresStaleFadeMarkersWhenActualDurationDiffersOrExternalFlagIsSet() {
+        val original = Track(
+            id = "ext1",
+            title = "Short Original",
+            duration = 88_000,
+            fade = FadePoints(0.0, 1.0, 82.0, 86.5),
+            mixFade = FadePoints(0.0, 1.0, 80.0, 85.0),
+        )
+        val next = Track("next1", "Next", duration = 120_000, fade = FadePoints(0.2, 2.2, 115.0, 119.0))
+
+        assertEquals(FadeWindow(93_000, 98_000, 200, 5_200), fadeWindow(original, next, 98_000, setting = 5, mix = false))
+        assertEquals(FadeWindow(94_800, 98_000, 200, 2_200), fadeWindow(original, next, 98_000, setting = -1, mix = false))
+        assertEquals(FadeWindow(94_800, 98_000, 200, 2_200), fadeWindow(original, next, 98_000, setting = -1, mix = true))
+        assertEquals(FadeWindow(94_000, 98_000, 0, 4_000), fadeWindow(original, next.copy(fade = null), 98_000, setting = -1, mix = false))
+        assertEquals(
+            FadeWindow(84_000, 88_000, 0, 4_000),
+            fadeWindow(original, next, 88_000, setting = -1, mix = false, ignoreCurrentFade = true, ignoreNextFade = true),
+        )
+    }
 }

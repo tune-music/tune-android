@@ -454,12 +454,13 @@ internal class PlayerPanel(private val activity: MainActivity) {
         val sleepMinutes = sleep.stopAtMs?.let {
             ceil((it - System.currentTimeMillis()) / 60_000.0).toInt().coerceAtLeast(1)
         }
-        val sig = "$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}"
+        val externalSource = store.externalAudio.activeSources.value[track.id]
+        val sig = "${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:${externalSource?.name}:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}"
         if (sig == lastStatusSignature) return
         lastStatusSignature = sig
 
         statusRow.removeAllViews()
-        if (!hasUncensor && !soundActive && !sleep.active) return
+        if (!hasUncensor && externalSource == null && !soundActive && !sleep.active) return
 
         val accentBg = ColorUtils.setAlphaComponent(Palette.accent, 46)
         val dimBg = 0x1fffffff
@@ -511,7 +512,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
                 }
             }
         }
-        store.externalAudio.activeSources.value[track.id]?.let { source ->
+        externalSource?.let { source ->
             addPill(Symbol.LINK, source.shortName, active = true, label = "Источник: ${source.displayName}") {
                 activity.toast("Играет из ${source.displayName}")
             }
