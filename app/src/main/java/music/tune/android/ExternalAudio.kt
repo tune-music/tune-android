@@ -3,6 +3,7 @@ package music.tune.android
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import okhttp3.Call
+import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,13 +25,16 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
 import kotlin.math.ceil
 
 internal enum class ExternalAudioSource(val shortName: String, val displayName: String) {
+    VK("VK", "ВКонтакте"),
     MP3UK("MP3uk", "MP3uk"),
     HITMOTOP("Hitmotop", "Hitmotop"),
     LMUSIC("LMusic", "LMusic"),
@@ -73,9 +77,107 @@ internal data class SoundCloudTranscoding(
     val priority: Int,
 )
 
+internal data class ExternalAudioOption(
+    val candidate: ExternalAudioCandidate,
+    val score: Int,
+    val soundCloudTranscodings: List<SoundCloudTranscoding> = emptyList(),
+    val soundCloudAuth: String? = null,
+)
+
+internal data class HlsSegment(
+    val url: String,
+    val keyUrl: String? = null,
+    val iv: ByteArray? = null,
+    val sequence: Long = 0L,
+)
+
+internal data class VkSessionData(
+    val cookie: String,
+    val token: String,
+    val expiresSec: Long,
+    val userName: String,
+)
+
 private val HLS_MAP_URI_RE = Regex("""URI="([^"]+)"|URI=([^,\s]+)""")
+private val HLS_KEY_METHOD_RE = Regex("""METHOD=([A-Za-z0-9-]+)""", RegexOption.IGNORE_CASE)
+private val HLS_KEY_URI_RE = Regex("""URI="([^"]+)"""")
+private val HLS_KEY_IV_RE = Regex("""IV=0[xX]([0-9a-fA-F]+)""")
 private val SC_CLIENT_ID_JSON_RE = Regex("""client_id\s*:\s*"([a-zA-Z0-9]{32})"""")
 private val SC_CLIENT_ID_QUERY_RE = Regex("""client_id=([a-zA-Z0-9]{32})""")
+
+private fun parseHexIv(hex: String): ByteArray? {
+    val clean = hex.trim()
+    if (clean.isEmpty() || clean.length > 32) return null
+    val padded = clean.padStart(32, '0')
+    val out = ByteArray(16)
+    for (i in 0 until 16) {
+        val value = padded.substring(i * 2, i * 2 + 2).toIntOrNull(16) ?: return null
+        out[i] = value.toByte()
+    }
+    return out
+}
+
+internal fun hlsSequenceIv(sequence: Long): ByteArray {
+    val iv = ByteArray(16)
+    var v = sequence
+    for (i in 15 downTo 8) {
+        iv[i] = (v and 0xFFL).toByte()
+        v = v ushr 8
+    }
+    return iv
+}
+
+internal fun decryptAes128Cbc(data: ByteArray, key: ByteArray, iv: ByteArray): ByteArray {
+    val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+    cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
+    return cipher.doFinal(data)
+}
+
+internal fun isMpegTsPacketStream(data: ByteArray): Boolean =
+    data.size >= 188 && data[0] == 0x47.toByte() && (data.size < 376 || data[188] == 0x47.toByte())
+
+internal fun extractMpegTsAudio(data: ByteArray, audioPidBox: IntArray, output: OutputStream) {
+    var pos = 0
+    while (pos + 188 <= data.size) {
+        if (data[pos] != 0x47.toByte()) {
+            pos++
+            continue
+        }
+        val b1 = data[pos + 1].toInt() and 0xFF
+        val b2 = data[pos + 2].toInt() and 0xFF
+        val b3 = data[pos + 3].toInt() and 0xFF
+        val pusi = (b1 and 0x40) != 0
+        val pid = ((b1 and 0x1F) shl 8) or b2
+        val afc = (b3 and 0x30) ushr 4
+        if ((afc and 1) == 0) {
+            pos += 188
+            continue
+        }
+        var offset = pos + 4
+        if ((afc and 2) != 0) {
+            val adaptLen = data[offset].toInt() and 0xFF
+            offset += 1 + adaptLen
+        }
+        val packetEnd = pos + 188
+        pos += 188
+        if (offset >= packetEnd || pid == 0 || pid == 0x1FFF) continue
+        if (pusi && offset + 9 <= packetEnd &&
+            data[offset] == 0.toByte() && data[offset + 1] == 0.toByte() && data[offset + 2] == 1.toByte()
+        ) {
+            val streamId = data[offset + 3].toInt() and 0xFF
+            if (streamId in 0xC0..0xDF) {
+                audioPidBox[0] = pid
+                val pesHeaderLen = 9 + (data[offset + 8].toInt() and 0xFF)
+                val payloadStart = offset + pesHeaderLen
+                if (payloadStart < packetEnd) {
+                    output.write(data, payloadStart, packetEnd - payloadStart)
+                }
+            }
+        } else if (!pusi && audioPidBox[0] == pid) {
+            output.write(data, offset, packetEnd - offset)
+        }
+    }
+}
 
 internal fun resolveHttpsUrl(raw: String, baseUrl: String): String? {
     val trimmed = raw.trim()
@@ -92,28 +194,59 @@ internal fun resolveHttpsUrl(raw: String, baseUrl: String): String? {
     return resolved.takeIf { it.startsWith("https://") }
 }
 
-internal fun parseHlsStreamUrls(m3u8: String, baseUrl: String): List<String> {
+internal fun parseHlsSegments(m3u8: String, baseUrl: String): List<HlsSegment> {
     val lines = m3u8.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
-    if (lines.any { it.startsWith("#EXT-X-KEY") && "METHOD=NONE" !in it.uppercase(Locale.ROOT) }) {
-        return emptyList()
-    }
-    val urls = mutableListOf<String>()
+    val segments = mutableListOf<HlsSegment>()
     for (line in lines) {
         if (line.startsWith("#EXT-X-MAP")) {
             val match = HLS_MAP_URI_RE.find(line)
             val rawUri = match?.groupValues?.getOrNull(1)?.takeIf(String::isNotEmpty)
                 ?: match?.groupValues?.getOrNull(2)?.takeIf(String::isNotEmpty)
             if (rawUri != null) {
-                resolveHttpsUrl(rawUri, baseUrl)?.let(urls::add)
+                resolveHttpsUrl(rawUri, baseUrl)?.let { segments += HlsSegment(url = it) }
             }
             break
         }
     }
+    var seq = 0L
+    var currentKeyUrl: String? = null
+    var currentIv: ByteArray? = null
     for (line in lines) {
+        if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+            seq = line.substringAfter(':').trim().toLongOrNull() ?: seq
+            continue
+        }
+        if (line.startsWith("#EXT-X-KEY")) {
+            val method = HLS_KEY_METHOD_RE.find(line)?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT) ?: "NONE"
+            when (method) {
+                "NONE" -> {
+                    currentKeyUrl = null
+                    currentIv = null
+                }
+                "AES-128" -> {
+                    val rawKeyUri = HLS_KEY_URI_RE.find(line)?.groupValues?.getOrNull(1) ?: return emptyList()
+                    currentKeyUrl = resolveHttpsUrl(rawKeyUri, baseUrl) ?: return emptyList()
+                    val rawIv = HLS_KEY_IV_RE.find(line)?.groupValues?.getOrNull(1)
+                    currentIv = if (rawIv != null) (parseHexIv(rawIv) ?: return emptyList()) else null
+                }
+                else -> return emptyList()
+            }
+            continue
+        }
         if (line.startsWith('#')) continue
-        resolveHttpsUrl(line, baseUrl)?.let(urls::add)
+        val segUrl = resolveHttpsUrl(line, baseUrl) ?: continue
+        segments += HlsSegment(url = segUrl, keyUrl = currentKeyUrl, iv = currentIv, sequence = seq)
+        seq++
     }
-    return urls
+    return segments
+}
+
+internal fun parseHlsStreamUrls(m3u8: String, baseUrl: String): List<String> {
+    val lines = m3u8.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+    if (lines.any { it.startsWith("#EXT-X-KEY") && "METHOD=NONE" !in it.uppercase(Locale.ROOT) }) {
+        return emptyList()
+    }
+    return parseHlsSegments(m3u8, baseUrl).map { it.url }
 }
 
 internal fun selectSoundCloudTranscodings(item: JSONObject): List<SoundCloudTranscoding> {
@@ -393,6 +526,36 @@ internal fun scoreExternalCandidate(track: Track, candidate: ExternalAudioCandid
     return if (score >= 60) score else -1
 }
 
+internal fun scoreLooseCandidate(track: Track, candidate: ExternalAudioCandidate): Int {
+    val strict = scoreExternalCandidate(track, candidate)
+    if (strict >= 0) return strict
+
+    val baseTrackNorm = normalizeAudioText(stripTrackParens(track.title))
+        .ifBlank { normalizeAudioText(track.title) }
+    val candTitleNorm = normalizeAudioText(candidate.title)
+    val candArtistNorm = normalizeAudioText(candidate.artist)
+    if (baseTrackNorm.isBlank() || candTitleNorm.isBlank()) return -1
+
+    val titleTokens = baseTrackNorm.split(' ').filter { it.length >= 2 }
+        .ifEmpty { baseTrackNorm.split(' ').filter(String::isNotBlank) }
+    if (titleTokens.isEmpty()) return -1
+
+    val candAll = " $candTitleNorm $candArtistNorm "
+    val matchedTitle = titleTokens.count { " $it " in candAll }
+    if (matchedTitle == 0) return -1
+
+    var score = (matchedTitle * 30) / titleTokens.size
+    if (" $baseTrackNorm " in " $candTitleNorm ") score += 12
+    val artistMatch = track.artists.any { artist ->
+        val norm = normalizeAudioText(artist.title)
+        if (norm.isBlank()) return@any false
+        val tokens = norm.split(' ').filter { it.length > 1 }.ifEmpty { norm.split(' ').filter(String::isNotBlank) }
+        tokens.isNotEmpty() && (" $norm " in candAll || tokens.all { " $it " in candAll })
+    }
+    if (artistMatch) score += 15
+    return score.coerceIn(1, 58)
+}
+
 internal class ExternalAudio(private val store: MusicStore) {
     private class RaceCancelScope {
         val cancelled = AtomicBoolean(false)
@@ -419,11 +582,24 @@ internal class ExternalAudio(private val store: MusicStore) {
     }
     private val activeRaceScope = ThreadLocal<RaceCancelScope?>()
     private val scClientIdLock = Any()
+    private val vkLock = Any()
 
     private val positiveCache = ConcurrentHashMap<String, ExternalAudioHit>()
+    private val pinnedHits = ConcurrentHashMap<String, ExternalAudioHit>()
     private val negativeCache = ConcurrentHashMap<String, Long>()
     private val _activeSources = MutableStateFlow<Map<String, ExternalAudioSource>>(emptyMap())
     val activeSources = _activeSources.asStateFlow()
+
+    @Volatile private var vkCookie: String? = store.preferences.getString("vkCookie", null)
+    @Volatile private var vkToken: String? = store.preferences.getString("vkToken", null)
+    @Volatile private var vkExpiresSec: Long = store.preferences.getLong("vkExpires", 0L)
+    private val _vkAccount = MutableStateFlow(
+        if (!vkCookie.isNullOrBlank() || !vkToken.isNullOrBlank()) {
+            store.preferences.getString("vkUserName", null)?.takeIf(String::isNotBlank) ?: "Подключён"
+        } else null
+    )
+    val vkAccount = _vkAccount.asStateFlow()
+    val hasVkSession: Boolean get() = !vkCookie.isNullOrBlank() || !vkToken.isNullOrBlank()
 
     @Volatile private var scClientId: String? = store.preferences.getString("scClientId", null)
     @Volatile private var scClientIdAt: Long = store.preferences.getLong("scClientIdAt", 0L)
@@ -440,8 +616,42 @@ internal class ExternalAudio(private val store: MusicStore) {
 
     fun clearCache() {
         positiveCache.clear()
+        pinnedHits.clear()
         negativeCache.clear()
         clearActive()
+    }
+
+    fun saveVkSession(session: VkSessionData) {
+        synchronized(vkLock) {
+            vkCookie = session.cookie
+            vkToken = session.token
+            vkExpiresSec = session.expiresSec
+            val display = session.userName.ifBlank { "Подключён" }
+            store.preferences.edit()
+                .putString("vkCookie", session.cookie)
+                .putString("vkToken", session.token)
+                .putLong("vkExpires", session.expiresSec)
+                .putString("vkUserName", display)
+                .apply()
+            _vkAccount.value = display
+            negativeCache.clear()
+        }
+    }
+
+    fun clearVkSession() {
+        synchronized(vkLock) {
+            vkCookie = null
+            vkToken = null
+            vkExpiresSec = 0L
+            store.preferences.edit()
+                .remove("vkCookie")
+                .remove("vkToken")
+                .remove("vkExpires")
+                .remove("vkUserName")
+                .apply()
+            _vkAccount.value = null
+            clearCache()
+        }
     }
 
     fun setActive(trackId: String, source: ExternalAudioSource) {
@@ -464,6 +674,22 @@ internal class ExternalAudio(private val store: MusicStore) {
         return source
     }
 
+    fun pinHit(trackId: String, hit: ExternalAudioHit) {
+        pinnedHits[trackId] = hit
+        positiveCache[trackId] = hit
+        negativeCache.remove(trackId)
+        rememberSource(trackId, hit.source)
+    }
+
+    fun clearPinnedHit(trackId: String) {
+        pinnedHits.remove(trackId)
+        invalidateCache(trackId)
+    }
+
+    fun hasPinnedHit(trackId: String): Boolean = pinnedHits.containsKey(trackId)
+
+    fun activeHitUrl(trackId: String): String? = (pinnedHits[trackId] ?: positiveCache[trackId])?.url
+
     fun invalidateCache(trackId: String) {
         positiveCache.remove(trackId)
         negativeCache.remove(trackId)
@@ -472,6 +698,7 @@ internal class ExternalAudio(private val store: MusicStore) {
 
     fun resolve(track: Track, exclude: Set<ExternalAudioSource> = emptySet()): ExternalAudioHit? {
         val now = System.currentTimeMillis()
+        pinnedHits[track.id]?.takeIf { it.source !in exclude }?.let { return it }
         positiveCache[track.id]?.takeIf { now - it.fetchedAtMs < HIT_TTL_MS && it.source !in exclude }?.let { cached ->
             return cached
         }
@@ -550,6 +777,7 @@ internal class ExternalAudio(private val store: MusicStore) {
         val tier1 = tierProviders(
             exclude,
             listOfNotNull(
+                if (hasVkSession) ExternalAudioSource.VK to { tryVk(track, query) } else null,
                 ExternalAudioSource.MP3UK to { tryMp3Uk(track, query) },
                 ExternalAudioSource.HITMOTOP to { tryHitmotop(track, query) },
                 ExternalAudioSource.LMUSIC to { tryLMusic(track, query) },
@@ -569,6 +797,143 @@ internal class ExternalAudio(private val store: MusicStore) {
             ),
         )
         return raceProviders(tier2)
+    }
+
+    fun searchAllOptions(track: Track): List<ExternalAudioOption> {
+        val artistPrefix = track.artists.firstOrNull()?.title.orEmpty()
+        val rawQuery = "$artistPrefix ${track.title}".trim()
+        if (rawQuery.isBlank()) return emptyList()
+        val stripped = stripTrackParens(track.title)
+        val searchQuery = if (stripped.isNotBlank() && stripped != track.title) {
+            "$artistPrefix $stripped".trim()
+        } else rawQuery
+
+        val queries: List<() -> List<ExternalAudioOption>> = buildList {
+            if (hasVkSession) {
+                add {
+                    searchVkCandidates(rawQuery).ifEmpty {
+                        if (searchQuery != rawQuery) searchVkCandidates(searchQuery) else emptyList()
+                    }.mapNotNull { cand ->
+                        val s = scoreLooseCandidate(track, cand)
+                        if (s >= 0) ExternalAudioOption(cand, s) else null
+                    }
+                }
+            }
+            add {
+                searchMp3UkCandidates(rawQuery).mapNotNull { cand ->
+                    scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it) }
+                }
+            }
+            add {
+                searchHitmotopCandidates(rawQuery).mapNotNull { cand ->
+                    scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it) }
+                }
+            }
+            add {
+                searchLMusicCandidates(rawQuery).mapNotNull { cand ->
+                    scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it) }
+                }
+            }
+            add {
+                searchMp3PmCandidates(rawQuery).mapNotNull { cand ->
+                    scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it) }
+                }
+            }
+            add {
+                searchJioSaavnCandidates(rawQuery).mapNotNull { cand ->
+                    scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it) }
+                }
+            }
+            add {
+                searchSoundCloudItems(searchQuery).mapNotNull { (cand, trans, auth) ->
+                    scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it, trans, auth) }
+                }
+            }
+            add {
+                searchAudiusCandidates(rawQuery).mapNotNull { cand ->
+                    scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it) }
+                }
+            }
+            add {
+                searchYouTubeMusic(rawQuery, withSongsFilter = true)
+                    .ifEmpty { searchYouTubeMusic(rawQuery, withSongsFilter = false) }
+                    .mapNotNull { cand ->
+                        scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it) }
+                    }
+            }
+        }
+
+        val scope = RaceCancelScope()
+        val completion = ExecutorCompletionService<List<ExternalAudioOption>>(resolvePool)
+        val futures = queries.map { q ->
+            completion.submit(Callable {
+                val prev = activeRaceScope.get()
+                activeRaceScope.set(scope)
+                try {
+                    if (scope.cancelled.get()) emptyList() else q()
+                } finally {
+                    activeRaceScope.set(prev)
+                }
+            })
+        }
+        val deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        val all = mutableListOf<ExternalAudioOption>()
+        try {
+            repeat(futures.size) {
+                val remainMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()).coerceAtLeast(1L)
+                val future = completion.poll(remainMs, TimeUnit.MILLISECONDS) ?: return@repeat
+                val chunk = try {
+                    future.get()
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                all.addAll(chunk)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            scope.cancel()
+            futures.forEach { if (!it.isDone) it.cancel(true) }
+        }
+
+        val seen = HashSet<String>()
+        val perSource = HashMap<ExternalAudioSource, Int>()
+        return all
+            .sortedWith(
+                compareByDescending<ExternalAudioOption> { it.score }
+                    .thenBy {
+                        if (track.duration > 0 && it.candidate.durationMs > 0) abs(track.duration - it.candidate.durationMs)
+                        else Long.MAX_VALUE
+                    }
+            )
+            .filter { opt ->
+                val key = "${opt.candidate.source.name}:${opt.candidate.id}"
+                if (!seen.add(key)) return@filter false
+                val count = perSource[opt.candidate.source] ?: 0
+                if (count >= 8) return@filter false
+                perSource[opt.candidate.source] = count + 1
+                true
+            }
+            .take(50)
+    }
+
+    fun resolveOption(option: ExternalAudioOption): ExternalAudioHit? {
+        val cand = option.candidate
+        return when (cand.source) {
+            ExternalAudioSource.VK -> resolveVkHit(cand)
+            ExternalAudioSource.MP3UK,
+            ExternalAudioSource.HITMOTOP,
+            ExternalAudioSource.LMUSIC,
+            ExternalAudioSource.MP3PM,
+            ExternalAudioSource.AUDIUS -> probeCandidateHit(cand)
+            ExternalAudioSource.JIOSAAVN -> resolveJioSaavnHit(cand)
+            ExternalAudioSource.SOUNDCLOUD -> {
+                val clientId = soundCloudClientId(forceRefresh = false) ?: return null
+                resolveSoundCloudItem(cand, option.soundCloudTranscodings, option.soundCloudAuth, clientId)
+            }
+            ExternalAudioSource.YOUTUBE_MUSIC -> resolveYouTubePlayer(cand)
+            ExternalAudioSource.INVIDIOUS -> null
+        }
     }
 
     private fun tierProviders(
@@ -663,20 +1028,32 @@ internal class ExternalAudio(private val store: MusicStore) {
     fun downloadHlsAudio(m3u8Url: String, headers: Map<String, String>, output: OutputStream) {
         val playlist = getText(m3u8Url, headers, maxChars = 1024 * 1024)
             ?: throw MusicError("Не удалось загрузить поток")
-        val segments = parseHlsStreamUrls(playlist, m3u8Url)
+        val segments = parseHlsSegments(playlist, m3u8Url)
         if (segments.isEmpty()) throw MusicError("Пустой аудиопоток")
+        val keys = HashMap<String, ByteArray>()
+        for (seg in segments) {
+            val keyUrl = seg.keyUrl ?: continue
+            if (keyUrl in keys) continue
+            val keyBytes = getBytes(keyUrl, headers, maxBytes = 1024)
+                ?.takeIf { it.size == 16 }
+                ?: throw MusicError("Не удалось загрузить ключ потока")
+            keys[keyUrl] = keyBytes
+        }
+        val audioPidBox = intArrayOf(-1)
         for (batchStart in segments.indices step 6) {
             val batchEnd = minOf(batchStart + 6, segments.size)
             val futures = (batchStart until batchEnd).map { idx ->
-                val segmentUrl = segments[idx]
+                val seg = segments[idx]
                 resolvePool.submit(Callable {
-                    val builder = Request.Builder().url(segmentUrl).get()
+                    val builder = Request.Builder().url(seg.url).get()
                     headers.forEach { (k, v) -> builder.header(k, v) }
-                    client.newCall(builder.build()).execute().use { response ->
+                    val raw = client.newCall(builder.build()).execute().use { response ->
                         if (!response.isSuccessful) throw MusicError("Ошибка загрузки потока")
                         val body = response.body ?: throw MusicError("Пустой фрагмент потока")
                         body.bytes()
                     }
+                    val key = seg.keyUrl?.let(keys::get)
+                    if (key != null) decryptAes128Cbc(raw, key, seg.iv ?: hlsSequenceIv(seg.sequence)) else raw
                 })
             }
             try {
@@ -686,7 +1063,11 @@ internal class ExternalAudio(private val store: MusicStore) {
                     } catch (e: ExecutionException) {
                         throw (e.cause as? MusicError) ?: MusicError("Ошибка загрузки потока")
                     }
-                    output.write(bytes)
+                    if (isMpegTsPacketStream(bytes)) {
+                        extractMpegTsAudio(bytes, audioPidBox, output)
+                    } else {
+                        output.write(bytes)
+                    }
                 }
             } catch (t: Throwable) {
                 futures.forEach { it.cancel(true) }
@@ -723,80 +1104,178 @@ internal class ExternalAudio(private val store: MusicStore) {
         }
     }
 
+    private fun probeCandidateHit(candidate: ExternalAudioCandidate): ExternalAudioHit? {
+        val url = candidate.streamUrl ?: return null
+        val probe = probeStream(url, candidate.headers)
+        if (!probe.ok) return null
+        return ExternalAudioHit(
+            source = candidate.source,
+            url = url,
+            headers = candidate.headers,
+            title = candidate.title,
+            artist = candidate.artist,
+            durationMs = candidate.durationMs,
+            supportsRange = probe.supportsRange,
+        )
+    }
+
     private fun probeRankedCandidates(
         track: Track,
         candidates: List<ExternalAudioCandidate>,
-        headers: Map<String, String>,
-        source: ExternalAudioSource,
     ): ExternalAudioHit? {
         for (candidate in rankCandidates(track, candidates).take(2)) {
-            val url = candidate.streamUrl ?: continue
-            val probe = probeStream(url, headers)
-            if (probe.ok) {
-                return ExternalAudioHit(
-                    source = source,
-                    url = url,
-                    headers = headers,
-                    title = candidate.title,
-                    artist = candidate.artist,
-                    durationMs = candidate.durationMs,
-                    supportsRange = probe.supportsRange,
-                )
-            }
+            probeCandidateHit(candidate)?.let { return it }
         }
         return null
     }
 
-    private fun tryMp3Uk(track: Track, query: String): ExternalAudioHit? {
+    private fun vkAccessToken(forceRefresh: Boolean): String? = synchronized(vkLock) {
+        val nowSec = System.currentTimeMillis() / 1000L
+        if (!forceRefresh) {
+            vkToken?.takeIf { it.isNotBlank() && (vkExpiresSec == 0L || nowSec < vkExpiresSec - 300L) }?.let { return it }
+        }
+        val cookie = vkCookie?.takeIf { it.isNotBlank() } ?: return null
+        val session = exchangeVkWebToken(cookie) ?: return null
+        saveVkSession(session)
+        return session.token
+    }
+
+    private fun searchVkCandidates(query: String): List<ExternalAudioCandidate> {
+        var token = vkAccessToken(forceRefresh = false) ?: return emptyList()
+        var root = callVkMethod("audio.search", token, mapOf("q" to query, "count" to "25")) ?: return emptyList()
+        val errCode = root.optJSONObject("error")?.optInt("error_code", 0) ?: 0
+        if (errCode == 5) {
+            token = vkAccessToken(forceRefresh = true) ?: return emptyList()
+            root = callVkMethod("audio.search", token, mapOf("q" to query, "count" to "25")) ?: return emptyList()
+        }
+        val items = root.optJSONObject("response")?.optJSONArray("items")?.objects().orEmpty()
+        return items.mapNotNull { item ->
+            if (item.optInt("content_restricted", 0) > 0) return@mapNotNull null
+            val rawUrl = item.text("url")?.trim()?.takeIf { it.startsWith("https://") } ?: return@mapNotNull null
+            val title = item.text("title")?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            val artist = item.text("artist")?.trim().orEmpty()
+            val durationMs = item.optLong("duration", 0L).coerceAtLeast(0L) * 1000L
+            val ownerId = item.text("owner_id").orEmpty()
+            val audioId = item.text("id").orEmpty()
+            val id = if (ownerId.isNotEmpty() && audioId.isNotEmpty()) "${ownerId}_${audioId}" else rawUrl
+            ExternalAudioCandidate(
+                id = id,
+                title = title,
+                artist = artist,
+                durationMs = durationMs,
+                source = ExternalAudioSource.VK,
+                streamUrl = rawUrl,
+                headers = VK_HEADERS,
+                isHls = ".m3u8" in rawUrl.lowercase(Locale.ROOT),
+            )
+        }
+    }
+
+    private fun resolveVkHit(candidate: ExternalAudioCandidate): ExternalAudioHit? {
+        val url = candidate.streamUrl ?: return null
+        val headers = candidate.headers.ifEmpty { VK_HEADERS }
+        if (candidate.isHls) {
+            val m3u8 = getText(url, headers, maxChars = 1024 * 1024) ?: return null
+            val segments = parseHlsSegments(m3u8, url)
+            val first = segments.firstOrNull() ?: return null
+            first.keyUrl?.let { keyUrl ->
+                val key = getBytes(keyUrl, headers, maxBytes = 1024)
+                if (key == null || key.size != 16) return null
+            }
+            if (!probeStream(first.url, headers).ok) return null
+            return ExternalAudioHit(
+                source = ExternalAudioSource.VK,
+                url = url,
+                headers = headers,
+                title = candidate.title,
+                artist = candidate.artist,
+                durationMs = candidate.durationMs,
+                isHls = true,
+                supportsRange = true,
+            )
+        }
+        val probe = probeStream(url, headers)
+        if (!probe.ok) return null
+        return ExternalAudioHit(
+            source = ExternalAudioSource.VK,
+            url = url,
+            headers = headers,
+            title = candidate.title,
+            artist = candidate.artist,
+            durationMs = candidate.durationMs,
+            isHls = false,
+            supportsRange = probe.supportsRange,
+        )
+    }
+
+    private fun tryVk(track: Track, query: String): ExternalAudioHit? {
+        val candidates = searchVkCandidates(query)
+        for (candidate in rankCandidates(track, candidates).take(2)) {
+            resolveVkHit(candidate)?.let { return it }
+        }
+        return null
+    }
+
+    private fun searchMp3UkCandidates(query: String): List<ExternalAudioCandidate> {
         val (_, html, finalUrl) = getTextWithFinalUrl(
             "https://mp3uk.net/search?q=${encode(query)}",
             headers = mapOf("User-Agent" to WEB_UA, "Accept-Language" to "ru-RU,ru;q=0.9"),
             maxChars = 1024 * 1024,
         )
-        if (html == null) return null
-        val candidates = parseMp3UkHtml(html, finalUrl)
+        if (html == null) return emptyList()
         val headers = mapOf("User-Agent" to WEB_UA, "Referer" to finalUrl)
-        return probeRankedCandidates(track, candidates, headers, ExternalAudioSource.MP3UK)
+        return parseMp3UkHtml(html, finalUrl).map { it.copy(headers = headers) }
     }
 
-    private fun tryHitmotop(track: Track, query: String): ExternalAudioHit? {
+    private fun tryMp3Uk(track: Track, query: String): ExternalAudioHit? =
+        probeRankedCandidates(track, searchMp3UkCandidates(query))
+
+    private fun searchHitmotopCandidates(query: String): List<ExternalAudioCandidate> {
         val html = getText(
             "https://rus.hitmotop.com/search?q=${encode(query)}",
             headers = mapOf("User-Agent" to WEB_UA, "Accept-Language" to "ru-RU,ru;q=0.9"),
             maxChars = 1024 * 1024,
-        ) ?: return null
-        val candidates = parseHitmotopHtml(html)
+        ) ?: return emptyList()
         val headers = mapOf("User-Agent" to WEB_UA, "Referer" to "https://rus.hitmotop.com/")
-        return probeRankedCandidates(track, candidates, headers, ExternalAudioSource.HITMOTOP)
+        return parseHitmotopHtml(html).map { it.copy(headers = headers) }
     }
 
-    private fun tryLMusic(track: Track, query: String): ExternalAudioHit? {
+    private fun tryHitmotop(track: Track, query: String): ExternalAudioHit? =
+        probeRankedCandidates(track, searchHitmotopCandidates(query))
+
+    private fun searchLMusicCandidates(query: String): List<ExternalAudioCandidate> {
         val headers = mapOf("User-Agent" to WEB_UA, "Referer" to "https://lmusic.kz/")
         val html = getText(
             "https://lmusic.kz/search?q=${encode(query)}",
             headers = mapOf("User-Agent" to WEB_UA, "Accept-Language" to "ru-RU,ru;q=0.9"),
             maxChars = 1024 * 1024,
-        ) ?: return null
-        return probeRankedCandidates(track, parseLMusicHtml(html), headers, ExternalAudioSource.LMUSIC)
+        ) ?: return emptyList()
+        return parseLMusicHtml(html).map { it.copy(headers = headers) }
     }
 
-    private fun tryMp3Pm(track: Track, query: String): ExternalAudioHit? {
+    private fun tryLMusic(track: Track, query: String): ExternalAudioHit? =
+        probeRankedCandidates(track, searchLMusicCandidates(query))
+
+    private fun searchMp3PmCandidates(query: String): List<ExternalAudioCandidate> {
         val headers = mapOf("User-Agent" to WEB_UA, "Referer" to "https://mp3.pm/")
         val html = getText(
             "https://mp3.pm/s/f/${encode(query.lowercase(Locale.ROOT))}/",
             headers = mapOf("User-Agent" to WEB_UA, "Accept-Language" to "ru-RU,ru;q=0.9"),
             maxChars = 1024 * 1024,
-        ) ?: return null
-        return probeRankedCandidates(track, parseMp3PmHtml(html), headers, ExternalAudioSource.MP3PM)
+        ) ?: return emptyList()
+        return parseMp3PmHtml(html).map { it.copy(headers = headers) }
     }
 
-    private fun tryAudius(track: Track, query: String): ExternalAudioHit? {
+    private fun tryMp3Pm(track: Track, query: String): ExternalAudioHit? =
+        probeRankedCandidates(track, searchMp3PmCandidates(query))
+
+    private fun searchAudiusCandidates(query: String): List<ExternalAudioCandidate> {
         val headers = mapOf("User-Agent" to WEB_UA)
         val json = getJson(
             "https://api.audius.co/v1/tracks/search?query=${encode(query)}",
             headers = headers,
-        ) as? JSONObject ?: return null
-        val candidates = json.arr("data").objects().mapNotNull { item ->
+        ) as? JSONObject ?: return emptyList()
+        return json.arr("data").objects().mapNotNull { item ->
             val id = item.text("id")?.takeIf(String::isNotBlank) ?: return@mapNotNull null
             val title = item.text("title")?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
             val user = item.obj("user")
@@ -810,19 +1289,23 @@ internal class ExternalAudio(private val store: MusicStore) {
                 durationMs = durationMs,
                 source = ExternalAudioSource.AUDIUS,
                 streamUrl = "https://api.audius.co/v1/tracks/${encode(id)}/stream",
+                headers = headers,
             )
         }
-        return probeRankedCandidates(track, candidates, headers, ExternalAudioSource.AUDIUS)
     }
 
-    private fun tryJioSaavn(track: Track, query: String): ExternalAudioHit? {
+    private fun tryAudius(track: Track, query: String): ExternalAudioHit? =
+        probeRankedCandidates(track, searchAudiusCandidates(query))
+
+    private fun searchJioSaavnCandidates(query: String): List<ExternalAudioCandidate> {
         val json = getJson(
             "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encode(query)}&p=1&n=10",
             headers = mapOf("User-Agent" to WEB_UA),
-        ) as? JSONObject ?: return null
+        ) as? JSONObject ?: return emptyList()
         val results = json.arr("results").objects()
-        if (results.isEmpty()) return null
-        val candidates = results.mapNotNull { item ->
+        if (results.isEmpty()) return emptyList()
+        val headers = mapOf("User-Agent" to WEB_UA)
+        return results.mapNotNull { item ->
             val id = item.text("id") ?: return@mapNotNull null
             val title = item.text("title")?.let(::unescapeHtml)?.trim()
                 ?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
@@ -834,26 +1317,116 @@ internal class ExternalAudio(private val store: MusicStore) {
             val artist = primary.ifBlank { item.text("subtitle")?.let(::unescapeHtml).orEmpty() }
             val durationMs = (info.text("duration")?.toLongOrNull() ?: info.optLong("duration", 0L)).coerceAtLeast(0L) * 1000L
             val encrypted = info.text("encrypted_media_url") ?: return@mapNotNull null
-            ExternalAudioCandidate(id, title, artist, durationMs, ExternalAudioSource.JIOSAAVN, encrypted)
+            ExternalAudioCandidate(id, title, artist, durationMs, ExternalAudioSource.JIOSAAVN, encrypted, headers = headers)
         }
-        val headers = mapOf("User-Agent" to WEB_UA)
+    }
+
+    private fun resolveJioSaavnHit(candidate: ExternalAudioCandidate): ExternalAudioHit? {
+        val rawUrl = candidate.streamUrl?.let(::decryptJioSaavnUrl) ?: return null
+        val headers = candidate.headers.ifEmpty { mapOf("User-Agent" to WEB_UA) }
+        val variants = listOf(
+            rawUrl.replace("_96.mp4", "_320.mp4"),
+            rawUrl.replace("_96.mp4", "_160.mp4"),
+            rawUrl,
+        ).distinct()
+        for (url in variants) {
+            val probe = probeStream(url, headers)
+            if (probe.ok) {
+                return ExternalAudioHit(
+                    source = ExternalAudioSource.JIOSAAVN,
+                    url = url,
+                    headers = headers,
+                    title = candidate.title,
+                    artist = candidate.artist,
+                    durationMs = candidate.durationMs,
+                    supportsRange = probe.supportsRange,
+                )
+            }
+        }
+        return null
+    }
+
+    private fun tryJioSaavn(track: Track, query: String): ExternalAudioHit? {
+        val candidates = searchJioSaavnCandidates(query)
         for (candidate in rankCandidates(track, candidates).take(2)) {
-            val rawUrl = candidate.streamUrl?.let(::decryptJioSaavnUrl) ?: continue
-            val variants = listOf(
-                rawUrl.replace("_96.mp4", "_320.mp4"),
-                rawUrl.replace("_96.mp4", "_160.mp4"),
-                rawUrl,
-            ).distinct()
-            for (url in variants) {
-                val probe = probeStream(url, headers)
+            resolveJioSaavnHit(candidate)?.let { return it }
+        }
+        return null
+    }
+
+    private data class SoundCloudEntry(
+        val candidate: ExternalAudioCandidate,
+        val transcodings: List<SoundCloudTranscoding>,
+        val trackAuth: String?,
+    )
+
+    private fun searchSoundCloudItems(query: String): List<SoundCloudEntry> {
+        var clientId = soundCloudClientId(forceRefresh = false) ?: return emptyList()
+        val headers = mapOf("User-Agent" to WEB_UA)
+        var (status, search) = getJsonWithStatus(
+            "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=20",
+            headers,
+        )
+        if (status in setOf(401, 403)) {
+            clientId = soundCloudClientId(forceRefresh = true) ?: return emptyList()
+            val retry = getJsonWithStatus(
+                "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=20",
+                headers,
+            )
+            search = retry.second
+        }
+        val collection = (search as? JSONObject)?.arr("collection")?.objects().orEmpty()
+        return collection.mapNotNull { item ->
+            if (item.text("policy") == "SNIP") return@mapNotNull null
+            val id = item.text("id") ?: return@mapNotNull null
+            val title = item.text("title") ?: return@mapNotNull null
+            val artist = item.obj("user").text("username").orEmpty()
+            val durationMs = item.optLong("duration", 0L).coerceAtLeast(0L)
+            val transcodings = selectSoundCloudTranscodings(item)
+            val first = transcodings.firstOrNull() ?: return@mapNotNull null
+            val candidate = ExternalAudioCandidate(id, title, artist, durationMs, ExternalAudioSource.SOUNDCLOUD, first.url, isHls = first.isHls)
+            SoundCloudEntry(candidate, transcodings, item.text("track_authorization"))
+        }
+    }
+
+    private fun resolveSoundCloudItem(
+        candidate: ExternalAudioCandidate,
+        transcodings: List<SoundCloudTranscoding>,
+        trackAuth: String?,
+        clientId: String,
+    ): ExternalAudioHit? {
+        val headers = mapOf("User-Agent" to WEB_UA)
+        val authSuffix = trackAuth?.takeIf(String::isNotBlank)?.let { "&track_authorization=${encode(it)}" }.orEmpty()
+        for (transcoding in transcodings) {
+            val sep = if ('?' in transcoding.url) '&' else '?'
+            val resolved = getJson("${transcoding.url}${sep}client_id=$clientId$authSuffix", headers) as? JSONObject ?: continue
+            val streamUrl = resolved.text("url")?.takeIf { it.startsWith("https://") } ?: continue
+            if (transcoding.isHls) {
+                val m3u8 = getText(streamUrl, headers, maxChars = 1024 * 1024) ?: continue
+                val streamUrls = parseHlsStreamUrls(m3u8, streamUrl)
+                val probeUrl = streamUrls.firstOrNull() ?: continue
+                if (!probeStream(probeUrl, headers).ok) continue
+                return ExternalAudioHit(
+                    source = ExternalAudioSource.SOUNDCLOUD,
+                    url = streamUrl,
+                    headers = headers,
+                    title = candidate.title,
+                    artist = candidate.artist,
+                    durationMs = candidate.durationMs,
+                    isHls = true,
+                    supportsRange = true,
+                )
+            } else {
+                val probe = probeStream(streamUrl, headers)
                 if (probe.ok) {
                     return ExternalAudioHit(
-                        source = ExternalAudioSource.JIOSAAVN,
-                        url = url,
+                        source = ExternalAudioSource.SOUNDCLOUD,
+                        url = streamUrl,
                         headers = headers,
                         title = candidate.title,
                         artist = candidate.artist,
                         durationMs = candidate.durationMs,
+                        isHls = false,
                         supportsRange = probe.supportsRange,
                     )
                 }
@@ -861,13 +1434,6 @@ internal class ExternalAudio(private val store: MusicStore) {
         }
         return null
     }
-
-    private data class ScoredSoundCloudItem(
-        val candidate: ExternalAudioCandidate,
-        val transcodings: List<SoundCloudTranscoding>,
-        val trackAuth: String?,
-        val score: Int,
-    )
 
     private fun trySoundCloud(track: Track, query: String): ExternalAudioHit? {
         trySoundCloudQuery(track, query)?.let { return it }
@@ -882,74 +1448,18 @@ internal class ExternalAudio(private val store: MusicStore) {
     }
 
     private fun trySoundCloudQuery(track: Track, query: String): ExternalAudioHit? {
-        var clientId = soundCloudClientId(forceRefresh = false) ?: return null
-        val headers = mapOf("User-Agent" to WEB_UA)
-        var (status, search) = getJsonWithStatus(
-            "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=20",
-            headers,
-        )
-        if (status in setOf(401, 403)) {
-            clientId = soundCloudClientId(forceRefresh = true) ?: return null
-            val retry = getJsonWithStatus(
-                "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=20",
-                headers,
-            )
-            search = retry.second
-        }
-        val collection = (search as? JSONObject)?.arr("collection")?.objects().orEmpty()
-        if (collection.isEmpty()) return null
-        val scored = collection.mapNotNull { item ->
-            if (item.text("policy") == "SNIP") return@mapNotNull null
-            val id = item.text("id") ?: return@mapNotNull null
-            val title = item.text("title") ?: return@mapNotNull null
-            val artist = item.obj("user").text("username").orEmpty()
-            val durationMs = item.optLong("duration", 0L).coerceAtLeast(0L)
+        val entries = searchSoundCloudItems(query)
+        if (entries.isEmpty()) return null
+        val clientId = soundCloudClientId(forceRefresh = false) ?: return null
+        val scored = entries.mapNotNull { entry ->
+            val durationMs = entry.candidate.durationMs
             if (track.duration > 60_000L && durationMs in 1L..39_999L) return@mapNotNull null
-            val transcodings = selectSoundCloudTranscodings(item)
-            val first = transcodings.firstOrNull() ?: return@mapNotNull null
-            val candidate = ExternalAudioCandidate(id, title, artist, durationMs, ExternalAudioSource.SOUNDCLOUD, first.url, isHls = first.isHls)
-            val score = scoreExternalCandidate(track, candidate)
-            if (score < 0) null else ScoredSoundCloudItem(candidate, transcodings, item.text("track_authorization"), score)
-        }.sortedByDescending { it.score }
+            val score = scoreExternalCandidate(track, entry.candidate)
+            if (score < 0) null else entry to score
+        }.sortedByDescending { it.second }
 
-        for (entry in scored.take(3)) {
-            val candidate = entry.candidate
-            val authSuffix = entry.trackAuth?.takeIf(String::isNotBlank)?.let { "&track_authorization=${encode(it)}" }.orEmpty()
-            for (transcoding in entry.transcodings) {
-                val sep = if ('?' in transcoding.url) '&' else '?'
-                val resolved = getJson("${transcoding.url}${sep}client_id=$clientId$authSuffix", headers) as? JSONObject ?: continue
-                val streamUrl = resolved.text("url")?.takeIf { it.startsWith("https://") } ?: continue
-                if (transcoding.isHls) {
-                    val m3u8 = getText(streamUrl, headers, maxChars = 1024 * 1024) ?: continue
-                    val streamUrls = parseHlsStreamUrls(m3u8, streamUrl)
-                    val probeUrl = streamUrls.firstOrNull() ?: continue
-                    if (!probeStream(probeUrl, headers).ok) continue
-                    return ExternalAudioHit(
-                        source = ExternalAudioSource.SOUNDCLOUD,
-                        url = streamUrl,
-                        headers = headers,
-                        title = candidate.title,
-                        artist = candidate.artist,
-                        durationMs = candidate.durationMs,
-                        isHls = true,
-                        supportsRange = true,
-                    )
-                } else {
-                    val probe = probeStream(streamUrl, headers)
-                    if (probe.ok) {
-                        return ExternalAudioHit(
-                            source = ExternalAudioSource.SOUNDCLOUD,
-                            url = streamUrl,
-                            headers = headers,
-                            title = candidate.title,
-                            artist = candidate.artist,
-                            durationMs = candidate.durationMs,
-                            isHls = false,
-                            supportsRange = probe.supportsRange,
-                        )
-                    }
-                }
-            }
+        for ((entry, _) in scored.take(3)) {
+            resolveSoundCloudItem(entry.candidate, entry.transcodings, entry.trackAuth, clientId)?.let { return it }
         }
         return null
     }
@@ -1174,6 +1684,44 @@ internal class ExternalAudio(private val store: MusicStore) {
         }
     }
 
+    private fun getBytes(url: String, headers: Map<String, String> = emptyMap(), maxBytes: Int = 64 * 1024): ByteArray? {
+        if (!url.startsWith("https://")) return null
+        val builder = Request.Builder().url(url).get()
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        return try {
+            executeCall(builder.build()).use { response ->
+                if (!response.isSuccessful) return null
+                val bytes = response.body?.bytes() ?: return null
+                if (bytes.size > maxBytes) null else bytes
+            }
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    private fun callVkMethod(method: String, token: String, params: Map<String, String>): JSONObject? {
+        val form = FormBody.Builder()
+            .add("access_token", token)
+            .add("v", VK_API_VERSION)
+            .add("client_id", VK_APP_ID)
+            .add("lang", "ru")
+        params.forEach { (k, v) -> form.add(k, v) }
+        val request = Request.Builder()
+            .url("https://web.api.vk.ru/method/$method?v=$VK_API_VERSION&client_id=$VK_APP_ID")
+            .post(form.build())
+            .apply { VK_HEADERS.forEach { (k, v) -> header(k, v) } }
+            .build()
+        return try {
+            executeCall(request).use { response ->
+                if (!response.isSuccessful) return null
+                val text = response.body?.string() ?: return null
+                optional { JSONObject(text) }
+            }
+        } catch (_: IOException) {
+            null
+        }
+    }
+
     private fun getText(url: String, headers: Map<String, String> = emptyMap(), maxChars: Int = 512 * 1024): String? =
         getTextWithStatus(url, headers, maxChars).second
 
@@ -1235,7 +1783,66 @@ internal class ExternalAudio(private val store: MusicStore) {
         private const val MISS_TTL_MS = 60_000L
         private const val SC_ID_TTL_MS = 24 * 60 * 60_000L
         private const val INVIDIOUS_TTL_MS = 6 * 60 * 60_000L
+        private const val VK_APP_ID = "6287487"
+        private const val VK_API_VERSION = "5.289"
         private const val WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+        private val VK_HEADERS = mapOf("User-Agent" to WEB_UA, "Origin" to "https://vk.ru", "Referer" to "https://vk.ru/")
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val vkClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .build()
+
+        fun exchangeVkWebToken(cookie: String): VkSessionData? {
+            if (cookie.isBlank()) return null
+            val form = FormBody.Builder()
+                .add("version", "1")
+                .add("app_id", VK_APP_ID)
+                .build()
+            val req = Request.Builder()
+                .url("https://login.vk.ru/?act=web_token")
+                .post(form)
+                .header("Cookie", cookie)
+                .header("Origin", "https://vk.ru")
+                .header("Referer", "https://vk.ru/")
+                .header("User-Agent", WEB_UA)
+                .build()
+            val data = try {
+                vkClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return null
+                    val text = resp.body?.string() ?: return null
+                    optional { JSONObject(text) }?.optJSONObject("data")
+                }
+            } catch (_: IOException) {
+                null
+            } ?: return null
+            val token = data.text("access_token")?.takeIf(String::isNotBlank) ?: return null
+            val expiresSec = data.optLong("expires", 0L)
+            var userName = ""
+            val userForm = FormBody.Builder()
+                .add("access_token", token)
+                .add("v", VK_API_VERSION)
+                .add("client_id", VK_APP_ID)
+                .add("lang", "ru")
+                .build()
+            val userReq = Request.Builder()
+                .url("https://web.api.vk.ru/method/users.get?v=$VK_API_VERSION&client_id=$VK_APP_ID")
+                .post(userForm)
+                .apply { VK_HEADERS.forEach { (k, v) -> header(k, v) } }
+                .build()
+            try {
+                vkClient.newCall(userReq).execute().use { resp ->
+                    val json = optional { JSONObject(resp.body?.string().orEmpty()) }
+                    val userObj = json?.optJSONArray("response")?.optJSONObject(0)
+                    if (userObj != null) {
+                        val first = userObj.text("first_name").orEmpty().trim()
+                        val last = userObj.text("last_name").orEmpty().trim()
+                        userName = listOf(first, last).filter(String::isNotEmpty).joinToString(" ")
+                    }
+                }
+            } catch (_: IOException) {
+            }
+            return VkSessionData(cookie = cookie, token = token, expiresSec = expiresSec, userName = userName)
+        }
     }
 }

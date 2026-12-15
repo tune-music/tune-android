@@ -514,7 +514,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         }
         externalSource?.let { source ->
             addPill(Symbol.LINK, source.shortName, active = true, label = "Источник: ${source.displayName}") {
-                activity.toast("Играет из ${source.displayName}")
+                activity.showExternalVariants(track)
             }
         }
         if (soundActive) {

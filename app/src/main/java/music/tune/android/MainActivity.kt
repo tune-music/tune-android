@@ -307,6 +307,17 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }
     }
+    private val vkLogin = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        val cookie = data.getStringExtra(LoginActivity.VK_COOKIE) ?: return@registerForActivityResult
+        val token = data.getStringExtra(LoginActivity.VK_TOKEN) ?: return@registerForActivityResult
+        val expires = data.getLongExtra(LoginActivity.VK_EXPIRES, 0L)
+        val userName = data.getStringExtra(LoginActivity.VK_USER_NAME).orEmpty()
+        store.externalAudio.saveVkSession(VkSessionData(cookie, token, expires, userName))
+        toast("ВКонтакте подключён")
+        if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
+    }
     private val importAudio = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val track = documentTrack
         documentTrack = null
@@ -4666,6 +4677,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 store.files.hasReplacement(track))) {
             item("Версия трека", Symbol.WAVE) { chooseVersion(track) }
         }
+        if (store.externalFallbackEnabled && !store.offline && !store.versions.isSyntheticTrackId(track.id)) {
+            item("Варианты из других сервисов", Symbol.LINK) { showExternalVariants(track) }
+        }
         item("Добавить в плейлист", Symbol.PLAYLIST_ADD) { pickPlaylist(listOf(track)) }
         if (track.uploaded) item("Редактировать трек", Symbol.EDIT) { editUploadedTrack(track) }
         item("Подменить трек", Symbol.EDIT) { openReplacement(ReplacementTarget("track", track.id, track.title, track)) }
@@ -4770,9 +4784,159 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    internal fun reloadVersion(trackId: String) {
-        val args = Bundle().apply { putString("track", trackId) }
+    internal fun reloadVersion(trackId: String, resetPosition: Boolean = false) {
+        val args = Bundle().apply {
+            putString("track", trackId)
+            putBoolean("reset", resetPosition)
+        }
         controller?.sendCustomCommand(androidx.media3.session.SessionCommand(QueueItems.RELOAD_VERSION, Bundle.EMPTY), args)
+    }
+
+    internal fun showExternalVariants(track: Track) {
+        val dark = playerPanel != null
+        val style = if (dark) TuneUi(this) else ui
+        val body = style.column()
+        lateinit var dialog: android.app.Dialog
+        var closed = false
+
+        val header = style.row().apply {
+            setPadding(style.dp(20), style.dp(18), style.dp(16), style.dp(12))
+            addView(style.column().apply {
+                addView(style.line("Варианты трека", 19, style.palette.text, bold = true))
+                val subtitle = listOf(track.artistText, track.title).filter(String::isNotBlank).joinToString(" — ")
+                if (subtitle.isNotBlank()) {
+                    addView(style.line(subtitle, 13, style.palette.muted).apply {
+                        setPadding(0, style.dp(2), 0, 0)
+                    })
+                }
+            }, style.weight())
+            addView(style.line("Закрыть", 15, style.palette.accentText, bold = true).apply {
+                gravity = Gravity.CENTER
+                minHeight = style.dp(40)
+                setPadding(style.dp(12), style.dp(8), style.dp(12), style.dp(8))
+                background = style.touch(radius = 12)
+                isFocusable = true
+                setOnClickListener { dialog.dismiss() }
+            })
+        }
+        body.addView(header, style.full())
+        body.addView(style.divider(), style.full(1))
+
+        val listContainer = style.column()
+        val scroller = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(listContainer, FrameLayout.LayoutParams(-1, -2))
+        }
+        val usable = android.graphics.Rect().also(window.decorView::getWindowVisibleDisplayFrame)
+        val maxHeight = (usable.height() * 62) / 100
+        body.addView(scroller, LinearLayout.LayoutParams(-1, maxHeight))
+
+        val loadingRow = style.row().apply {
+            gravity = Gravity.CENTER
+            setPadding(style.dp(20), style.dp(28), style.dp(20), style.dp(28))
+            addView(android.widget.ProgressBar(this@MainActivity).apply {
+                isIndeterminate = true
+            }, LinearLayout.LayoutParams(style.dp(24), style.dp(24)))
+            addView(style.text("Ищем варианты…", 15, style.palette.muted).apply {
+                setPadding(style.dp(12), 0, 0, 0)
+            })
+        }
+        listContainer.addView(loadingRow, style.full())
+
+        dialog = bottomSheet(body, dark = dark, scrollContent = false).apply {
+            setOnDismissListener { closed = true }
+        }
+        dialog.show()
+        dialog.window?.setLayout(-1, -2)
+
+        lifecycleScope.launch {
+            val options = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                store.externalAudio.searchAllOptions(track)
+            }
+            if (closed || !dialog.isShowing) return@launch
+            listContainer.removeAllViews()
+
+            val activeUrl = store.externalAudio.activeHitUrl(track.id)
+            val activeSource = store.externalAudio.activeSources.value[track.id]
+            val isPinned = store.externalAudio.hasPinnedHit(track.id)
+
+            if (isPinned) {
+                listContainer.addView(style.row().apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = style.dp(50)
+                    setPadding(style.dp(20), style.dp(8), style.dp(20), style.dp(8))
+                    background = style.touch()
+                    isFocusable = true
+                    addView(style.line("Автовыбор", 15, style.palette.accentText, bold = true), style.weight())
+                    setOnClickListener {
+                        dialog.dismiss()
+                        userId?.let { store.files.clearExternalCache(it, track.id) }
+                        store.externalAudio.clearPinnedHit(track.id)
+                        if (currentTrack()?.id == track.id) reloadVersion(track.id, resetPosition = true)
+                    }
+                }, style.full())
+                listContainer.addView(style.divider(), style.full(1).apply { marginStart = style.dp(20) })
+            }
+
+            if (options.isEmpty()) {
+                listContainer.addView(style.text("Варианты не найдены", 15, style.palette.muted).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(style.dp(20), style.dp(30), style.dp(20), style.dp(34))
+                }, style.full())
+                return@launch
+            }
+
+            val badgeBg = androidx.core.graphics.ColorUtils.setAlphaComponent(style.palette.accent, 38)
+            options.forEachIndexed { idx, option ->
+                if (idx > 0) {
+                    listContainer.addView(style.divider(), style.full(1).apply { marginStart = style.dp(20) })
+                }
+                val cand = option.candidate
+                val isSelected = if (activeUrl != null) cand.streamUrl == activeUrl else cand.source == activeSource && idx == 0
+                listContainer.addView(style.row().apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = style.dp(56)
+                    setPadding(style.dp(20), style.dp(8), style.dp(16), style.dp(8))
+                    background = style.touch()
+                    isFocusable = true
+                    addView(style.column().apply {
+                        addView(style.line(cand.title, 15, if (isSelected) style.palette.accentText else style.palette.text, bold = true))
+                        val dur = if (cand.durationMs > 0) " · ${timeLabel(cand.durationMs)}" else ""
+                        val sub = (cand.artist.ifBlank { cand.source.displayName }) + dur
+                        addView(style.line(sub, 13, style.palette.muted).apply { setPadding(0, style.dp(2), 0, 0) })
+                    }, style.weight())
+                    addView(style.line(cand.source.shortName, 11, style.palette.accentText, bold = true).apply {
+                        background = style.shape(badgeBg, 8)
+                        setPadding(style.dp(8), style.dp(3), style.dp(8), style.dp(3))
+                    }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = style.dp(8) })
+                    if (isSelected) {
+                        addView(IconView(this@MainActivity, Symbol.CHECK, style.palette.accentText).apply { iconSize = 17 },
+                            LinearLayout.LayoutParams(style.dp(22), style.dp(22)).apply { marginStart = style.dp(8) })
+                    }
+                    setOnClickListener {
+                        dialog.dismiss()
+                        lifecycleScope.launch {
+                            toast("Загружаем: ${cand.source.displayName}…")
+                            val hit = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                store.externalAudio.resolveOption(option)
+                            }
+                            if (hit == null) {
+                                toast("Этот вариант недоступен")
+                                return@launch
+                            }
+                            userId?.let { store.files.clearExternalCache(it, track.id) }
+                            store.externalAudio.pinHit(track.id, hit)
+                            if (currentTrack()?.id == track.id) {
+                                reloadVersion(track.id, resetPosition = true)
+                            } else {
+                                playTracks(listOf(track), 0, PlayContext(name = track.title))
+                            }
+                        }
+                    }
+                }, style.full())
+            }
+        }
     }
 
     private fun setAlternateEnabled(enabled: Boolean) {
@@ -5095,11 +5259,22 @@ class MainActivity : ComponentActivity(), Player.Listener {
             })
             add(settingsGroupView(
                 "Другие сервисы",
-                "Недоступные в Яндекс Музыке треки автоматически ищутся в открытых музыкальных каталогах и SoundCloud по исполнителю, названию и длительности. Функция экспериментальная: срабатывает не для всех треков, иногда может найтись другая версия."
+                "Недоступные в Яндекс Музыке треки автоматически ищутся во ВКонтакте, открытых музыкальных каталогах и SoundCloud по исполнителю, названию и длительности. Функция экспериментальная: срабатывает не для всех треков, иногда может найтись другая версия."
             ) {
                 toggle("Искать недоступные треки", store.externalFallbackEnabled) {
                     store.externalFallbackEnabled = it
                     settings(loadAi = false, force = true)
+                }
+                val vkName = store.externalAudio.vkAccount.value
+                line("ВКонтакте", vkName ?: "Подключить", chevron = vkName == null, color = if (vkName != null) ui.palette.accentText else ui.palette.text) {
+                    if (vkName == null) {
+                        vkLogin.launch(Intent(this@MainActivity, LoginActivity::class.java).putExtra(LoginActivity.VK_LOGIN, true))
+                    } else {
+                        confirm("Отключить ВКонтакте?", "Выйти", "Поиск и воспроизведение треков из ВКонтакте будут отключены.") {
+                            store.externalAudio.clearVkSession()
+                            settings(loadAi = false, force = true)
+                        }
+                    }
                 }
             })
             add(settingsGroupView("Оформление") {
