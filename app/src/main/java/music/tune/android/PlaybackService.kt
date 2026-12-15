@@ -187,7 +187,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             },
             sleepAtEnd = { sleepAtEnd },
             ignoreFade = { track ->
-                track.id in store.externalAudio.activeSources.value || store.files.hasReplacement(track)
+                track.id in store.externalAudio.activeSources.value || store.files.hasReplacement(track) || store.files.hasPinnedExternal(track)
             })
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
             .setAction(MainActivity.OPEN_PLAYER).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),

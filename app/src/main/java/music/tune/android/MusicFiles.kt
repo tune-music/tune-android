@@ -113,6 +113,7 @@ internal class MusicFiles(private val store: MusicStore) {
 
     private fun key(id: String, variant: String = "") = digest("$id:$variant")
     private fun local(uid: String, id: String) = existing(directory(uid), key(id, "local"))
+    private fun pinnedExternal(uid: String, id: String) = existing(directory(uid), key(id, "extpin"))
     private fun downloaded(uid: String, id: String) = existing(directory(uid), key(id))
 
     private fun artwork(uid: String, cover: String) = File(accountFolder(uid), "covers/${digest(cover)}.jpg")
@@ -220,6 +221,15 @@ internal class MusicFiles(private val store: MusicStore) {
             return EXTENSIONS.any { "$prefix.$it" in audioFileNames }
         }
         return local(uid, track.id) != null
+    }
+
+    fun hasPinnedExternal(track: Track): Boolean {
+        val uid = store.profile.value?.uid ?: return false
+        if (fileIndexUid == uid && fileIndexReady) {
+            val prefix = key(track.id, "extpin")
+            return EXTENSIONS.any { "$prefix.$it" in audioFileNames }
+        }
+        return pinnedExternal(uid, track.id) != null
     }
     fun selectedVersion(uid: String, id: String) = store.preferences.getString("edition:${digest("$uid:$id")}", "auto") ?: "auto"
 
@@ -522,15 +532,22 @@ internal class MusicFiles(private val store: MusicStore) {
                         val target = directory(uid)
                         val id = key(track.id)
                         val replacement = local(uid, track.id)
-                        val alternatives = if (replacement == null) alternateSources(uid, track.id) else emptyList()
+                        val pinned = if (replacement == null) pinnedExternal(uid, track.id) else null
+                        val alternatives = if (replacement == null && pinned == null) alternateSources(uid, track.id) else emptyList()
                         val edition = when {
                             replacement != null -> AudioEdition.LOCAL
+                            pinned != null -> AudioEdition.ORIGINAL
                             alternatives.isNotEmpty() -> AudioEdition.ALTERNATE
                             else -> AudioEdition.ORIGINAL
                         }
                         var externalSource: ExternalAudioSource? = null
                         if (replacement != null) {
                             install(target, id) { out -> replacement.inputStream().use { it.copyTo(out) } }
+                        } else if (pinned != null) {
+                            install(target, id) { out -> pinned.inputStream().use { it.copyTo(out) } }
+                            externalSource = store.externalAudio.pinnedSource(track.id)
+                                ?: store.externalAudio.savedSource(track.id)
+                                ?: ExternalAudioSource.LMUSIC
                         } else if (alternatives.isNotEmpty()) {
                             fetch(Stream(alternatives), target, id, connection.wifi) { percent ->
                                 context.ensureActive()
@@ -732,7 +749,8 @@ internal class MusicFiles(private val store: MusicStore) {
     suspend fun export(track: Track, target: Uri) {
         val uid = store.requireUser().uid
         withContext(Dispatchers.IO) {
-            val file = local(uid, track.id) ?: downloaded(uid, track.id) ?: throw MusicError("Сначала скачайте трек")
+            val file = local(uid, track.id) ?: pinnedExternal(uid, track.id) ?: downloaded(uid, track.id)
+                ?: throw MusicError("Сначала скачайте трек")
             val out = context.contentResolver.openOutputStream(target, "wt") ?: throw MusicError("Не удалось открыть файл")
             out.use { output -> file.inputStream().use { it.copyTo(output) } }
         }
@@ -740,7 +758,7 @@ internal class MusicFiles(private val store: MusicStore) {
 
     fun extension(track: Track): String? {
         val uid = store.profile.value?.uid ?: return null
-        return (local(uid, track.id) ?: downloaded(uid, track.id))?.extension
+        return (local(uid, track.id) ?: pinnedExternal(uid, track.id) ?: downloaded(uid, track.id))?.extension
     }
 
     fun isPlayingLocal(uid: String, trackId: String): Boolean = resolvedLocal["$uid:$trackId"] == true
@@ -749,6 +767,36 @@ internal class MusicFiles(private val store: MusicStore) {
         synchronized(knownTracks) {
             tracks.forEach { knownTracks[it.id] = it }
         }
+    }
+
+    fun savePinnedExternal(uid: String, track: Track, hit: ExternalAudioHit): File {
+        val target = directory(uid)
+        val id = key(track.id, "extpin")
+        val saved = if (hit.isHls) {
+            install(target, id) { output ->
+                store.externalAudio.downloadHlsAudio(hit.url, hit.headers, output)
+            }
+        } else {
+            install(target, id) { output ->
+                store.externalAudio.downloadDirectAudio(hit.url, hit.headers, output, MAX_FILE_SIZE)
+            }
+        }
+        clearExternalCache(uid, track.id)
+        resolvedLocal.remove("$uid:${track.id}")
+        _revision.value++
+        return saved
+    }
+
+    fun clearPinnedExternal(uid: String, trackId: String) {
+        pinnedExternal(uid, trackId)?.let { file ->
+            if (file.delete() && fileIndexUid == uid && fileIndexReady) {
+                audioFileNames.remove(file.name)
+            }
+        }
+        clearExternalCache(uid, trackId)
+        store.externalAudio.clearPinnedHit(trackId)
+        resolvedLocal.remove("$uid:$trackId")
+        _revision.value++
     }
 
     fun clearExternalCache(uid: String, trackId: String) {
@@ -770,11 +818,19 @@ internal class MusicFiles(private val store: MusicStore) {
         val savedPreference = selectedVersion(uid, track)
         val preference = if (savedPreference == "alternate" && !store.allowsPluginAudio(uid, track)) "auto" else savedPreference
         val offline = store.offline
-        if (store.externalAudio.hasPinnedHit(track) && !offline && !store.versions.isSyntheticTrackId(track)) {
-            val pinnedMeta = knownTracks[track] ?: Track(id = track, title = "", artists = emptyList(), duration = 0L)
-            return mark(resolveExternal(uid, pinnedMeta, streamDirectory(uid), forceFile), external = true)
-        }
         if (preference == "auto" || preference == "local") local(uid, track)?.let { return mark(ResolvedAudio(Uri.fromFile(it))) }
+        if (preference == "auto") {
+            pinnedExternal(uid, track)?.let { file ->
+                (store.externalAudio.pinnedSource(track) ?: store.externalAudio.savedSource(track))?.let { src ->
+                    store.externalAudio.setActive(track, src)
+                }
+                return mark(ResolvedAudio(Uri.fromFile(file)), external = true)
+            }
+            if (store.externalAudio.hasPinnedHit(track) && !offline && !store.versions.isSyntheticTrackId(track)) {
+                val pinnedMeta = knownTracks[track] ?: Track(id = track, title = "", artists = emptyList(), duration = 0L)
+                return mark(resolveExternal(uid, pinnedMeta, streamDirectory(uid), forceFile), external = true)
+            }
+        }
         val alternatives = if (preference == "original") emptyList() else alternateSources(uid, track)
         val edition = if (preference == "alternate" || alternatives.isNotEmpty()) AudioEdition.ALTERNATE else AudioEdition.ORIGINAL
         val savedRow = downloaded(uid, track)?.let { file ->

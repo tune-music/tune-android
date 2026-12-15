@@ -311,7 +311,7 @@ internal class MusicStore(val context: Context) {
     fun allowsPluginAudio(uid: String, id: String) = (alternateEnabled || catalogEnabled) && overrides.read(uid, "track", id).usePlugin
 
     fun canPlay(track: Track): Boolean {
-        if (!track.unavailable || files.hasReplacement(track) || files.has(track)) return true
+        if (!track.unavailable || files.hasReplacement(track) || files.hasPinnedExternal(track) || files.has(track)) return true
         val uid = profile.value?.uid ?: return false
         if (allowsPluginAudio(uid, track.id) && versions.hasAudio(track.id)) return true
         return externalFallbackEnabled && !offline && track.title.isNotBlank() && !versions.isSyntheticTrackId(track.id)
