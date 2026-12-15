@@ -143,4 +143,117 @@ class IssuesFixTest {
         assertTrue(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = true, hasPluginAudio = false, externalFallbackEnabled = false, isSynthetic = false))
         assertTrue(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = false, hasPluginAudio = true, externalFallbackEnabled = false, isSynthetic = false))
     }
+
+    @Test
+    fun soundCloudHlsAndTranscodingSelection() {
+        val m3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:10.0,
+            https://cdn.example.com/seg0.m4s
+            #EXTINF:10.0,
+            seg1.m4s
+        """.trimIndent()
+        val parsed = parseHlsStreamUrls(m3u8, "https://cdn.example.com/aac/playlist.m3u8")
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/aac/init.mp4",
+                "https://cdn.example.com/seg0.m4s",
+                "https://cdn.example.com/aac/seg1.m4s",
+            ),
+            parsed,
+        )
+
+        val encrypted = """
+            #EXTM3U
+            #EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example.com/key"
+            https://cdn.example.com/seg0.m4s
+        """.trimIndent()
+        assertTrue(parseHlsStreamUrls(encrypted, "https://cdn.example.com/playlist.m3u8").isEmpty())
+
+        val item = JSONObject("""
+            {
+              "media": {
+                "transcodings": [
+                  { "url": "https://api-v2.soundcloud.com/sq-mpegurl", "snipped": false, "quality": "sq", "format": { "protocol": "hls", "mime_type": "audio/mpegurl" } },
+                  { "url": "https://api-v2.soundcloud.com/lq-aac", "snipped": false, "quality": "lq", "format": { "protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" } },
+                  { "url": "https://api-v2.soundcloud.com/snipped", "snipped": true, "quality": "sq", "format": { "protocol": "progressive", "mime_type": "audio/mpeg" } },
+                  { "url": "https://api-v2.soundcloud.com/sq-aac", "snipped": false, "quality": "sq", "format": { "protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" } }
+                ]
+              }
+            }
+        """.trimIndent())
+        val selected = selectSoundCloudTranscodings(item)
+        assertEquals(
+            listOf(
+                "https://api-v2.soundcloud.com/sq-aac",
+                "https://api-v2.soundcloud.com/lq-aac",
+                "https://api-v2.soundcloud.com/sq-mpegurl",
+            ),
+            selected.map { it.url },
+        )
+
+        val genetica = Track(
+            id = "999",
+            title = "Genetica",
+            artists = listOf(
+                Card(Kind.ARTIST, "a1", "ICEGERGERT"),
+                Card(Kind.ARTIST, "a2", "KNIGGHT"),
+                Card(Kind.ARTIST, "a3", "A-This"),
+            ),
+            duration = 211_000L,
+        )
+        val scOfficial = ExternalAudioCandidate("1858136739", "Genetica (feat. KNIGGHT, A-This)", "ICEGERGERT", 207_704L, ExternalAudioSource.SOUNDCLOUD)
+        val scReupload = ExternalAudioCandidate("2075186512", "ICEGERGERT - Genetica", "максим", 211_847L, ExternalAudioSource.SOUNDCLOUD)
+        assertTrue(scoreExternalCandidate(genetica, scOfficial) >= 60)
+        assertTrue(scoreExternalCandidate(genetica, scReupload) >= 60)
+    }
+
+    @Test
+    fun mergeCatalogHistoryPreservesLocalWaveAndCatalogSources() {
+        val tz = java.time.ZoneId.of("UTC+5")
+        val baseTs = java.time.ZonedDateTime.of(2026, 12, 15, 2, 0, 0, 0, tz).toEpochSecond()
+        val merged = mergeCatalogHistory(
+            remote = listOf(Triple("100", "2026-12-14", "Поиск")),
+            catalog = listOf("200" to (baseTs + 120), "9000000001" to (baseTs + 60)),
+            limit = 10,
+            catalogSource = "Каталог Tune",
+            zone = tz,
+            localSources = mapOf("200" to "Моя волна", "9000000001" to "Каталог Tune"),
+        )
+        assertEquals(listOf("200", "9000000001", "100"), merged.keys.toList())
+        assertEquals("Моя волна", merged["200"]?.second)
+        assertEquals("Каталог Tune", merged["9000000001"]?.second)
+        assertEquals("Поиск", merged["100"]?.second)
+    }
+
+    @Test
+    fun autoDownloadPlaylistPolicyManagesAllOwnAndExceptions() {
+        val own = setOf("PLAYLIST:u:1", "PLAYLIST:u:2", "PLAYLIST:u:3")
+        val saved = "PLAYLIST:other:9"
+        var state = AutoDownloadState(ownAll = false, selected = setOf(saved), excluded = emptySet())
+
+        assertFalse(AutoDownloadPlaylistPolicy.isEnabled("PLAYLIST:u:1", isOwnPlaylist = true, state))
+        assertTrue(AutoDownloadPlaylistPolicy.isEnabled(saved, isOwnPlaylist = false, state))
+        assertEquals("Выкл", AutoDownloadPlaylistPolicy.ownSummary(own, state))
+
+        state = AutoDownloadPlaylistPolicy.setOwnAll(true, own, state)
+        assertTrue(AutoDownloadPlaylistPolicy.anyOwnEnabled(own, state))
+        assertTrue(AutoDownloadPlaylistPolicy.isEnabled("PLAYLIST:u:1", isOwnPlaylist = true, state))
+        assertTrue(AutoDownloadPlaylistPolicy.isEnabled("PLAYLIST:u:new", isOwnPlaylist = true, state))
+        assertEquals("Все", AutoDownloadPlaylistPolicy.ownSummary(own, state))
+
+        state = AutoDownloadPlaylistPolicy.setPlaylist("PLAYLIST:u:2", isOwnPlaylist = true, enabled = false, ownKeys = own, state = state)
+        assertFalse(AutoDownloadPlaylistPolicy.isEnabled("PLAYLIST:u:2", isOwnPlaylist = true, state))
+        assertTrue(AutoDownloadPlaylistPolicy.isEnabled("PLAYLIST:u:1", isOwnPlaylist = true, state))
+        assertEquals("2 из 3", AutoDownloadPlaylistPolicy.ownSummary(own, state))
+
+        state = AutoDownloadPlaylistPolicy.setPlaylist("PLAYLIST:u:1", isOwnPlaylist = true, enabled = false, ownKeys = own, state = state)
+        state = AutoDownloadPlaylistPolicy.setPlaylist("PLAYLIST:u:3", isOwnPlaylist = true, enabled = false, ownKeys = own, state = state)
+        assertFalse(state.ownAll)
+        assertFalse(AutoDownloadPlaylistPolicy.anyOwnEnabled(own, state))
+        assertEquals("Выкл", AutoDownloadPlaylistPolicy.ownSummary(own, state))
+        assertTrue(AutoDownloadPlaylistPolicy.isEnabled(saved, isOwnPlaylist = false, state))
+    }
 }

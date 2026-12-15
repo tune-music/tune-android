@@ -110,6 +110,7 @@ internal class MusicStore(val context: Context) {
     val externalLyrics = ExternalLyrics(this)
     val externalAudio = ExternalAudio(this)
     private val searchCache = SearchCache(context.cacheDir)
+    private val playlistTrackIdsCache = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
     private val artistCoverCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val trackFiltersMemory = java.util.concurrent.ConcurrentHashMap<String, List<TrackFilter>>()
     private val tracksMemory = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<Track>>>()
@@ -333,6 +334,7 @@ internal class MusicStore(val context: Context) {
                 }
                 merged
             },
+            localHistory = { targetUid, limit -> listening.recentHistory(targetUid, limit) },
             shouldPullSyncBeforeHistory = if (triggerSync) ({ !offline && System.currentTimeMillis() - lastSyncPullMs.get() >= 15_000L }) else null,
         ) { type, id ->
             uid?.let { overrides.read(it, type, id) } ?: MetadataOverride()
@@ -572,6 +574,7 @@ internal class MusicStore(val context: Context) {
         cancelPendingCatalogSync()
         trackFiltersMemory.clear()
         tracksMemory.clear()
+        playlistTrackIdsCache.clear()
         token = value
         setProfile(account)
         offline = false
@@ -591,6 +594,7 @@ internal class MusicStore(val context: Context) {
         val current = profile.value?.uid
         val remaining = accounts().filterNot { it.uid == current }
         token = null
+        playlistTrackIdsCache.clear()
         automaticDownloads?.cancel()
         cancelPendingCatalogSync()
         vault.clear()
@@ -994,7 +998,40 @@ internal class MusicStore(val context: Context) {
                 savePlaylists(uid)
             }
         }
+        val cacheKey = "$uid:${card.key}"
+        val existingIds = playlistTrackIdsCache[cacheKey]
+        if (existingIds != null) {
+            val changedIds = tracks.mapTo(HashSet()) { it.id }
+            playlistTrackIdsCache[cacheKey] = if (remove) existingIds - changedIds else existingIds + changedIds
+        }
         applyCatalogLibraryOverlay(uid)
+        if (!remove && !offline && autoDownload(card)) {
+            files.enqueue(tracks)
+        }
+    }
+
+    fun cachedPlaylistTrackIds(card: Card): Set<String>? {
+        val uid = profile.value?.uid ?: return null
+        val owner = card.owner ?: uid
+        val localIds = if (catalogEnabled) catalogLibrary.playlistTracks(uid, owner, card.id).toSet() else emptySet()
+        playlistTrackIdsCache["$uid:${card.key}"]?.let { return it + localIds }
+        val memPage = tracksMemory["$uid:page:${card.key}"]?.second
+        if (memPage != null) return memPage.mapTo(HashSet()) { it.id } + localIds
+        return if (localIds.isNotEmpty()) localIds else null
+    }
+
+    suspend fun refreshPlaylistTrackIds(cards: List<Card>): Map<String, Set<String>> {
+        val uid = requireUser().uid
+        val ownCards = cards.filter { (it.owner ?: uid) == uid }
+        if (ownCards.isEmpty()) return emptyMap()
+        val fetched = online { playlistTrackIds(uid, ownCards.map { it.id }) }
+        val out = LinkedHashMap<String, Set<String>>()
+        for (card in ownCards) {
+            val ids = fetched["$uid:${card.id}"] ?: continue
+            playlistTrackIdsCache["$uid:${card.key}"] = ids
+            out[card.key] = ids
+        }
+        return out
     }
 
     suspend fun deleteOwnedPlaylist(card: Card) {
@@ -1023,7 +1060,10 @@ internal class MusicStore(val context: Context) {
                 !remove -> add(0, baseCard)
             }
         }
-        if (remove) catalogLibrary.mutate(uid) { it.clearPlaylist("${card.owner}:${card.id}") }
+        if (remove) {
+            catalogLibrary.mutate(uid) { it.clearPlaylist("${card.owner}:${card.id}") }
+            playlistTrackIdsCache.remove("$uid:${card.key}")
+        }
         savePlaylists(uid)
         applyCatalogLibraryOverlay(uid)
     }
@@ -1049,15 +1089,76 @@ internal class MusicStore(val context: Context) {
 
     private fun automaticKey() = profile.value?.uid?.let { "automaticDownloads:$it" }
 
-    fun autoDownload(card: Card? = null): Boolean =
-        automaticKey()?.let { preferences.getStringSet(it, emptySet()).orEmpty().contains(card?.key ?: "likes") } == true
+    private fun automaticOwnKey() = profile.value?.uid?.let { "automaticDownloadsOwn:$it" }
+
+    private fun automaticExcludedKey() = profile.value?.uid?.let { "automaticDownloadsExcluded:$it" }
+
+    private fun readAutoDownloadState(): AutoDownloadState? {
+        val key = automaticKey() ?: return null
+        val ownKey = automaticOwnKey() ?: return null
+        val exKey = automaticExcludedKey() ?: return null
+        return AutoDownloadState(
+            ownAll = preferences.getBoolean(ownKey, false),
+            selected = preferences.getStringSet(key, emptySet()).orEmpty().toSet(),
+            excluded = preferences.getStringSet(exKey, emptySet()).orEmpty().toSet(),
+        )
+    }
+
+    private fun writeAutoDownloadState(state: AutoDownloadState) {
+        val key = automaticKey() ?: return
+        val ownKey = automaticOwnKey() ?: return
+        val exKey = automaticExcludedKey() ?: return
+        preferences.edit()
+            .putBoolean(ownKey, state.ownAll)
+            .putStringSet(key, HashSet(state.selected))
+            .putStringSet(exKey, HashSet(state.excluded))
+            .apply()
+    }
+
+    private fun isOwnPlaylist(card: Card?): Boolean {
+        val uid = profile.value?.uid ?: return false
+        return card != null && card.kind == Kind.PLAYLIST && card.owner == uid
+    }
+
+    fun autoDownload(card: Card? = null): Boolean {
+        val state = readAutoDownloadState() ?: return false
+        return AutoDownloadPlaylistPolicy.isEnabled(
+            targetKey = card?.key ?: "likes",
+            isOwnPlaylist = isOwnPlaylist(card),
+            state = state,
+        )
+    }
+
+    fun autoDownloadOwnPlaylists(): Boolean = readAutoDownloadState()?.ownAll == true
+
+    fun autoDownloadAnyOwnPlaylists(): Boolean {
+        val state = readAutoDownloadState() ?: return false
+        return AutoDownloadPlaylistPolicy.anyOwnEnabled(ownPlaylists.value.mapTo(HashSet()) { it.key }, state)
+    }
+
+    fun autoDownloadOwnSummary(): String {
+        val state = readAutoDownloadState() ?: return "Выкл"
+        return AutoDownloadPlaylistPolicy.ownSummary(ownPlaylists.value.mapTo(HashSet()) { it.key }, state)
+    }
+
+    fun setAutoDownloadOwnPlaylists(enabled: Boolean) {
+        val state = readAutoDownloadState() ?: return
+        val ownKeys = ownPlaylists.value.mapTo(HashSet()) { it.key }
+        writeAutoDownloadState(AutoDownloadPlaylistPolicy.setOwnAll(enabled, ownKeys, state))
+        refreshAutomaticDownloads()
+    }
 
     fun setAutoDownload(card: Card? = null, enabled: Boolean) {
-        val key = automaticKey() ?: return
-        val selected = preferences.getStringSet(key, emptySet()).orEmpty().toMutableSet()
-        val target = card?.key ?: "likes"
-        if (enabled) selected.add(target) else selected.remove(target)
-        preferences.edit().putStringSet(key, selected).apply()
+        val state = readAutoDownloadState() ?: return
+        val ownKeys = ownPlaylists.value.mapTo(HashSet()) { it.key }
+        val next = AutoDownloadPlaylistPolicy.setPlaylist(
+            targetKey = card?.key ?: "likes",
+            isOwnPlaylist = isOwnPlaylist(card),
+            enabled = enabled,
+            ownKeys = ownKeys,
+            state = state,
+        )
+        writeAutoDownloadState(next)
         refreshAutomaticDownloads()
     }
 
@@ -1065,10 +1166,17 @@ internal class MusicStore(val context: Context) {
         automaticDownloads?.cancel()
         val user = profile.value ?: return
         if (offline) return
-        val targets = preferences.getStringSet("automaticDownloads:${user.uid}", emptySet()).orEmpty()
-        if (targets.isEmpty()) return
+        val state = readAutoDownloadState() ?: return
+        val ownCards = ownPlaylists.value.filter {
+            AutoDownloadPlaylistPolicy.isEnabled(it.key, isOwnPlaylist = true, state = state)
+        }
+        val savedCards = savedPlaylists.value.filter {
+            AutoDownloadPlaylistPolicy.isEnabled(it.key, isOwnPlaylist = false, state = state)
+        }
+        val downloadLikes = "likes" in state.selected
+        if (!downloadLikes && ownCards.isEmpty() && savedCards.isEmpty()) return
         automaticDownloads = scope.launch {
-            if ("likes" in targets) {
+            if (downloadLikes) {
                 val tracks = optional {
                     online {
                         val local = if (catalogEnabled) catalogLibrary.likedTracks(user.uid) else emptyList()
@@ -1078,7 +1186,7 @@ internal class MusicStore(val context: Context) {
                 }
                 if (profile.value?.uid == user.uid && tracks != null && !offline) optional { files.enqueue(tracks) }
             }
-            for (card in (ownPlaylists.value + savedPlaylists.value).filter { it.key in targets }) {
+            for (card in (ownCards + savedCards).distinctBy { it.key }) {
                 val tracks = optional { online { playlist(card).tracks } }
                 if (profile.value?.uid != user.uid || offline) break
                 if (tracks != null) optional { files.enqueue(tracks) }
@@ -1343,7 +1451,11 @@ internal class MusicStore(val context: Context) {
             online {
                 when (card.kind) {
                     Kind.ALBUM -> album(card)
-                    Kind.PLAYLIST -> playlist(card)
+                    Kind.PLAYLIST -> playlist(card).also { page ->
+                        profile.value?.uid?.let { uid ->
+                            playlistTrackIdsCache["$uid:${card.key}"] = page.tracks.mapTo(HashSet()) { it.id }
+                        }
+                    }
                     Kind.ARTIST -> artist(card)
                     else -> MusicPage(card, emptyList())
                 }
@@ -1498,6 +1610,75 @@ internal class MusicStore(val context: Context) {
 internal inline fun <T> optional(block: () -> T): T? = try { block() } catch (error: Exception) {
     if (error is CancellationException) throw error
     null
+}
+
+internal data class AutoDownloadState(
+    val ownAll: Boolean,
+    val selected: Set<String>,
+    val excluded: Set<String>,
+)
+
+internal object AutoDownloadPlaylistPolicy {
+    fun isEnabled(
+        targetKey: String,
+        isOwnPlaylist: Boolean,
+        state: AutoDownloadState,
+    ): Boolean = if (isOwnPlaylist && state.ownAll) {
+        targetKey !in state.excluded
+    } else {
+        targetKey in state.selected
+    }
+
+    fun setPlaylist(
+        targetKey: String,
+        isOwnPlaylist: Boolean,
+        enabled: Boolean,
+        ownKeys: Set<String>,
+        state: AutoDownloadState,
+    ): AutoDownloadState {
+        if (isOwnPlaylist && state.ownAll) {
+            val nextExcluded = state.excluded.toMutableSet()
+            if (enabled) nextExcluded.remove(targetKey) else nextExcluded.add(targetKey)
+            if (ownKeys.isNotEmpty() && ownKeys.all { it in nextExcluded }) {
+                return AutoDownloadState(
+                    ownAll = false,
+                    selected = state.selected - ownKeys,
+                    excluded = emptySet(),
+                )
+            }
+            return state.copy(excluded = nextExcluded)
+        }
+        val nextSelected = state.selected.toMutableSet()
+        if (enabled) nextSelected.add(targetKey) else nextSelected.remove(targetKey)
+        return state.copy(selected = nextSelected)
+    }
+
+    fun setOwnAll(
+        enabled: Boolean,
+        ownKeys: Set<String>,
+        state: AutoDownloadState,
+    ): AutoDownloadState = if (enabled) {
+        state.copy(ownAll = true, excluded = emptySet())
+    } else {
+        AutoDownloadState(ownAll = false, selected = state.selected - ownKeys, excluded = emptySet())
+    }
+
+    fun anyOwnEnabled(ownKeys: Set<String>, state: AutoDownloadState): Boolean {
+        if (state.ownAll) {
+            return ownKeys.isEmpty() || ownKeys.any { it !in state.excluded }
+        }
+        return ownKeys.any { it in state.selected }
+    }
+
+    fun ownSummary(ownKeys: Set<String>, state: AutoDownloadState): String {
+        if (ownKeys.isEmpty()) return if (state.ownAll) "Все" else "Выкл"
+        val enabledCount = ownKeys.count { isEnabled(it, isOwnPlaylist = true, state = state) }
+        return when {
+            enabledCount == 0 -> "Выкл"
+            enabledCount == ownKeys.size -> "Все"
+            else -> "$enabledCount из ${ownKeys.size}"
+        }
+    }
 }
 
 internal fun digest(value: String): String = MessageDigest.getInstance("SHA-256")

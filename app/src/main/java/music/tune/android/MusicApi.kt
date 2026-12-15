@@ -94,6 +94,7 @@ internal class MusicApi(
     private val catalogEnabled: () -> Boolean = { true },
     private val onSyncShards: ((String, List<RemoteSyncShard>) -> Unit)? = null,
     private val playTimes: (String) -> Map<String, Long> = { emptyMap() },
+    private val localHistory: (String, Int) -> List<LocalHistoryEntry> = { _, _ -> emptyList() },
     private val shouldPullSyncBeforeHistory: ((String) -> Boolean)? = null,
     private val metadata: (String, String) -> MetadataOverride = { _, _ -> MetadataOverride() },
 ) {
@@ -372,6 +373,46 @@ internal class MusicApi(
         val (visible, syncShards) = playlistsWithSync(uid)
         onSyncShards?.invoke(uid, syncShards)
         return visible
+    }
+
+    fun playlistTrackIds(uid: String, kinds: List<String>): Map<String, Set<String>> {
+        val cleanKinds = kinds.filter { it.isNotBlank() && !versions.isSyntheticPlaylistId(it, uid) }.distinct()
+        val result = linkedMapOf<String, MutableSet<String>>()
+        fun extractIds(obj: JSONObject): Set<String> = obj.arr("tracks").objects().mapNotNullTo(LinkedHashSet()) { item ->
+            val t = item.optJSONObject("track") ?: item
+            t.text("id") ?: item.text("trackId") ?: item.text("id")
+        }
+        for (chunk in cleanKinds.chunked(30)) {
+            val batch = optional {
+                form("users/${segment(uid)}/playlists", "kinds" to chunk.joinToString(",")).objectList()
+            }.orEmpty()
+            for (item in batch) {
+                val obj = item.optJSONObject("playlist") ?: item
+                val kind = obj.text("kind") ?: obj.text("id") ?: continue
+                if (obj.has("tracks")) {
+                    result["$uid:$kind"] = extractIds(obj).toMutableSet()
+                }
+            }
+            for (kind in chunk) {
+                val key = "$uid:$kind"
+                if (key !in result) {
+                    val single = optional { get("users/${segment(uid)}/playlists/${segment(kind)}").objectValue() }
+                    if (single != null) {
+                        result[key] = extractIds(single).toMutableSet()
+                    }
+                }
+            }
+        }
+        if (catalogEnabled()) {
+            val libUid = activeUid ?: uid
+            for (kind in cleanKinds) {
+                val localIds = catalogLibrary?.playlistTracks(libUid, uid, kind).orEmpty()
+                if (localIds.isNotEmpty()) {
+                    result.getOrPut("$uid:$kind", ::LinkedHashSet).addAll(localIds)
+                }
+            }
+        }
+        return result
     }
 
     fun likedCards(uid: String, kind: Kind): List<Card> = when (kind) {
@@ -910,8 +951,14 @@ internal class MusicApi(
             }
         }
         val catalogEntries = if (catalogEnabled()) activeUid?.let { catalogLibrary?.historyEntries(it) }.orEmpty() else emptyList()
+        val localEntries = activeUid?.let { localHistory(it, limit) }.orEmpty()
         val remoteEntries = mutableListOf<Triple<String, String?, String?>>()
-        val value = get("music-history", "fullModelsCount" to if (includeSources) limit.toString() else "0").objectValue()
+        val value = try {
+            get("music-history", "fullModelsCount" to if (includeSources) limit.toString() else "0").objectValue()
+        } catch (error: IOException) {
+            if (catalogEntries.isEmpty() && localEntries.isEmpty()) throw error
+            JSONObject()
+        }
         for (tab in value.arr("historyTabs").objects()) {
             val date = tab.text("date")?.take(10)
             for (item in tab.arr("items").objects()) {
@@ -931,17 +978,53 @@ internal class MusicApi(
                 }
             }
         }
-        val remoteTimes = activeUid?.let(playTimes).orEmpty()
+        val remoteTimes = LinkedHashMap<String, Long>(activeUid?.let(playTimes).orEmpty())
+        val mergedTimes = LinkedHashMap<String, Long>()
+        val localSources = LinkedHashMap<String, String>()
+        val localTrackMap = LinkedHashMap<String, Track>()
+        for (entry in localEntries) {
+            val id = entry.track.id
+            localTrackMap.putIfAbsent(id, entry.track)
+            val prevMerged = mergedTimes[id]
+            if (prevMerged == null || entry.timestampSec > prevMerged) mergedTimes[id] = entry.timestampSec
+            val prevRemote = remoteTimes[id]
+            if (prevRemote == null || entry.timestampSec > prevRemote) remoteTimes[id] = entry.timestampSec
+            if (includeSources && !entry.source.isNullOrBlank()) {
+                localSources.putIfAbsent(id, entry.source)
+            }
+        }
+        for ((id, ts) in catalogEntries) {
+            val prevMerged = mergedTimes[id]
+            if (prevMerged == null || ts > prevMerged) mergedTimes[id] = ts
+            if (includeSources && !localSources.containsKey(id)) {
+                localSources[id] = "Каталог Tune"
+            }
+        }
+        val combinedCatalog = mergedTimes.entries
+            .sortedByDescending { it.value }
+            .map { it.key to it.value }
         val entries = mergeCatalogHistory(
             remote = remoteEntries,
-            catalog = catalogEntries,
+            catalog = combinedCatalog,
             limit = limit,
             catalogSource = if (includeSources) "Каталог Tune" else null,
             remoteTimes = remoteTimes,
+            localSources = localSources,
         )
-        return tracks(entries.keys.toList()).map { track ->
-            val (date, source) = entries[track.id] ?: (null to null)
-            track.copy(historyDate = date, historySource = source)
+        val ids = entries.keys.toList()
+        val resolvedById = if (ids.isEmpty()) emptyMap() else {
+            val fetched = try {
+                tracks(ids)
+            } catch (error: IOException) {
+                if (localTrackMap.isEmpty()) throw error
+                emptyList()
+            }
+            fetched.associateBy { it.id }
+        }
+        return ids.mapNotNull { id ->
+            val base = resolvedById[id] ?: localTrackMap[id] ?: return@mapNotNull null
+            val (date, source) = entries[id] ?: (null to null)
+            base.copy(historyDate = date, historySource = source)
         }
     }
 
@@ -1337,6 +1420,7 @@ internal fun mergeCatalogHistory(
     catalogSource: String?,
     zone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
     remoteTimes: Map<String, Long> = emptyMap(),
+    localSources: Map<String, String> = emptyMap(),
 ): LinkedHashMap<String, Pair<String?, String?>> {
     val entries = linkedMapOf<String, Pair<String?, String?>>()
     if (limit <= 0) return entries
@@ -1417,8 +1501,8 @@ internal fun mergeCatalogHistory(
     }
 
     val unmatchedCatalog = catalog.filter { (id, _) -> id !in matchedInRemote }
-        .sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy { it.first })
-    val effectiveCatalog = if (limit <= 20 && items.isNotEmpty()) {
+        .sortedByDescending { it.second }
+    val effectiveCatalog = if (limit <= 20 && items.isNotEmpty() && localSources.isEmpty()) {
         unmatchedCatalog.take((limit / 2).coerceAtLeast(1))
     } else {
         unmatchedCatalog
@@ -1438,13 +1522,13 @@ internal fun mergeCatalogHistory(
             entries.putIfAbsent(rItem.id, rItem.date to rItem.source)
             ri++
         } else {
-            entries.putIfAbsent(catId, catDate to catalogSource)
+            entries.putIfAbsent(catId, catDate to (localSources[catId] ?: catalogSource))
             ci++
         }
     }
     while (entries.size < limit && ci < catDates.size) {
         val (catId, _, catDate) = catDates[ci++]
-        entries.putIfAbsent(catId, catDate to catalogSource)
+        entries.putIfAbsent(catId, catDate to (localSources[catId] ?: catalogSource))
     }
     while (entries.size < limit && ri < items.size) {
         val rItem = items[ri++]

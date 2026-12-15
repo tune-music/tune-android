@@ -55,6 +55,76 @@ internal data class ExternalAudioHit(
 
 internal data class StreamProbeResult(val ok: Boolean, val supportsRange: Boolean)
 
+internal data class SoundCloudTranscoding(
+    val url: String,
+    val isHls: Boolean,
+    val priority: Int,
+)
+
+private val HLS_MAP_URI_RE = Regex("""URI="([^"]+)"|URI=([^,\s]+)""")
+private val SC_CLIENT_ID_JSON_RE = Regex("""client_id\s*:\s*"([a-zA-Z0-9]{32})"""")
+private val SC_CLIENT_ID_QUERY_RE = Regex("""client_id=([a-zA-Z0-9]{32})""")
+
+internal fun resolveHttpsUrl(raw: String, baseUrl: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    val resolved = if (trimmed.startsWith("https://")) {
+        trimmed
+    } else {
+        try {
+            java.net.URI(baseUrl).resolve(trimmed).toString()
+        } catch (_: Exception) {
+            return null
+        }
+    }
+    return resolved.takeIf { it.startsWith("https://") }
+}
+
+internal fun parseHlsStreamUrls(m3u8: String, baseUrl: String): List<String> {
+    val lines = m3u8.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()
+    if (lines.any { it.startsWith("#EXT-X-KEY") && "METHOD=NONE" !in it.uppercase(Locale.ROOT) }) {
+        return emptyList()
+    }
+    val urls = mutableListOf<String>()
+    for (line in lines) {
+        if (line.startsWith("#EXT-X-MAP")) {
+            val match = HLS_MAP_URI_RE.find(line)
+            val rawUri = match?.groupValues?.getOrNull(1)?.takeIf(String::isNotEmpty)
+                ?: match?.groupValues?.getOrNull(2)?.takeIf(String::isNotEmpty)
+            if (rawUri != null) {
+                resolveHttpsUrl(rawUri, baseUrl)?.let(urls::add)
+            }
+            break
+        }
+    }
+    for (line in lines) {
+        if (line.startsWith('#')) continue
+        resolveHttpsUrl(line, baseUrl)?.let(urls::add)
+    }
+    return urls
+}
+
+internal fun selectSoundCloudTranscodings(item: JSONObject): List<SoundCloudTranscoding> {
+    val transcodings = item.obj("media").arr("transcodings").objects()
+    return transcodings.mapNotNull { entry ->
+        if (entry.optBoolean("snipped", false)) return@mapNotNull null
+        val url = entry.text("url")?.takeIf { it.startsWith("https://") } ?: return@mapNotNull null
+        val fmt = entry.obj("format")
+        val proto = fmt.text("protocol").orEmpty()
+        val mime = fmt.text("mime_type").orEmpty().lowercase(Locale.ROOT)
+        val quality = entry.text("quality").orEmpty().lowercase(Locale.ROOT)
+        val (priority, isHls) = when {
+            proto == "progressive" && ("audio/mpeg" in mime || "audio/mp4" in mime) -> 0 to false
+            proto == "hls" && mime.startsWith("audio/mpeg") && "mpegurl" !in mime -> 1 to true
+            proto == "hls" && "audio/mp4" in mime && quality == "sq" -> 2 to true
+            proto == "hls" && "audio/mp4" in mime -> 3 to true
+            proto == "hls" && "audio/mpegurl" in mime -> 4 to true
+            else -> return@mapNotNull null
+        }
+        SoundCloudTranscoding(url = url, isHls = isHls, priority = priority)
+    }.sortedBy { it.priority }
+}
+
 private val AUDIO_NON_ALNUM = Regex("[^\\p{L}\\p{N}]+")
 private val PARENS_SUFFIX = Regex("\\s*[(\\[]([^)\\]]*)[)\\]]")
 private val HTML_NUMERIC_ENTITY = Regex("&#(x?[0-9a-fA-F]+);")
@@ -331,10 +401,7 @@ internal class ExternalAudio(private val store: MusicStore) {
     fun downloadHlsAudio(m3u8Url: String, headers: Map<String, String>, output: OutputStream) {
         val playlist = getText(m3u8Url, headers, maxChars = 1024 * 1024)
             ?: throw MusicError("Не удалось загрузить поток")
-        val segments = playlist.lineSequence()
-            .map(String::trim)
-            .filter { it.startsWith("https://") }
-            .toList()
+        val segments = parseHlsStreamUrls(playlist, m3u8Url)
         if (segments.isEmpty()) throw MusicError("Пустой аудиопоток")
         for (segmentUrl in segments) {
             val builder = Request.Builder().url(segmentUrl).get()
@@ -467,17 +534,37 @@ internal class ExternalAudio(private val store: MusicStore) {
         return null
     }
 
+    private data class ScoredSoundCloudItem(
+        val candidate: ExternalAudioCandidate,
+        val transcodings: List<SoundCloudTranscoding>,
+        val trackAuth: String?,
+        val score: Int,
+    )
+
     private fun trySoundCloud(track: Track, query: String): ExternalAudioHit? {
+        trySoundCloudQuery(track, query)?.let { return it }
+        val strippedTitle = stripTrackParens(track.title)
+        if (strippedTitle.isNotBlank() && strippedTitle != track.title) {
+            val fallbackQuery = "${track.artists.firstOrNull()?.title.orEmpty()} $strippedTitle".trim()
+            if (fallbackQuery.isNotBlank() && fallbackQuery != query) {
+                return trySoundCloudQuery(track, fallbackQuery)
+            }
+        }
+        return null
+    }
+
+    private fun trySoundCloudQuery(track: Track, query: String): ExternalAudioHit? {
         var clientId = soundCloudClientId(forceRefresh = false) ?: return null
+        val headers = mapOf("User-Agent" to WEB_UA)
         var (status, search) = getJsonWithStatus(
-            "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=10",
-            mapOf("User-Agent" to WEB_UA),
+            "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=20",
+            headers,
         )
         if (status in setOf(401, 403)) {
             clientId = soundCloudClientId(forceRefresh = true) ?: return null
             val retry = getJsonWithStatus(
-                "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=10",
-                mapOf("User-Agent" to WEB_UA),
+                "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=20",
+                headers,
             )
             search = retry.second
         }
@@ -490,46 +577,25 @@ internal class ExternalAudio(private val store: MusicStore) {
             val artist = item.obj("user").text("username").orEmpty()
             val durationMs = item.optLong("duration", 0L).coerceAtLeast(0L)
             if (track.duration > 60_000L && durationMs in 1L..39_999L) return@mapNotNull null
-            val transcodings = item.obj("media").arr("transcodings").objects()
-            val progressive = transcodings.firstOrNull {
-                it.obj("format").text("protocol") == "progressive" && !it.text("url").isNullOrBlank()
-            }
-            val hls = transcodings.firstOrNull {
-                val proto = it.obj("format").text("protocol")
-                val mime = it.obj("format").text("mime_type").orEmpty()
-                proto == "hls" && "audio/mpeg" in mime && !it.text("url").isNullOrBlank()
-            }
-            val chosen = progressive ?: hls ?: return@mapNotNull null
-            val transcodingUrl = chosen.text("url") ?: return@mapNotNull null
-            val isHls = chosen.obj("format").text("protocol") == "hls"
-            val candidate = ExternalAudioCandidate(id, title, artist, durationMs, ExternalAudioSource.SOUNDCLOUD, transcodingUrl, isHls = isHls)
+            val transcodings = selectSoundCloudTranscodings(item)
+            val first = transcodings.firstOrNull() ?: return@mapNotNull null
+            val candidate = ExternalAudioCandidate(id, title, artist, durationMs, ExternalAudioSource.SOUNDCLOUD, first.url, isHls = first.isHls)
             val score = scoreExternalCandidate(track, candidate)
-            if (score < 0) null else candidate to score
-        }.sortedByDescending { it.second }.map { it.first }
+            if (score < 0) null else ScoredSoundCloudItem(candidate, transcodings, item.text("track_authorization"), score)
+        }.sortedByDescending { it.score }
 
-        val headers = mapOf("User-Agent" to WEB_UA)
-        for (candidate in scored.take(2)) {
-            val transcodingUrl = candidate.streamUrl ?: continue
-            val sep = if ('?' in transcodingUrl) '&' else '?'
-            val resolved = getJson("$transcodingUrl${sep}client_id=$clientId", headers) as? JSONObject ?: continue
-            val streamUrl = resolved.text("url")?.takeIf { it.startsWith("https://") } ?: continue
-            if (candidate.isHls) {
-                val m3u8 = getText(streamUrl, headers, maxChars = 1024 * 1024) ?: continue
-                val firstSeg = m3u8.lineSequence().map(String::trim).firstOrNull { it.startsWith("https://") } ?: continue
-                if (!probeStream(firstSeg, headers).ok) continue
-                return ExternalAudioHit(
-                    source = ExternalAudioSource.SOUNDCLOUD,
-                    url = streamUrl,
-                    headers = headers,
-                    title = candidate.title,
-                    artist = candidate.artist,
-                    durationMs = candidate.durationMs,
-                    isHls = true,
-                    supportsRange = true,
-                )
-            } else {
-                val probe = probeStream(streamUrl, headers)
-                if (probe.ok) {
+        for (entry in scored.take(3)) {
+            val candidate = entry.candidate
+            val authSuffix = entry.trackAuth?.takeIf(String::isNotBlank)?.let { "&track_authorization=${encode(it)}" }.orEmpty()
+            for (transcoding in entry.transcodings) {
+                val sep = if ('?' in transcoding.url) '&' else '?'
+                val resolved = getJson("${transcoding.url}${sep}client_id=$clientId$authSuffix", headers) as? JSONObject ?: continue
+                val streamUrl = resolved.text("url")?.takeIf { it.startsWith("https://") } ?: continue
+                if (transcoding.isHls) {
+                    val m3u8 = getText(streamUrl, headers, maxChars = 1024 * 1024) ?: continue
+                    val streamUrls = parseHlsStreamUrls(m3u8, streamUrl)
+                    val probeUrl = streamUrls.firstOrNull() ?: continue
+                    if (!probeStream(probeUrl, headers).ok) continue
                     return ExternalAudioHit(
                         source = ExternalAudioSource.SOUNDCLOUD,
                         url = streamUrl,
@@ -537,9 +603,23 @@ internal class ExternalAudio(private val store: MusicStore) {
                         title = candidate.title,
                         artist = candidate.artist,
                         durationMs = candidate.durationMs,
-                        isHls = false,
-                        supportsRange = probe.supportsRange,
+                        isHls = true,
+                        supportsRange = true,
                     )
+                } else {
+                    val probe = probeStream(streamUrl, headers)
+                    if (probe.ok) {
+                        return ExternalAudioHit(
+                            source = ExternalAudioSource.SOUNDCLOUD,
+                            url = streamUrl,
+                            headers = headers,
+                            title = candidate.title,
+                            artist = candidate.artist,
+                            durationMs = candidate.durationMs,
+                            isHls = false,
+                            supportsRange = probe.supportsRange,
+                        )
+                    }
                 }
             }
         }
@@ -707,10 +787,11 @@ internal class ExternalAudio(private val store: MusicStore) {
         }
         val html = getText("https://soundcloud.com", mapOf("User-Agent" to WEB_UA)) ?: return null
         val scripts = Regex("""https://a-v2\.sndcdn\.com/assets/[^"'\s]+\.js""").findAll(html).map { it.value }.toList().asReversed()
-        val idRegex = Regex("""client_id\s*:\s*"([a-zA-Z0-9]{32})"""")
-        for (scriptUrl in scripts.take(8)) {
-            val js = getText(scriptUrl, mapOf("User-Agent" to WEB_UA), maxChars = 2 * 1024 * 1024) ?: continue
-            val found = idRegex.find(js)?.groupValues?.getOrNull(1) ?: continue
+        for (scriptUrl in scripts.take(12)) {
+            val js = getText(scriptUrl, mapOf("User-Agent" to WEB_UA), maxChars = 8 * 1024 * 1024) ?: continue
+            val found = SC_CLIENT_ID_JSON_RE.find(js)?.groupValues?.getOrNull(1)
+                ?: SC_CLIENT_ID_QUERY_RE.find(js)?.groupValues?.getOrNull(1)
+                ?: continue
             scClientId = found
             scClientIdAt = now
             store.preferences.edit().putString("scClientId", found).putLong("scClientIdAt", now).apply()

@@ -4803,6 +4803,77 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
+    private fun pickAutoDownloadPlaylists() {
+        val cards = store.ownPlaylists.value
+        val style = ui
+        val body = style.column()
+        val sheet = bottomSheet(body, dark = false, scrollContent = false)
+        body.addView(FrameLayout(this).apply {
+            addView(style.line("Плейлисты для автоскачивания", 17, bold = true).apply { gravity = Gravity.CENTER },
+                FrameLayout.LayoutParams(-1, -1).apply { marginStart = style.dp(64); marginEnd = style.dp(64) })
+            addView(style.line("Готово", 16, style.palette.accentText, bold = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(style.dp(14), 0, style.dp(14), 0)
+                background = style.touch()
+                isFocusable = true
+                pressFeedback(.94f)
+                setOnClickListener { sheet.dismiss() }
+            }, FrameLayout.LayoutParams(-2, -1, Gravity.END).apply { marginEnd = style.dp(4) })
+        }, style.full(52))
+        val rows = style.column().apply { setPadding(0, style.dp(4), 0, style.dp(12)) }
+        if (cards.isEmpty()) {
+            rows.addView(style.text("У вас пока нет своих плейлистов", 15, style.palette.muted).apply {
+                gravity = Gravity.CENTER
+                setPadding(style.dp(24), style.dp(28), style.dp(24), style.dp(28))
+            }, style.full())
+        } else {
+            cards.forEach { card ->
+                val sub = if (card.trackCount > 0) trackCount(card.trackCount) else card.subtitle.ifBlank { "Плейлист" }
+                val check = IconView(this, Symbol.CHECK_CIRCLE, style.palette.accentText).apply {
+                    iconSize = 20
+                    visibility = if (store.autoDownload(card)) View.VISIBLE else View.INVISIBLE
+                }
+                rows.addView(style.row().apply {
+                    setPadding(style.dp(16), style.dp(8), style.dp(16), style.dp(8))
+                    background = style.touch()
+                    isFocusable = true
+                    pressFeedback(.96f)
+                    addView(style.art(card.cover, 120, corner = 10), LinearLayout.LayoutParams(style.dp(50), style.dp(50)))
+                    addView(style.column().apply {
+                        setPadding(style.dp(12), 0, style.dp(8), 0)
+                        addView(style.line(card.title, 16, bold = true))
+                        addView(style.space(3))
+                        addView(style.line(sub, 14, style.palette.muted))
+                    }, style.weight())
+                    addView(check, LinearLayout.LayoutParams(style.dp(28), style.dp(28)))
+                    setOnClickListener {
+                        val next = !store.autoDownload(card)
+                        store.setAutoDownload(card, enabled = next)
+                        check.visibility = if (store.autoDownload(card)) View.VISIBLE else View.INVISIBLE
+                    }
+                }, style.full())
+            }
+        }
+        val scroller = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(rows, FrameLayout.LayoutParams(-1, -2))
+        }
+        body.addView(scroller, LinearLayout.LayoutParams(-1, 0, 1f))
+        val usable = android.graphics.Rect().also(window.decorView::getWindowVisibleDisplayFrame)
+        rows.measure(
+            View.MeasureSpec.makeMeasureSpec(usable.width().coerceAtLeast(style.dp(320)), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val sheetHeight = minOf(style.dp(52) + rows.measuredHeight, (usable.height() * .74f).toInt()).coerceAtLeast(style.dp(160))
+        sheet.setOnDismissListener {
+            if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
+        }
+        sheet.window?.setWindowAnimations(R.style.TuneSheetAnimation)
+        sheet.show()
+        sheet.window?.setLayout(-1, sheetHeight)
+    }
+
     private fun pickPlaylist(tracks: List<Track>, done: () -> Unit = {}) {
         action {
             val uid = store.requireUser().uid
@@ -4850,8 +4921,19 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
                 }
             }, style.full())
+            val membership = linkedMapOf<String, Set<String>>()
+            val checkIcons = linkedMapOf<String, IconView>()
+            fun isAllIn(card: Card): Boolean =
+                membership[card.key]?.let { ids -> tracks.all { it.id in ids } } == true
+
             cards.forEach { card ->
+                store.cachedPlaylistTrackIds(card)?.let { membership[card.key] = it }
                 val sub = if (card.trackCount > 0) trackCount(card.trackCount) else card.subtitle.ifBlank { "Плейлист" }
+                val check = IconView(this@MainActivity, Symbol.CHECK_CIRCLE, style.palette.accentText).apply {
+                    iconSize = 20
+                    visibility = if (isAllIn(card)) View.VISIBLE else View.INVISIBLE
+                }
+                checkIcons[card.key] = check
                 rows.addView(style.row().apply {
                     setPadding(style.dp(16), style.dp(8), style.dp(16), style.dp(8))
                     background = style.touch()
@@ -4859,17 +4941,34 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     pressFeedback(.96f)
                     addView(style.art(card.cover, 120, corner = 10), LinearLayout.LayoutParams(style.dp(50), style.dp(50)))
                     addView(style.column().apply {
-                        setPadding(style.dp(12), 0, 0, 0)
+                        setPadding(style.dp(12), 0, style.dp(8), 0)
                         addView(style.line(card.title, 16, bold = true))
                         addView(style.space(3))
                         addView(style.line(sub, 14, style.palette.muted))
                     }, style.weight())
+                    addView(check, LinearLayout.LayoutParams(style.dp(28), style.dp(28)))
                     setOnClickListener {
                         sheet.dismiss()
                         action {
-                            store.editPlaylistTracks(card, tracks)
-                            toast("Добавлено в «${card.title}»")
-                            done()
+                            if (tracks.size == 1 && isAllIn(card)) {
+                                store.editPlaylistTracks(card, tracks, remove = true)
+                                toast("Убрано из «${card.title}»")
+                                done()
+                            } else if (tracks.size > 1) {
+                                val existing = membership[card.key].orEmpty()
+                                val missing = tracks.filterNot { it.id in existing }
+                                if (missing.isEmpty()) {
+                                    toast("Уже в «${card.title}»")
+                                } else {
+                                    store.editPlaylistTracks(card, missing)
+                                    toast("Добавлено в «${card.title}»")
+                                    done()
+                                }
+                            } else {
+                                store.editPlaylistTracks(card, tracks)
+                                toast("Добавлено в «${card.title}»")
+                                done()
+                            }
                         }
                     }
                 }, style.full())
@@ -4889,6 +4988,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
             sheet.window?.setWindowAnimations(R.style.TuneSheetAnimation)
             sheet.show()
             sheet.window?.setLayout(-1, sheetHeight)
+            lifecycleScope.launch {
+                val fresh = optional { store.refreshPlaylistTrackIds(cards) } ?: return@launch
+                if (!sheet.isShowing) return@launch
+                membership.putAll(fresh)
+                cards.forEach { card ->
+                    checkIcons[card.key]?.visibility = if (isAllIn(card)) View.VISIBLE else View.INVISIBLE
+                }
+            }
         }
     }
 
@@ -5043,9 +5150,16 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 settingsPicker("При скачивании", store.downloadQuality, qualities) { store.downloadQuality = it; settings(loadAi = false, force = true) }
             })
             add(settingsGroupView("Загрузки",
-                "В сотовой сети загрузки ждут Wi-Fi, если включён этот режим. Отдельный плейлист можно скачивать автоматически из его меню.") {
+                "В сотовой сети загрузки ждут Wi-Fi, если включён этот режим. Треки, добавленные в «Мне нравится» и выбранные свои плейлисты, скачиваются автоматически.") {
                 toggle("Только по Wi-Fi", store.wifiOnly) { store.wifiOnly = it }
                 toggle("Скачивать «Мне нравится»", store.autoDownload()) { store.setAutoDownload(enabled = it) }
+                toggle("Скачивать свои плейлисты", store.autoDownloadAnyOwnPlaylists()) {
+                    store.setAutoDownloadOwnPlaylists(it)
+                    settings(loadAi = false, force = true)
+                }
+                line("Плейлисты для автоскачивания", store.autoDownloadOwnSummary(), chevron = true) {
+                    pickAutoDownloadPlaylists()
+                }
                 toggle("Офлайн-режим", store.offline) {
                     store.offline = it
                     homeLoaded = false

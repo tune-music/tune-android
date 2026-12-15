@@ -677,6 +677,13 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
     }
 
+    private fun historySourceLabel(track: Track, context: PlayContext, isCatalog: Boolean): String? = when {
+        context.kind == "radio" -> context.name.ifBlank { "Моя волна" }
+        isCatalog -> "Каталог Tune"
+        store.files.hasReplacement(track) -> context.name.takeIf { it.isNotBlank() && it != "История" } ?: "Локальный трек"
+        else -> context.name.takeIf { it.isNotBlank() && it != "История" }
+    }
+
     private fun beginListen() {
         val item = player.currentMediaItem ?: return
         val track = QueueItems.track(item) ?: return
@@ -687,10 +694,13 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         activeUser?.let { uid ->
             val recorded = store.listening.recordStart(uid, track.id)
             val isRemote = !store.versions.isSyntheticTrackId(track.id)
-            val isCatalog = store.catalogEnabled && (!isRemote || store.versions.isCatalogTrack(track.id))
-            if (recorded || isCatalog || isRemote) {
+            val isCatalog = store.catalogEnabled && (!isRemote || store.versions.isCatalogTrack(track.id) || track.catalog)
+            val sourceLabel = historySourceLabel(track, current.source, isCatalog)
+            val historyRecorded = store.listening.recordHistory(uid, track, sourceLabel)
+            if (recorded || historyRecorded || isCatalog || isRemote) {
                 store.scope.launch(Dispatchers.IO) {
                     if (recorded) store.listening.flushPlayTimes()
+                    if (historyRecorded) store.listening.flushRecentHistory()
                     if (isRemote) optional { store.catalogLibrary.recordRemotePlayTime(uid, track.id) }
                     if (isCatalog) optional { store.catalogLibrary.mutate(uid) { it.recordHistory(track.id) } }
                 }
@@ -710,7 +720,16 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         listen = null
         if (finished) last.position = last.track.duration
         last.uid?.let { uid ->
-            store.scope.launch { optional { store.listening.add(uid, last.track, last.played, last.source.kind == "radio") } }
+            val isCatalog = store.catalogEnabled &&
+                (store.versions.isSyntheticTrackId(last.track.id) || store.versions.isCatalogTrack(last.track.id) || last.track.catalog)
+            store.scope.launch {
+                optional { store.listening.add(uid, last.track, last.played, last.source.kind == "radio") }
+                if (last.played >= 3_000L && isCatalog) {
+                    withContext(Dispatchers.IO) {
+                        optional { store.catalogLibrary.mutate(uid) { it.recordHistory(last.track.id) } }
+                    }
+                }
+            }
         }
         report(last, first = false, finished = finished)
     }

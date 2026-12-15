@@ -6,8 +6,15 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+
+internal data class LocalHistoryEntry(
+    val track: Track,
+    val source: String?,
+    val timestampSec: Long,
+)
 
 internal data class ListeningSummary(
     val duration: Long,
@@ -56,9 +63,13 @@ internal fun summarizeListening(records: Sequence<Pair<Track?, Long>>): Listenin
 
 internal class ListeningHistory(context: Context) : SQLiteOpenHelper(context, "listening.db", null, 1) {
     private val playFile = File(context.filesDir, "play-times.json")
+    private val historyFile = File(context.filesDir, "recent-history.json")
     private val playLock = Any()
+    private val historyLock = Any()
     private var playLoaded = false
+    private var historyLoaded = false
     private val playTimes = mutableMapOf<String, MutableMap<String, Long>>()
+    private val recentHistories = mutableMapOf<String, MutableList<LocalHistoryEntry>>()
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE listens (id INTEGER PRIMARY KEY, account TEXT NOT NULL, track_id TEXT NOT NULL, track TEXT NOT NULL, played INTEGER NOT NULL, timestamp INTEGER NOT NULL, wave INTEGER NOT NULL)")
@@ -68,7 +79,7 @@ internal class ListeningHistory(context: Context) : SQLiteOpenHelper(context, "l
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 
     suspend fun add(uid: String, track: Track, duration: Long, wave: Boolean) = withContext(Dispatchers.IO) {
-        if (duration < 20_000) return@withContext
+        if (duration < 5_000) return@withContext
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -90,7 +101,92 @@ internal class ListeningHistory(context: Context) : SQLiteOpenHelper(context, "l
     }
 
     suspend fun clear(uid: String) = withContext(Dispatchers.IO) {
-        writableDatabase.delete("listens", "account = ?", arrayOf(digest(uid)))
+        val account = digest(uid)
+        writableDatabase.delete("listens", "account = ?", arrayOf(account))
+        synchronized(historyLock) {
+            ensureRecentHistoryLoadedLocked()
+            recentHistories.remove(account)
+        }
+        flushRecentHistory()
+    }
+
+    private fun ensureRecentHistoryLoadedLocked() {
+        if (historyLoaded) return
+        historyLoaded = true
+        if (!historyFile.isFile) return
+        optional {
+            val root = JSONObject(historyFile.readText(Charsets.UTF_8))
+            root.keys().forEach { account ->
+                val arr = root.optJSONArray(account) ?: return@forEach
+                val list = mutableListOf<LocalHistoryEntry>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val track = obj.optJSONObject("track")?.let { Track.parse(it) } ?: continue
+                    val ts = obj.optLong("ts", -1L)
+                    if (ts <= 0L) continue
+                    val source = obj.text("source")
+                    list += LocalHistoryEntry(track, source, ts)
+                }
+                if (list.isNotEmpty()) recentHistories[account] = list
+            }
+        }
+    }
+
+    fun recordHistory(
+        uid: String,
+        track: Track,
+        source: String?,
+        nowSec: Long = System.currentTimeMillis() / 1000L,
+    ): Boolean {
+        if (track.id.isBlank()) return false
+        val account = digest(uid)
+        synchronized(historyLock) {
+            ensureRecentHistoryLoadedLocked()
+            val list = recentHistories.getOrPut(account, ::mutableListOf)
+            val existingIdx = list.indexOfFirst { it.track.id == track.id }
+            val existing = if (existingIdx >= 0) list[existingIdx] else null
+            if (existingIdx == 0 && existing != null && existing.timestampSec >= nowSec &&
+                (source == null || existing.source == source)
+            ) {
+                return false
+            }
+            if (existingIdx >= 0) list.removeAt(existingIdx)
+            val ts = maxOf(nowSec, existing?.timestampSec ?: 0L)
+            val cleanTrack = track.copy(historyDate = null, historySource = null)
+            list.add(0, LocalHistoryEntry(cleanTrack, source ?: existing?.source, ts))
+            list.sortByDescending { it.timestampSec }
+            while (list.size > MAX_RECENT_HISTORY) list.removeAt(list.lastIndex)
+            return true
+        }
+    }
+
+    fun flushRecentHistory() {
+        val snapshot = synchronized(historyLock) {
+            ensureRecentHistoryLoadedLocked()
+            JSONObject().apply {
+                recentHistories.forEach { (account, list) ->
+                    val arr = JSONArray()
+                    list.forEach { entry ->
+                        arr.put(JSONObject().apply {
+                            put("track", entry.track.stored())
+                            put("ts", entry.timestampSec)
+                            if (!entry.source.isNullOrBlank()) put("source", entry.source)
+                        })
+                    }
+                    put(account, arr)
+                }
+            }.toString()
+        }
+        optional { writeFileAtomically(historyFile, snapshot) }
+    }
+
+    fun recentHistory(uid: String, limit: Int = MAX_RECENT_HISTORY): List<LocalHistoryEntry> {
+        if (limit <= 0) return emptyList()
+        val account = digest(uid)
+        synchronized(historyLock) {
+            ensureRecentHistoryLoadedLocked()
+            return recentHistories[account].orEmpty().take(limit)
+        }
     }
 
     private fun ensurePlayTimesLoadedLocked() {
@@ -198,5 +294,9 @@ internal class ListeningHistory(context: Context) : SQLiteOpenHelper(context, "l
                 }
             })
         }
+    }
+
+    companion object {
+        private const val MAX_RECENT_HISTORY = 200
     }
 }
