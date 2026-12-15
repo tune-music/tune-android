@@ -849,19 +849,18 @@ internal class MusicFiles(private val store: MusicStore) {
             progress(100)
             return store.externalAudio.savedSource(track.id) ?: ExternalAudioSource.LMUSIC
         }
-        val hit = store.externalAudio.resolve(track)
-            ?: throw MusicError("Трек не найден в других сервисах", 404)
-        if (hit.isHls) {
-            install(target, id) { out ->
-                store.externalAudio.downloadHlsAudio(hit.url, hit.headers, out)
-            }
-            progress(100)
-        } else {
-            install(target, id) { out ->
-                store.externalAudio.downloadDirectAudio(hit.url, hit.headers, out, MAX_FILE_SIZE, wifi, progress)
+        val (hit, _) = store.externalAudio.resolveAndDownload(track) { candidateHit ->
+            if (candidateHit.isHls) {
+                install(target, id) { out ->
+                    store.externalAudio.downloadHlsAudio(candidateHit.url, candidateHit.headers, out)
+                }
+                progress(100)
+            } else {
+                install(target, id) { out ->
+                    store.externalAudio.downloadDirectAudio(candidateHit.url, candidateHit.headers, out, MAX_FILE_SIZE, wifi, progress)
+                }
             }
         }
-        store.externalAudio.rememberSource(track.id, hit.source)
         return hit.source
     }
 
@@ -872,18 +871,18 @@ internal class MusicFiles(private val store: MusicStore) {
             store.externalAudio.restoreSource(track.id)
             return ResolvedAudio(Uri.fromFile(it))
         }
-        val hit = store.externalAudio.resolve(track) ?: throw MusicError("Трек не найден в других сервисах", 404)
-        val file = if (hit.isHls) {
-            install(directory, cacheId) { output ->
-                store.externalAudio.downloadHlsAudio(hit.url, hit.headers, output)
-            }
-        } else {
-            install(directory, cacheId) { output ->
-                store.externalAudio.downloadDirectAudio(hit.url, hit.headers, output, MAX_FILE_SIZE)
+        val (_, file) = store.externalAudio.resolveAndDownload(track) { candidateHit ->
+            if (candidateHit.isHls) {
+                install(directory, cacheId) { output ->
+                    store.externalAudio.downloadHlsAudio(candidateHit.url, candidateHit.headers, output)
+                }
+            } else {
+                install(directory, cacheId) { output ->
+                    store.externalAudio.downloadDirectAudio(candidateHit.url, candidateHit.headers, output, MAX_FILE_SIZE)
+                }
             }
         }
         trim(directory, file)
-        store.externalAudio.rememberSource(track.id, hit.source)
         return ResolvedAudio(Uri.fromFile(file))
     }
 
@@ -990,7 +989,7 @@ internal class MusicFiles(private val store: MusicStore) {
     }
 
     private companion object {
-        val EXTENSIONS = listOf("mp3", "m4a", "flac", "aac", "ogg", "wav")
+        val EXTENSIONS = listOf("mp3", "m4a", "flac", "aac", "ogg", "wav", "webm")
         const val MAX_FILE_SIZE = 300L * 1024 * 1024
     }
 }
@@ -1018,6 +1017,7 @@ internal fun audioExtension(head: ByteArray): String? {
         tag(0, "ID3") -> "mp3"
         tag(0, "OggS") -> "ogg"
         tag(0, "RIFF") && tag(8, "WAVE") -> "wav"
+        b0 == 0x1a && b1 == 0x45 && (head[2].toInt() and 0xff) == 0xdf && (head[3].toInt() and 0xff) == 0xa3 -> "webm"
         b0 == 0xff && b1 and 0xf6 == 0xf0 -> "aac"
         b0 == 0xff && b1 and 0xe0 == 0xe0 -> "mp3"
         else -> null
