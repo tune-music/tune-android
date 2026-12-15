@@ -739,21 +739,56 @@ internal class ExternalAudio(private val store: MusicStore) {
         return source
     }
 
+    fun pinnedSource(trackId: String): ExternalAudioSource? {
+        val name = store.preferences.getString("pinnedExtSrc:$trackId", null) ?: return null
+        return ExternalAudioSource.entries.firstOrNull { it.name == name }
+    }
+
+    fun pinnedUrl(trackId: String): String? =
+        store.preferences.getString("pinnedExtUrl:$trackId", null)?.takeIf(String::isNotBlank)
+
+    fun pinnedTitle(trackId: String): String? =
+        store.preferences.getString("pinnedExtTitle:$trackId", null)?.takeIf(String::isNotBlank)
+
+    fun pinnedArtist(trackId: String): String? =
+        store.preferences.getString("pinnedExtArtist:$trackId", null)?.takeIf(String::isNotBlank)
+
+    fun pinnedDurationMs(trackId: String): Long =
+        store.preferences.getLong("pinnedExtDur:$trackId", 0L).coerceAtLeast(0L)
+
+    fun hasPinnedVariant(trackId: String): Boolean =
+        pinnedHits.containsKey(trackId) || pinnedSource(trackId) != null
+
     fun pinHit(trackId: String, hit: ExternalAudioHit) {
         pinnedHits[trackId] = hit
         positiveCache[trackId] = hit
         negativeCache.remove(trackId)
+        store.preferences.edit()
+            .putString("pinnedExtSrc:$trackId", hit.source.name)
+            .putString("pinnedExtUrl:$trackId", hit.url)
+            .putString("pinnedExtTitle:$trackId", hit.title)
+            .putString("pinnedExtArtist:$trackId", hit.artist)
+            .putLong("pinnedExtDur:$trackId", hit.durationMs)
+            .apply()
         rememberSource(trackId, hit.source)
     }
 
     fun clearPinnedHit(trackId: String) {
         pinnedHits.remove(trackId)
+        store.preferences.edit()
+            .remove("pinnedExtSrc:$trackId")
+            .remove("pinnedExtUrl:$trackId")
+            .remove("pinnedExtTitle:$trackId")
+            .remove("pinnedExtArtist:$trackId")
+            .remove("pinnedExtDur:$trackId")
+            .apply()
         invalidateCache(trackId)
     }
 
     fun hasPinnedHit(trackId: String): Boolean = pinnedHits.containsKey(trackId)
 
-    fun activeHitUrl(trackId: String): String? = (pinnedHits[trackId] ?: positiveCache[trackId])?.url
+    fun activeHitUrl(trackId: String): String? =
+        pinnedHits[trackId]?.url ?: pinnedUrl(trackId) ?: positiveCache[trackId]?.url
 
     fun invalidateCache(trackId: String) {
         positiveCache.remove(trackId)

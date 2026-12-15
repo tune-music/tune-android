@@ -4677,7 +4677,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 store.files.hasReplacement(track))) {
             item("Версия трека", Symbol.WAVE) { chooseVersion(track) }
         }
-        if (store.externalFallbackEnabled && !store.offline && !store.versions.isSyntheticTrackId(track.id)) {
+        if ((store.externalFallbackEnabled && !store.offline && !store.versions.isSyntheticTrackId(track.id)) ||
+            store.files.hasPinnedExternal(track) || store.externalAudio.hasPinnedVariant(track.id)
+        ) {
             item("Варианты из других сервисов", Symbol.LINK) { showExternalVariants(track) }
         }
         item("Добавить в плейлист", Symbol.PLAYLIST_ADD) { pickPlaylist(listOf(track)) }
@@ -4811,8 +4813,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
             setPadding(style.dp(10), style.dp(8), style.dp(10), style.dp(8))
             background = style.touch(radius = 12)
             isFocusable = true
+            visibility = if (store.offline) View.GONE else View.VISIBLE
             setOnClickListener {
-                if (!loading) loadOptions(true)
+                if (!loading && !store.offline) loadOptions(true)
             }
         }
 
@@ -4852,8 +4855,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         renderOptions = { options ->
             listContainer.removeAllViews()
             val activeUrl = store.externalAudio.activeHitUrl(track.id)
-            val activeSource = store.externalAudio.activeSources.value[track.id]
-            val isPinned = store.externalAudio.hasPinnedHit(track.id)
+            val activeSource = store.externalAudio.activeSources.value[track.id] ?: store.externalAudio.pinnedSource(track.id)
+            val isPinned = store.files.hasPinnedExternal(track) || store.externalAudio.hasPinnedVariant(track.id)
 
             if (isPinned) {
                 listContainer.addView(style.row().apply {
@@ -4865,8 +4868,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     addView(style.line("Автовыбор", 15, style.palette.accentText, bold = true), style.weight())
                     setOnClickListener {
                         dialog.dismiss()
-                        userId?.let { store.files.clearExternalCache(it, track.id) }
-                        store.externalAudio.clearPinnedHit(track.id)
+                        val uid = userId ?: store.profile.value?.uid
+                        if (uid != null) store.files.clearPinnedExternal(uid, track.id)
+                        else store.externalAudio.clearPinnedHit(track.id)
                         if (currentTrack()?.id == track.id) reloadVersion(track.id, resetPosition = true, autoplay = true)
                     }
                 }, style.full())
@@ -4874,10 +4878,36 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
 
             if (options.isEmpty()) {
-                listContainer.addView(style.text("Варианты не найдены", 15, style.palette.muted).apply {
-                    gravity = Gravity.CENTER
-                    setPadding(style.dp(20), style.dp(30), style.dp(20), style.dp(34))
-                }, style.full())
+                val savedSource = if (isPinned) store.externalAudio.pinnedSource(track.id) ?: activeSource else null
+                if (savedSource != null) {
+                    val savedTitle = store.externalAudio.pinnedTitle(track.id) ?: track.title
+                    val savedArtist = store.externalAudio.pinnedArtist(track.id).orEmpty()
+                    val savedDur = store.externalAudio.pinnedDurationMs(track.id)
+                    val badgeBg = androidx.core.graphics.ColorUtils.setAlphaComponent(style.palette.accent, 38)
+                    listContainer.addView(style.row().apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = style.dp(56)
+                        setPadding(style.dp(20), style.dp(8), style.dp(16), style.dp(8))
+                        addView(style.column().apply {
+                            addView(style.line(savedTitle, 15, style.palette.accentText, bold = true))
+                            val dur = if (savedDur > 0) " · ${timeLabel(savedDur)}" else ""
+                            val sub = (savedArtist.ifBlank { savedSource.displayName }) + dur
+                            addView(style.line(sub, 13, style.palette.muted).apply { setPadding(0, style.dp(2), 0, 0) })
+                        }, style.weight())
+                        addView(style.line(savedSource.shortName, 11, style.palette.accentText, bold = true).apply {
+                            background = style.shape(badgeBg, 8)
+                            setPadding(style.dp(8), style.dp(3), style.dp(8), style.dp(3))
+                        }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = style.dp(8) })
+                        addView(IconView(this@MainActivity, Symbol.CHECK, style.palette.accentText).apply { iconSize = 17 },
+                            LinearLayout.LayoutParams(style.dp(22), style.dp(22)).apply { marginStart = style.dp(8) })
+                    }, style.full())
+                } else {
+                    val emptyText = if (store.offline) "Офлайн-режим: сохранённого варианта нет" else "Варианты не найдены"
+                    listContainer.addView(style.text(emptyText, 15, style.palette.muted).apply {
+                        gravity = Gravity.CENTER
+                        setPadding(style.dp(20), style.dp(30), style.dp(20), style.dp(34))
+                    }, style.full())
+                }
             } else {
                 val badgeBg = androidx.core.graphics.ColorUtils.setAlphaComponent(style.palette.accent, 38)
                 options.forEachIndexed { idx, option ->
@@ -4909,7 +4939,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         setOnClickListener {
                             dialog.dismiss()
                             lifecycleScope.launch {
-                                toast("Загружаем: ${cand.source.displayName}…")
+                                toast("Сохраняем: ${cand.source.displayName}…")
                                 val hit = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                     store.externalAudio.resolveOption(option)
                                 }
@@ -4917,7 +4947,21 @@ class MainActivity : ComponentActivity(), Player.Listener {
                                     toast("Этот вариант недоступен")
                                     return@launch
                                 }
-                                userId?.let { store.files.clearExternalCache(it, track.id) }
+                                val uid = userId ?: store.profile.value?.uid
+                                val savedOk = try {
+                                    if (uid != null) {
+                                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                            store.files.savePinnedExternal(uid, track, hit)
+                                        }
+                                    }
+                                    true
+                                } catch (_: Exception) {
+                                    false
+                                }
+                                if (!savedOk) {
+                                    toast("Не удалось сохранить вариант")
+                                    return@launch
+                                }
                                 store.files.remember(listOf(track))
                                 store.externalAudio.pinHit(track.id, hit)
                                 if (currentTrack()?.id == track.id) {
@@ -4960,6 +5004,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val cached = store.externalAudio.cachedOptions(track.id)
         if (cached != null) {
             renderOptions(cached)
+        } else if (store.offline) {
+            renderOptions(emptyList())
         }
 
         dialog = bottomSheet(body, dark = dark, scrollContent = false).apply {
@@ -4968,7 +5014,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         dialog.show()
         dialog.window?.setLayout(-1, -2)
 
-        if (cached == null) {
+        if (cached == null && !store.offline) {
             loadOptions(false)
         }
     }
