@@ -497,6 +497,7 @@ internal class Ynison(private val store: MusicStore) {
             if (!current()) throw CancellationException()
             val kind = playback.entity.lowercase(java.util.Locale.ROOT)
             val source = PlayContext(kind, playback.item.takeIf(String::isNotBlank), "С другого устройства")
+            store.files.remember(available.map { it.second })
             player.setMediaItems(available.map { (_, track) -> QueueItems.make(track, source, account) }, target, position())
         }
         if (player.playbackState == Player.STATE_IDLE) player.prepare()

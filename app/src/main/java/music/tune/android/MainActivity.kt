@@ -4725,7 +4725,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     for (index in 0 until player.mediaItemCount) {
                         val item = player.getMediaItemAt(index)
                         val queued = QueueItems.track(item) ?: continue
-                        if (queued.id == track.id) player.replaceMediaItem(index, QueueItems.make(update(queued), QueueItems.context(item)))
+                        if (queued.id == track.id) {
+                            val updated = update(queued)
+                            store.files.remember(listOf(updated))
+                            player.replaceMediaItem(index, QueueItems.make(updated, QueueItems.context(item)))
+                        }
                     }
                 }
                 home = home?.let { it.copy(recent = it.recent.map(::update)) }

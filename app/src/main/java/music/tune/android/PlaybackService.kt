@@ -185,7 +185,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                     store.files.resolve(uid, track.id, false)
                 }
             },
-            sleepAtEnd = { sleepAtEnd })
+            sleepAtEnd = { sleepAtEnd },
+            ignoreFade = { track ->
+                track.id in store.externalAudio.activeSources.value || store.files.hasReplacement(track)
+            })
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
             .setAction(MainActivity.OPEN_PLAYER).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -543,6 +546,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             val available = store.files.downloaded().shuffled()
             val uid = activeUser
             if (uid != null && available.isNotEmpty()) {
+                store.files.remember(available)
                 player.setMediaItems(available.map { QueueItems.make(it, from.copy(wave = null), uid) }, 0, 0)
                 player.prepare()
                 player.play()
