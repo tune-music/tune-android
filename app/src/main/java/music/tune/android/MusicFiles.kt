@@ -770,6 +770,10 @@ internal class MusicFiles(private val store: MusicStore) {
         val savedPreference = selectedVersion(uid, track)
         val preference = if (savedPreference == "alternate" && !store.allowsPluginAudio(uid, track)) "auto" else savedPreference
         val offline = store.offline
+        if (store.externalAudio.hasPinnedHit(track) && !offline && !store.versions.isSyntheticTrackId(track)) {
+            val pinnedMeta = knownTracks[track] ?: Track(id = track, title = "", artists = emptyList(), duration = 0L)
+            return mark(resolveExternal(uid, pinnedMeta, streamDirectory(uid), forceFile), external = true)
+        }
         if (preference == "auto" || preference == "local") local(uid, track)?.let { return mark(ResolvedAudio(Uri.fromFile(it))) }
         val alternatives = if (preference == "original") emptyList() else alternateSources(uid, track)
         val edition = if (preference == "alternate" || alternatives.isNotEmpty()) AudioEdition.ALTERNATE else AudioEdition.ORIGINAL

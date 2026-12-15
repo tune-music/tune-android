@@ -30,9 +30,12 @@ class LoginActivity : ComponentActivity() {
     private val addingAccount by lazy { intent.getBooleanExtra(ADD_ACCOUNT, false) }
     private val vkLogin by lazy { intent.getBooleanExtra(VK_LOGIN, false) }
     private val vkExecutor = Executors.newSingleThreadExecutor()
+    private val vkHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var vkPollRunnable: Runnable? = null
     private var state = ""
     private var finished = false
     @Volatile private var vkExchanging = false
+    @Volatile private var lastTriedVkCookie = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,7 +92,14 @@ class LoginActivity : ComponentActivity() {
                 }, LinearLayout.LayoutParams(0, -2, 1f))
                 addView(ui.text("Вход во ВКонтакте", 17, bold = true).apply { gravity = Gravity.CENTER },
                     LinearLayout.LayoutParams(0, -2, 2f))
-                addView(android.view.View(this@LoginActivity), LinearLayout.LayoutParams(0, 1, 1f))
+                addView(ui.text("Готово", 16, ui.palette.accentText, bold = true).apply {
+                    gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                    minHeight = ui.dp(48)
+                    setPadding(0, ui.dp(8), ui.dp(16), ui.dp(8))
+                    background = ui.touch()
+                    isFocusable = true
+                    setOnClickListener { tryFinishVkLogin(manual = true) }
+                }, LinearLayout.LayoutParams(0, -2, 1f))
             }, ui.full())
         }
         val cookieManager = CookieManager.getInstance().apply { setAcceptCookie(true) }
@@ -108,30 +118,14 @@ class LoginActivity : ComponentActivity() {
                     return uri.scheme != "https" || VK_DOMAINS.none { host == it || host.endsWith(".$it") }
                 }
 
+                override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    tryFinishVkLogin(manual = false, url = url)
+                }
+
                 override fun onPageFinished(view: WebView, url: String?) {
                     super.onPageFinished(view, url)
-                    if (finished || vkExchanging) return
-                    val merged = mergedVkCookie(cookieManager)
-                    if ("remixsid=" !in merged) return
-                    vkExchanging = true
-                    vkExecutor.execute {
-                        val session = ExternalAudio.exchangeVkWebToken(merged)
-                        vkExchanging = false
-                        if (session != null && !finished && !isFinishing && !isDestroyed) {
-                            finished = true
-                            runOnUiThread {
-                                setResult(
-                                    Activity.RESULT_OK,
-                                    Intent()
-                                        .putExtra(VK_COOKIE, session.cookie)
-                                        .putExtra(VK_TOKEN, session.token)
-                                        .putExtra(VK_EXPIRES, session.expiresSec)
-                                        .putExtra(VK_USER_NAME, session.userName),
-                                )
-                                finish()
-                            }
-                        }
-                    }
+                    tryFinishVkLogin(manual = false, url = url)
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -144,16 +138,87 @@ class LoginActivity : ComponentActivity() {
         web = browser
         page.addView(browser, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(page, FrameLayout.LayoutParams(-1, -1))
+        vkPollRunnable?.let(vkHandler::removeCallbacks)
+        val poller = object : Runnable {
+            override fun run() {
+                if (finished || isFinishing || isDestroyed || web !== browser) return
+                tryFinishVkLogin(manual = false, url = browser.url)
+                vkHandler.postDelayed(this, 1_200L)
+            }
+        }
+        vkPollRunnable = poller
         cookieManager.removeAllCookies {
             if (!isFinishing && !isDestroyed && web === browser) {
                 browser.loadUrl("https://m.vk.ru/")
+                vkHandler.postDelayed(poller, 1_500L)
+            }
+        }
+    }
+
+    private fun tryFinishVkLogin(manual: Boolean, url: String? = web?.url) {
+        if (finished) return
+        if (vkExchanging) {
+            if (manual) Toast.makeText(this, "Проверяем вход…", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cookieManager = CookieManager.getInstance()
+        val merged = mergedVkCookie(cookieManager)
+        val hasSession = "remixsid=" in merged || "remixdsid=" in merged || "remixnsid=" in merged
+        if (!hasSession) {
+            if (manual) Toast.makeText(this, "Сначала войдите в аккаунт ВКонтакте", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!manual && merged == lastTriedVkCookie) return
+        lastTriedVkCookie = merged
+        vkExchanging = true
+        vkExecutor.execute {
+            val session = ExternalAudio.exchangeVkWebToken(merged)
+            vkExchanging = false
+            runOnUiThread {
+                if (finished || isFinishing || isDestroyed) return@runOnUiThread
+                if (session != null) {
+                    finished = true
+                    vkPollRunnable?.let(vkHandler::removeCallbacks)
+                    setResult(
+                        Activity.RESULT_OK,
+                        Intent()
+                            .putExtra(VK_COOKIE, session.cookie)
+                            .putExtra(VK_TOKEN, session.token)
+                            .putExtra(VK_EXPIRES, session.expiresSec)
+                            .putExtra(VK_USER_NAME, session.userName),
+                    )
+                    finish()
+                } else {
+                    val path = url.orEmpty()
+                    if (manual || "/feed" in path || "/audio" in path || "/menu" in path) {
+                        Toast.makeText(
+                            this@LoginActivity,
+                            "Не удалось завершить вход во ВКонтакте, попробуйте ещё раз",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
             }
         }
     }
 
     private fun mergedVkCookie(cookieManager: CookieManager): String {
+        try {
+            cookieManager.flush()
+        } catch (_: Throwable) {
+        }
         val pairs = linkedMapOf<String, String>()
-        for (domain in listOf("https://vk.ru", "https://login.vk.ru", "https://vk.com", "https://login.vk.com")) {
+        val hosts = listOf(
+            "https://vk.ru",
+            "https://m.vk.ru",
+            "https://login.vk.ru",
+            "https://id.vk.ru",
+            "https://vk.com",
+            "https://m.vk.com",
+            "https://login.vk.com",
+            "https://id.vk.com",
+        )
+        for (domain in hosts) {
             val raw = cookieManager.getCookie(domain).orEmpty()
             for (part in raw.split(';')) {
                 val eq = part.indexOf('=')
@@ -260,6 +325,8 @@ class LoginActivity : ComponentActivity() {
     }
 
     private fun closeWeb() {
+        vkPollRunnable?.let(vkHandler::removeCallbacks)
+        vkPollRunnable = null
         web?.let { browser ->
             (browser.parent as? LinearLayout)?.removeView(browser)
             browser.destroy()
@@ -268,6 +335,8 @@ class LoginActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        vkPollRunnable?.let(vkHandler::removeCallbacks)
+        vkPollRunnable = null
         vkExecutor.shutdownNow()
         closeWeb()
         super.onDestroy()
@@ -282,7 +351,19 @@ class LoginActivity : ComponentActivity() {
         internal const val VK_EXPIRES = "music.tune.android.vk_expires"
         internal const val VK_USER_NAME = "music.tune.android.vk_user_name"
         private val DOMAINS = listOf("yandex.ru", "yandex.com", "yandex.kz", "ya.ru")
-        private val VK_DOMAINS = listOf("vk.ru", "vk.com", "vk.me", "id.vk.com", "id.vk.ru", "login.vk.ru", "login.vk.com")
+        private val VK_DOMAINS = listOf(
+            "vk.ru",
+            "vk.com",
+            "vk.me",
+            "id.vk.com",
+            "id.vk.ru",
+            "login.vk.ru",
+            "login.vk.com",
+            "vkid.ru",
+            "mail.ru",
+            "my.mail.ru",
+            "account.mail.ru",
+        )
     }
 }
 

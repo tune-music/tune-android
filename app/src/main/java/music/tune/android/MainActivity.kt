@@ -4784,10 +4784,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    internal fun reloadVersion(trackId: String, resetPosition: Boolean = false) {
+    internal fun reloadVersion(trackId: String, resetPosition: Boolean = false, autoplay: Boolean = false) {
         val args = Bundle().apply {
             putString("track", trackId)
             putBoolean("reset", resetPosition)
+            putBoolean("autoplay", autoplay)
         }
         controller?.sendCustomCommand(androidx.media3.session.SessionCommand(QueueItems.RELOAD_VERSION, Bundle.EMPTY), args)
     }
@@ -4926,9 +4927,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                                 return@launch
                             }
                             userId?.let { store.files.clearExternalCache(it, track.id) }
+                            store.files.remember(listOf(track))
                             store.externalAudio.pinHit(track.id, hit)
                             if (currentTrack()?.id == track.id) {
-                                reloadVersion(track.id, resetPosition = true)
+                                reloadVersion(track.id, resetPosition = true, autoplay = true)
                             } else {
                                 playTracks(listOf(track), 0, PlayContext(name = track.title))
                             }
