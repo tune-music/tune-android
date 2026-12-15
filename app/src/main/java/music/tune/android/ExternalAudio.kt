@@ -196,8 +196,15 @@ internal fun unescapeHtml(text: String): String {
     }
 }
 
+private val COMBINING_MARKS = Regex("\\p{M}+")
+
 internal fun normalizeAudioText(text: String): String =
-    text.lowercase(Locale.ROOT).replace('ё', 'е').replace(AUDIO_NON_ALNUM, " ").trim()
+    java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFC)
+        .lowercase(Locale.ROOT)
+        .replace('ё', 'е')
+        .replace(COMBINING_MARKS, "")
+        .replace(AUDIO_NON_ALNUM, " ")
+        .trim()
 
 internal fun stripTrackParens(text: String): String =
     text.replace(PARENS_SUFFIX, " ").replace(Regex("\\s+"), " ").trim()
@@ -401,7 +408,7 @@ internal class ExternalAudio(private val store: MusicStore) {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(16, TimeUnit.SECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
         .build()
     private val scJsClient = client.newBuilder()
@@ -457,40 +464,51 @@ internal class ExternalAudio(private val store: MusicStore) {
         return source
     }
 
-    fun resolve(track: Track): ExternalAudioHit? {
+    fun invalidateCache(trackId: String) {
+        positiveCache.remove(trackId)
+        negativeCache.remove(trackId)
+        clearActive(trackId)
+    }
+
+    fun resolve(track: Track, exclude: Set<ExternalAudioSource> = emptySet()): ExternalAudioHit? {
         val now = System.currentTimeMillis()
-        positiveCache[track.id]?.takeIf { now - it.fetchedAtMs < HIT_TTL_MS }?.let { cached ->
-            _activeSources.value = _activeSources.value + (track.id to cached.source)
+        positiveCache[track.id]?.takeIf { now - it.fetchedAtMs < HIT_TTL_MS && it.source !in exclude }?.let { cached ->
             return cached
         }
-        negativeCache[track.id]?.takeIf { now - it < MISS_TTL_MS }?.let {
-            clearActive(track.id)
-            return null
+        if (exclude.isEmpty()) {
+            negativeCache[track.id]?.takeIf { now - it < MISS_TTL_MS }?.let {
+                clearActive(track.id)
+                return null
+            }
         }
 
-        val query = "${track.artists.firstOrNull()?.title.orEmpty()} ${track.title}".trim()
+        val artistPrefix = track.artists.firstOrNull()?.title.orEmpty()
+        val query = "$artistPrefix ${track.title}".trim()
         if (query.isBlank()) return null
 
-        var hit = raceProviders(tier1Providers(track, query, includeSoundCloud = true))
-            ?: raceProviders(listOf(
-                { tryAudius(track, query) },
-                { tryInvidiousAuto(track, query) },
-            ))
+        var hit = resolveQuery(track, query, exclude, includeTier2 = true, includeSoundCloud = true)
         if (hit == null) {
             val stripped = stripTrackParens(track.title)
             if (stripped.isNotBlank() && stripped != track.title) {
-                val fallbackQuery = "${track.artists.firstOrNull()?.title.orEmpty()} $stripped".trim()
+                val fallbackQuery = "$artistPrefix $stripped".trim()
                 if (fallbackQuery.isNotBlank() && fallbackQuery != query) {
-                    hit = raceProviders(tier1Providers(track, fallbackQuery, includeSoundCloud = false))
+                    hit = resolveQuery(track, fallbackQuery, exclude, includeTier2 = false, includeSoundCloud = false)
                 }
+            }
+        }
+        if (hit == null) {
+            val folded = java.text.Normalizer.normalize(query, java.text.Normalizer.Form.NFC)
+                .replace('ё', 'е')
+                .replace('Ё', 'Е')
+            if (folded != query && folded.isNotBlank()) {
+                hit = resolveQuery(track, folded, exclude, includeTier2 = false, includeSoundCloud = false)
             }
         }
 
         if (hit != null) {
             positiveCache[track.id] = hit
             negativeCache.remove(track.id)
-            _activeSources.value = _activeSources.value + (track.id to hit.source)
-        } else {
+        } else if (exclude.isEmpty()) {
             positiveCache.remove(track.id)
             negativeCache[track.id] = now
             clearActive(track.id)
@@ -498,15 +516,65 @@ internal class ExternalAudio(private val store: MusicStore) {
         return hit
     }
 
-    private fun tier1Providers(track: Track, query: String, includeSoundCloud: Boolean): List<() -> ExternalAudioHit?> = buildList {
-        add { tryMp3Uk(track, query) }
-        add { tryHitmotop(track, query) }
-        add { tryLMusic(track, query) }
-        add { tryMp3Pm(track, query) }
-        add { tryJioSaavn(track, query) }
-        if (includeSoundCloud) add { trySoundCloud(track, query) }
-        add { tryYouTubeMusic(track, query) }
+    fun <T> resolveAndDownload(track: Track, download: (ExternalAudioHit) -> T): Pair<ExternalAudioHit, T> {
+        val failed = mutableSetOf<ExternalAudioSource>()
+        var lastError: MusicError? = null
+        for (attempt in 0 until 3) {
+            val hit = resolve(track, exclude = failed) ?: break
+            try {
+                val result = download(hit)
+                rememberSource(track.id, hit.source)
+                return hit to result
+            } catch (error: IOException) {
+                failed.add(hit.source)
+                positiveCache.remove(track.id)
+                clearActive(track.id)
+                lastError = (error as? MusicError) ?: MusicError("Ошибка загрузки трека", cause = error)
+            }
+        }
+        if (failed.isEmpty()) {
+            throw MusicError("Трек не найден в других сервисах", 404)
+        }
+        negativeCache[track.id] = System.currentTimeMillis()
+        clearActive(track.id)
+        throw lastError ?: MusicError("Трек не найден в других сервисах", 404)
     }
+
+    private fun resolveQuery(
+        track: Track,
+        query: String,
+        exclude: Set<ExternalAudioSource>,
+        includeTier2: Boolean,
+        includeSoundCloud: Boolean,
+    ): ExternalAudioHit? {
+        val tier1 = tierProviders(
+            exclude,
+            listOfNotNull(
+                ExternalAudioSource.MP3UK to { tryMp3Uk(track, query) },
+                ExternalAudioSource.HITMOTOP to { tryHitmotop(track, query) },
+                ExternalAudioSource.LMUSIC to { tryLMusic(track, query) },
+                ExternalAudioSource.MP3PM to { tryMp3Pm(track, query) },
+                ExternalAudioSource.JIOSAAVN to { tryJioSaavn(track, query) },
+                if (includeSoundCloud) ExternalAudioSource.SOUNDCLOUD to { trySoundCloud(track, query) } else null,
+            ),
+        )
+        raceProviders(tier1)?.let { return it }
+        if (!includeTier2) return null
+        val tier2 = tierProviders(
+            exclude,
+            listOf(
+                ExternalAudioSource.AUDIUS to { tryAudius(track, query) },
+                ExternalAudioSource.YOUTUBE_MUSIC to { tryYouTubeMusic(track, query) },
+                ExternalAudioSource.INVIDIOUS to { tryInvidiousAuto(track, query) },
+            ),
+        )
+        return raceProviders(tier2)
+    }
+
+    private fun tierProviders(
+        exclude: Set<ExternalAudioSource>,
+        entries: List<Pair<ExternalAudioSource, () -> ExternalAudioHit?>>,
+    ): List<() -> ExternalAudioHit?> = entries.filter { it.first !in exclude }.map { it.second }
 
     private fun raceProviders(providers: List<() -> ExternalAudioHit?>): ExternalAudioHit? {
         if (providers.isEmpty()) return null
@@ -628,9 +696,14 @@ internal class ExternalAudio(private val store: MusicStore) {
         }
     }
 
-    private fun probeStream(url: String, headers: Map<String, String>): StreamProbeResult {
+    private fun probeStream(
+        url: String,
+        headers: Map<String, String>,
+        requireFullGet: Boolean = false,
+    ): StreamProbeResult {
         if (!url.startsWith("https://")) return StreamProbeResult(false, false)
-        val builder = Request.Builder().url(url).get().header("Range", "bytes=0-1")
+        val builder = Request.Builder().url(url).get()
+        if (!requireFullGet) builder.header("Range", "bytes=0-1")
         headers.forEach { (k, v) -> builder.header(k, v) }
         return try {
             executeCall(builder.build()).use { response ->
@@ -642,7 +715,8 @@ internal class ExternalAudio(private val store: MusicStore) {
                 }
                 val ok = ct.isEmpty() || ct.startsWith("audio/") || ct == "video/mp4" ||
                     ct == "application/octet-stream" || ct == "binary/octet-stream"
-                StreamProbeResult(ok, supportsRange = (code == 206))
+                val supportsRange = if (requireFullGet) true else (code == 206)
+                StreamProbeResult(ok, supportsRange = supportsRange)
             }
         } catch (_: IOException) {
             StreamProbeResult(false, false)
@@ -956,7 +1030,7 @@ internal class ExternalAudio(private val store: MusicStore) {
             }.thenByDescending { it.optInt("bitrate", 0) }).firstOrNull() ?: continue
             val streamUrl = audio.text("url")?.takeIf { it.startsWith("https://") } ?: continue
             val headers = mapOf("User-Agent" to ua)
-            val probe = probeStream(streamUrl, headers)
+            val probe = probeStream(streamUrl, headers, requireFullGet = true)
             if (probe.ok) {
                 return ExternalAudioHit(
                     source = ExternalAudioSource.YOUTUBE_MUSIC,

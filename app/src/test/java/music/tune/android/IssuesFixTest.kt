@@ -320,4 +320,27 @@ class IssuesFixTest {
         assertEquals("Выкл", AutoDownloadPlaylistPolicy.ownSummary(own, state))
         assertTrue(AutoDownloadPlaylistPolicy.isEnabled(saved, isOwnPlaylist = false, state))
     }
+
+    @Test
+    fun normalizeAndScoreHandlesNfdCyrillicDiacriticsAndWebmHeader() {
+        assertEquals("темный принц", normalizeAudioText("те\u0308мный принц"))
+
+        val mp3ukNfdHtml = """
+            <div class="track-item fx-row" data-track="/load/test123.mp3" data-title="овердоз [29-33Hz, Screwed]" data-artist="т&#x0435;&#x0308;мный принц (By Sinewave sound)">
+                <div class="track-time">01:39</div>
+            </div>
+        """.trimIndent().replace("&#x0435;&#x0308;", "\u0435\u0308")
+        val parsed = parseMp3UkHtml(mp3ukNfdHtml, "https://temnyy-prints-overdoz.mp3uk.net/")
+        assertEquals(1, parsed.size)
+
+        val track = Track(
+            id = "ov1",
+            title = "овердоз",
+            artists = listOf(Card(Kind.ARTIST, "a1", "тёмный принц")),
+            duration = 90_000L,
+        )
+        assertTrue(scoreExternalCandidate(track, parsed[0]) >= 60)
+
+        assertEquals("webm", audioExtension(byteArrayOf(0x1a, 0x45, 0xdf.toByte(), 0xa3.toByte())))
+    }
 }
