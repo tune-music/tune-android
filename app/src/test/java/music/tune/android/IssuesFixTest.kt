@@ -343,4 +343,108 @@ class IssuesFixTest {
 
         assertEquals("webm", audioExtension(byteArrayOf(0x1a, 0x45, 0xdf.toByte(), 0xa3.toByte())))
     }
+
+    @Test
+    fun parseHlsSegmentsAndDecryptMpegTsAudio() {
+        val m3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA-SEQUENCE:10
+            #EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/key1",IV=0x000102030405060708090a0b0c0d0e0f
+            #EXTINF:5.0,
+            seg1.ts
+            #EXT-X-KEY:METHOD=AES-128,URI="/key2"
+            #EXTINF:5.0,
+            https://cdn.example/seg2.ts
+            #EXT-X-KEY:METHOD=NONE
+            #EXTINF:5.0,
+            seg3.ts
+        """.trimIndent()
+        val segments = parseHlsSegments(m3u8, "https://cdn.example/dir/index.m3u8")
+        assertEquals(3, segments.size)
+        assertEquals("https://cdn.example/dir/seg1.ts", segments[0].url)
+        assertEquals("https://cdn.example/key1", segments[0].keyUrl)
+        assertTrue(segments[0].iv.contentEquals(byteArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)))
+        assertEquals("https://cdn.example/seg2.ts", segments[1].url)
+        assertEquals("https://cdn.example/key2", segments[1].keyUrl)
+        assertEquals(null, segments[1].iv)
+        assertEquals(11L, segments[1].sequence)
+        assertTrue((segments[1].iv ?: hlsSequenceIv(segments[1].sequence)).contentEquals(hlsSequenceIv(11L)))
+        assertEquals(null, segments[2].keyUrl)
+
+        val unsupported = parseHlsSegments(
+            "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXTINF:5.0,\ns.ts",
+            "https://cdn.example/index.m3u8",
+        )
+        assertEquals(0, unsupported.size)
+
+        val adtsPayload = byteArrayOf(0xff.toByte(), 0xf1.toByte(), 0x50, 0x80.toByte(), 0x02, 0x1f, 0xfc.toByte(), 0x21)
+        val pes = byteArrayOf(
+            0x00, 0x00, 0x01, 0xc0.toByte(),
+            0x00, (3 + adtsPayload.size).toByte(),
+            0x80.toByte(), 0x00, 0x00,
+        ) + adtsPayload
+        val packet = ByteArray(188) { 0xff.toByte() }
+        packet[0] = 0x47
+        packet[1] = 0x41
+        packet[2] = 0x01
+        packet[3] = 0x10
+        pes.copyInto(packet, destinationOffset = 4)
+
+        val key = ByteArray(16) { (it + 1).toByte() }
+        val iv = hlsSequenceIv(11L)
+        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(key, "AES"),
+            javax.crypto.spec.IvParameterSpec(iv),
+        )
+        val encrypted = cipher.doFinal(packet)
+        val decrypted = decryptAes128Cbc(encrypted, key, iv)
+        assertTrue(isMpegTsPacketStream(decrypted))
+
+        val out = java.io.ByteArrayOutputStream()
+        extractMpegTsAudio(decrypted, intArrayOf(-1), out)
+        val extracted = out.toByteArray()
+        assertTrue(extracted.copyOfRange(0, adtsPayload.size).contentEquals(adtsPayload))
+        assertEquals("aac", audioExtension(extracted))
+    }
+
+    @Test
+    fun scoreLooseCandidateRanksExactAboveRemixAndRejectsUnrelated() {
+        val track = Track(
+            id = "ov2",
+            title = "овердоз",
+            artists = listOf(Card(Kind.ARTIST, "a1", "тёмный принц")),
+            duration = 90_000L,
+        )
+        val exact = ExternalAudioCandidate(
+            id = "vk1",
+            source = ExternalAudioSource.VK,
+            title = "овердоз",
+            artist = "тёмный принц",
+            durationMs = 90_000L,
+            streamUrl = "https://example.invalid/exact.m3u8",
+        )
+        val slowed = ExternalAudioCandidate(
+            id = "sc1",
+            source = ExternalAudioSource.SOUNDCLOUD,
+            title = "овердоз (slowed + reverb)",
+            artist = "тёмный принц",
+            durationMs = 108_000L,
+            streamUrl = "https://example.invalid/slowed.mp3",
+        )
+        val unrelated = ExternalAudioCandidate(
+            id = "m1",
+            source = ExternalAudioSource.MP3UK,
+            title = "совершенно другая песня",
+            artist = "неизвестный",
+            durationMs = 200_000L,
+            streamUrl = "https://example.invalid/other.mp3",
+        )
+        val exactScore = scoreLooseCandidate(track, exact)
+        val slowedScore = scoreLooseCandidate(track, slowed)
+        assertTrue(exactScore >= 60)
+        assertTrue(slowedScore in 1 until exactScore)
+        assertEquals(-1, scoreLooseCandidate(track, unrelated))
+    }
 }

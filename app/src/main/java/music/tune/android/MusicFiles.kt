@@ -751,6 +751,12 @@ internal class MusicFiles(private val store: MusicStore) {
         }
     }
 
+    fun clearExternalCache(uid: String, trackId: String) {
+        val dir = streamDirectory(uid)
+        val cacheId = key(trackId, "external")
+        EXTENSIONS.forEach { ext -> File(dir, "$cacheId.$ext").delete() }
+    }
+
     fun resolve(uid: String, track: String, forceFile: Boolean): Uri = resolveAudio(uid, track, forceFile).uri
 
     // Called by ExoPlayer on its loader thread, including when it preloads a new item.
