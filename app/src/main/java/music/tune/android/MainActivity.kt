@@ -4799,9 +4799,25 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val body = style.column()
         lateinit var dialog: android.app.Dialog
         var closed = false
+        var loading = false
+
+        val listContainer = style.column()
+        lateinit var renderOptions: (List<ExternalAudioOption>) -> Unit
+        lateinit var loadOptions: (Boolean) -> Unit
+
+        val refreshButton = style.line("Обновить", 14, style.palette.muted, bold = true).apply {
+            gravity = Gravity.CENTER
+            minHeight = style.dp(40)
+            setPadding(style.dp(10), style.dp(8), style.dp(10), style.dp(8))
+            background = style.touch(radius = 12)
+            isFocusable = true
+            setOnClickListener {
+                if (!loading) loadOptions(true)
+            }
+        }
 
         val header = style.row().apply {
-            setPadding(style.dp(20), style.dp(18), style.dp(16), style.dp(12))
+            setPadding(style.dp(20), style.dp(18), style.dp(12), style.dp(12))
             addView(style.column().apply {
                 addView(style.line("Варианты трека", 19, style.palette.text, bold = true))
                 val subtitle = listOf(track.artistText, track.title).filter(String::isNotBlank).joinToString(" — ")
@@ -4811,10 +4827,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     })
                 }
             }, style.weight())
+            addView(refreshButton)
             addView(style.line("Закрыть", 15, style.palette.accentText, bold = true).apply {
                 gravity = Gravity.CENTER
                 minHeight = style.dp(40)
-                setPadding(style.dp(12), style.dp(8), style.dp(12), style.dp(8))
+                setPadding(style.dp(10), style.dp(8), style.dp(12), style.dp(8))
                 background = style.touch(radius = 12)
                 isFocusable = true
                 setOnClickListener { dialog.dismiss() }
@@ -4823,7 +4840,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
         body.addView(header, style.full())
         body.addView(style.divider(), style.full(1))
 
-        val listContainer = style.column()
         val scroller = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -4833,31 +4849,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val maxHeight = (usable.height() * 62) / 100
         body.addView(scroller, LinearLayout.LayoutParams(-1, maxHeight))
 
-        val loadingRow = style.row().apply {
-            gravity = Gravity.CENTER
-            setPadding(style.dp(20), style.dp(28), style.dp(20), style.dp(28))
-            addView(android.widget.ProgressBar(this@MainActivity).apply {
-                isIndeterminate = true
-            }, LinearLayout.LayoutParams(style.dp(24), style.dp(24)))
-            addView(style.text("Ищем варианты…", 15, style.palette.muted).apply {
-                setPadding(style.dp(12), 0, 0, 0)
-            })
-        }
-        listContainer.addView(loadingRow, style.full())
-
-        dialog = bottomSheet(body, dark = dark, scrollContent = false).apply {
-            setOnDismissListener { closed = true }
-        }
-        dialog.show()
-        dialog.window?.setLayout(-1, -2)
-
-        lifecycleScope.launch {
-            val options = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                store.externalAudio.searchAllOptions(track)
-            }
-            if (closed || !dialog.isShowing) return@launch
+        renderOptions = { options ->
             listContainer.removeAllViews()
-
             val activeUrl = store.externalAudio.activeHitUrl(track.id)
             val activeSource = store.externalAudio.activeSources.value[track.id]
             val isPinned = store.externalAudio.hasPinnedHit(track.id)
@@ -4874,7 +4867,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         dialog.dismiss()
                         userId?.let { store.files.clearExternalCache(it, track.id) }
                         store.externalAudio.clearPinnedHit(track.id)
-                        if (currentTrack()?.id == track.id) reloadVersion(track.id, resetPosition = true)
+                        if (currentTrack()?.id == track.id) reloadVersion(track.id, resetPosition = true, autoplay = true)
                     }
                 }, style.full())
                 listContainer.addView(style.divider(), style.full(1).apply { marginStart = style.dp(20) })
@@ -4885,59 +4878,98 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     gravity = Gravity.CENTER
                     setPadding(style.dp(20), style.dp(30), style.dp(20), style.dp(34))
                 }, style.full())
-                return@launch
-            }
-
-            val badgeBg = androidx.core.graphics.ColorUtils.setAlphaComponent(style.palette.accent, 38)
-            options.forEachIndexed { idx, option ->
-                if (idx > 0) {
-                    listContainer.addView(style.divider(), style.full(1).apply { marginStart = style.dp(20) })
-                }
-                val cand = option.candidate
-                val isSelected = if (activeUrl != null) cand.streamUrl == activeUrl else cand.source == activeSource && idx == 0
-                listContainer.addView(style.row().apply {
-                    gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = style.dp(56)
-                    setPadding(style.dp(20), style.dp(8), style.dp(16), style.dp(8))
-                    background = style.touch()
-                    isFocusable = true
-                    addView(style.column().apply {
-                        addView(style.line(cand.title, 15, if (isSelected) style.palette.accentText else style.palette.text, bold = true))
-                        val dur = if (cand.durationMs > 0) " · ${timeLabel(cand.durationMs)}" else ""
-                        val sub = (cand.artist.ifBlank { cand.source.displayName }) + dur
-                        addView(style.line(sub, 13, style.palette.muted).apply { setPadding(0, style.dp(2), 0, 0) })
-                    }, style.weight())
-                    addView(style.line(cand.source.shortName, 11, style.palette.accentText, bold = true).apply {
-                        background = style.shape(badgeBg, 8)
-                        setPadding(style.dp(8), style.dp(3), style.dp(8), style.dp(3))
-                    }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = style.dp(8) })
-                    if (isSelected) {
-                        addView(IconView(this@MainActivity, Symbol.CHECK, style.palette.accentText).apply { iconSize = 17 },
-                            LinearLayout.LayoutParams(style.dp(22), style.dp(22)).apply { marginStart = style.dp(8) })
+            } else {
+                val badgeBg = androidx.core.graphics.ColorUtils.setAlphaComponent(style.palette.accent, 38)
+                options.forEachIndexed { idx, option ->
+                    if (idx > 0) {
+                        listContainer.addView(style.divider(), style.full(1).apply { marginStart = style.dp(20) })
                     }
-                    setOnClickListener {
-                        dialog.dismiss()
-                        lifecycleScope.launch {
-                            toast("Загружаем: ${cand.source.displayName}…")
-                            val hit = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                store.externalAudio.resolveOption(option)
-                            }
-                            if (hit == null) {
-                                toast("Этот вариант недоступен")
-                                return@launch
-                            }
-                            userId?.let { store.files.clearExternalCache(it, track.id) }
-                            store.files.remember(listOf(track))
-                            store.externalAudio.pinHit(track.id, hit)
-                            if (currentTrack()?.id == track.id) {
-                                reloadVersion(track.id, resetPosition = true, autoplay = true)
-                            } else {
-                                playTracks(listOf(track), 0, PlayContext(name = track.title))
+                    val cand = option.candidate
+                    val isSelected = if (activeUrl != null) cand.streamUrl == activeUrl else cand.source == activeSource && idx == 0
+                    listContainer.addView(style.row().apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = style.dp(56)
+                        setPadding(style.dp(20), style.dp(8), style.dp(16), style.dp(8))
+                        background = style.touch()
+                        isFocusable = true
+                        addView(style.column().apply {
+                            addView(style.line(cand.title, 15, if (isSelected) style.palette.accentText else style.palette.text, bold = true))
+                            val dur = if (cand.durationMs > 0) " · ${timeLabel(cand.durationMs)}" else ""
+                            val sub = (cand.artist.ifBlank { cand.source.displayName }) + dur
+                            addView(style.line(sub, 13, style.palette.muted).apply { setPadding(0, style.dp(2), 0, 0) })
+                        }, style.weight())
+                        addView(style.line(cand.source.shortName, 11, style.palette.accentText, bold = true).apply {
+                            background = style.shape(badgeBg, 8)
+                            setPadding(style.dp(8), style.dp(3), style.dp(8), style.dp(3))
+                        }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = style.dp(8) })
+                        if (isSelected) {
+                            addView(IconView(this@MainActivity, Symbol.CHECK, style.palette.accentText).apply { iconSize = 17 },
+                                LinearLayout.LayoutParams(style.dp(22), style.dp(22)).apply { marginStart = style.dp(8) })
+                        }
+                        setOnClickListener {
+                            dialog.dismiss()
+                            lifecycleScope.launch {
+                                toast("Загружаем: ${cand.source.displayName}…")
+                                val hit = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    store.externalAudio.resolveOption(option)
+                                }
+                                if (hit == null) {
+                                    toast("Этот вариант недоступен")
+                                    return@launch
+                                }
+                                userId?.let { store.files.clearExternalCache(it, track.id) }
+                                store.files.remember(listOf(track))
+                                store.externalAudio.pinHit(track.id, hit)
+                                if (currentTrack()?.id == track.id) {
+                                    reloadVersion(track.id, resetPosition = true, autoplay = true)
+                                } else {
+                                    playTracks(listOf(track), 0, PlayContext(name = track.title))
+                                }
                             }
                         }
-                    }
-                }, style.full())
+                    }, style.full())
+                }
             }
+        }
+
+        loadOptions = { forceRefresh ->
+            loading = true
+            refreshButton.alpha = 0.45f
+            listContainer.removeAllViews()
+            listContainer.addView(style.row().apply {
+                gravity = Gravity.CENTER
+                setPadding(style.dp(20), style.dp(28), style.dp(20), style.dp(28))
+                addView(android.widget.ProgressBar(this@MainActivity).apply {
+                    isIndeterminate = true
+                }, LinearLayout.LayoutParams(style.dp(24), style.dp(24)))
+                addView(style.text("Ищем варианты…", 15, style.palette.muted).apply {
+                    setPadding(style.dp(12), 0, 0, 0)
+                })
+            }, style.full())
+            lifecycleScope.launch {
+                val options = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    store.externalAudio.searchAllOptions(track, forceRefresh = forceRefresh)
+                }
+                if (closed || !dialog.isShowing) return@launch
+                loading = false
+                refreshButton.alpha = 1f
+                renderOptions(options)
+            }
+        }
+
+        val cached = store.externalAudio.cachedOptions(track.id)
+        if (cached != null) {
+            renderOptions(cached)
+        }
+
+        dialog = bottomSheet(body, dark = dark, scrollContent = false).apply {
+            setOnDismissListener { closed = true }
+        }
+        dialog.show()
+        dialog.window?.setLayout(-1, -2)
+
+        if (cached == null) {
+            loadOptions(false)
         }
     }
 

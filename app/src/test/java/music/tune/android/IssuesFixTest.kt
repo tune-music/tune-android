@@ -447,4 +447,16 @@ class IssuesFixTest {
         assertTrue(slowedScore in 1 until exactScore)
         assertEquals(-1, scoreLooseCandidate(track, unrelated))
     }
+
+    @Test
+    fun resolveHttpsUrlHandlesSpacesBracketsAndCyrillic() {
+        val resolved = resolveHttpsUrl(
+            "/get/music/Track Name [320] тёмный принц.mp3",
+            "https://rus.hitmotop.com/",
+        )
+        assertEquals(
+            "https://rus.hitmotop.com/get/music/Track%20Name%20[320]%20%D1%82%D1%91%D0%BC%D0%BD%D1%8B%D0%B9%20%D0%BF%D1%80%D0%B8%D0%BD%D1%86.mp3",
+            resolved,
+        )
+    }
 }
