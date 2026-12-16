@@ -43,7 +43,39 @@ import javax.crypto.CipherInputStream
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-internal data class DownloadStatus(val track: Track, val percent: Int? = null, val error: String? = null)
+internal data class DownloadStatus(
+    val track: Track,
+    val percent: Int? = null,
+    val error: String? = null,
+    val attempts: Int = 0,
+    val exhausted: Boolean = false,
+)
+
+internal object DownloadRetryPolicy {
+    const val MAX_AUTO_ATTEMPTS = 3
+    const val MAX_NOT_FOUND_ATTEMPTS = 2
+
+    fun isNotFoundError(error: Throwable?, message: String?): Boolean {
+        if ((error as? MusicError)?.status == 404) return true
+        val text = (error?.message ?: message).orEmpty().lowercase()
+        return "не найден" in text || "недоступен" in text || "not found" in text
+    }
+
+    fun nextFailureState(previousAttempts: Int, error: Throwable?, message: String?): Pair<Int, Boolean> {
+        val nextAttempts = (previousAttempts + 1).coerceAtLeast(1)
+        val limit = if (isNotFoundError(error, message)) MAX_NOT_FOUND_ATTEMPTS else MAX_AUTO_ATTEMPTS
+        return nextAttempts to (nextAttempts >= limit)
+    }
+
+    fun shouldSkipAutomaticEnqueue(
+        trackId: String,
+        currentStatus: DownloadStatus?,
+        exhaustedIds: Set<String>,
+    ): Boolean {
+        if (trackId in exhaustedIds) return true
+        return currentStatus?.exhausted == true
+    }
+}
 
 internal enum class DownloadWait(val label: String) {
     WIFI("Ждём Wi‑Fi"),
@@ -92,6 +124,7 @@ internal class MusicFiles(private val store: MusicStore) {
     private val forcedReplace = ConcurrentHashMap.newKeySet<String>()
     private val streamCache = ConcurrentHashMap<String, Pair<Long, Stream>>()
     private val resolvedLocal = ConcurrentHashMap<String, Boolean>()
+    private val probedDurations = ConcurrentHashMap<String, Long>()
     private val knownTracks = Collections.synchronizedMap(object : LinkedHashMap<String, Track>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Track>?) = size > 4000
     })
@@ -117,9 +150,27 @@ internal class MusicFiles(private val store: MusicStore) {
     private fun downloaded(uid: String, id: String) = existing(directory(uid), key(id))
 
     private fun artwork(uid: String, cover: String) = File(accountFolder(uid), "covers/${digest(cover)}.jpg")
+    private fun embeddedCoverFile(uid: String, trackId: String) = File(accountFolder(uid), "covers/emb_${digest(trackId)}.jpg")
     private fun words(uid: String, trackId: String) = AtomicFile(File(accountFolder(uid), "lyrics/${digest(trackId)}.json"))
 
+    fun embeddedCoverUri(trackId: String): String = "tune-embedded:$trackId"
+
+    fun resolvedDurationMs(trackId: String): Long? = probedDurations[trackId]
+
+    fun savedEmbeddedCover(trackId: String): File? {
+        val uid = store.profile.value?.uid ?: return null
+        if (coverIndexUid == uid && coverIndexReady) {
+            if (savedCoverNames.isEmpty()) return null
+            val name = "emb_${digest(trackId)}.jpg"
+            return if (name in savedCoverNames) coverFolder?.let { File(it, name) } else null
+        }
+        return embeddedCoverFile(uid, trackId).takeIf(File::isFile)
+    }
+
     fun savedCover(cover: String): File? {
+        if (cover.startsWith("tune-embedded:")) {
+            return savedEmbeddedCover(cover.removePrefix("tune-embedded:"))
+        }
         val uid = store.profile.value?.uid ?: return null
         if (coverIndexUid == uid && coverIndexReady) {
             if (savedCoverNames.isEmpty()) return null
@@ -137,6 +188,100 @@ internal class MusicFiles(private val store: MusicStore) {
 
     private fun pendingAssets(uid: String): Set<String> =
         store.preferences.getStringSet("downloadAssets:$uid", emptySet()).orEmpty()
+
+    private fun exhaustedDownloadIds(uid: String): Set<String> =
+        store.preferences.getStringSet("downloadsExhausted:$uid", emptySet()).orEmpty()
+
+    private fun markExhausted(uid: String, trackId: String, exhausted: Boolean) = synchronized(this) {
+        val current = exhaustedDownloadIds(uid)
+        val next = if (exhausted) current + trackId else current - trackId
+        if (next != current) {
+            store.preferences.edit().putStringSet("downloadsExhausted:$uid", next).apply()
+        }
+    }
+
+    private fun writeCoverBytes(uid: String, file: File, bytes: ByteArray): Boolean {
+        if (file.isFile) return true
+        file.parentFile?.mkdirs()
+        val output = AtomicFile(file)
+        val stream = output.startWrite()
+        try {
+            stream.write(bytes)
+            output.finishWrite(stream)
+            if (coverIndexUid == uid) savedCoverNames.add(file.name)
+            return true
+        } catch (_: Exception) {
+            output.failWrite(stream)
+            return false
+        }
+    }
+
+    fun extractAndSaveEmbeddedCover(
+        uid: String,
+        trackId: String,
+        audioFile: File,
+        alsoSaveForCoverKey: String? = null,
+    ): File? {
+        val existingEmbedded = embeddedCoverFile(uid, trackId)
+        val bytes = AudioFileProbe.embeddedArtwork(audioFile) ?: return existingEmbedded.takeIf(File::isFile)
+        synchronized(this) {
+            if (!existingEmbedded.isFile) writeCoverBytes(uid, existingEmbedded, bytes)
+            if (!alsoSaveForCoverKey.isNullOrBlank() &&
+                !alsoSaveForCoverKey.startsWith("tune-embedded:") &&
+                !alsoSaveForCoverKey.startsWith("tune-cover:")
+            ) {
+                val target = artwork(uid, alsoSaveForCoverKey)
+                if (!target.isFile && downloaded(uid, trackId) != null) {
+                    writeCoverBytes(uid, target, bytes)
+                }
+            }
+        }
+        return existingEmbedded.takeIf(File::isFile)
+    }
+
+    fun ensureEmbeddedCover(trackId: String): File? {
+        val uid = store.profile.value?.uid ?: return null
+        savedEmbeddedCover(trackId)?.let { return it }
+        val audioFile = local(uid, trackId)
+            ?: pinnedExternal(uid, trackId)
+            ?: downloaded(uid, trackId)
+            ?: existing(streamDirectory(uid), key(trackId, "external"))
+            ?: return null
+        return extractAndSaveEmbeddedCover(uid, trackId, audioFile, knownTracks[trackId]?.cover)
+    }
+
+    private fun updateDownloadedEntry(uid: String, trackId: String, mutate: (JSONObject) -> Boolean) {
+        var changed = false
+        synchronized(this) {
+            val entries = downloadEntries(uid)
+            val idx = entries.indexOfFirst { it.text("id") == trackId }
+            if (idx < 0) return@synchronized
+            val row = entries[idx]
+            if (!mutate(row)) return@synchronized
+            val updated = entries.toMutableList().apply { set(idx, row) }
+            store.preferences.edit().putString("downloads:$uid", JSONArray(updated).toString()).apply()
+            cachedDownloaded = null
+            changed = true
+        }
+        if (changed) _revision.value++
+    }
+
+    private fun probeDurationIfNeeded(uid: String, trackId: String, file: File) {
+        val cachedDuration = probedDurations[trackId]
+        val knownDuration = knownTracks[trackId]?.duration ?: 0L
+        if (cachedDuration != null || knownDuration > 0L) return
+        val probed = AudioFileProbe.durationMs(file) ?: return
+        probedDurations[trackId] = probed
+        updateDownloadedEntry(uid, trackId) { row ->
+            val oldDur = row.optLong("durationMs", 0L)
+            if (oldDur > 0L) false
+            else {
+                row.put("durationMs", probed)
+                if (row.optLong("audioDurationMs", 0L) <= 0L) row.put("audioDurationMs", probed)
+                true
+            }
+        }
+    }
 
     private fun prepareDownloadAssets(uid: String, track: Track) {
         val key = uid to track.id
@@ -167,29 +312,42 @@ internal class MusicFiles(private val store: MusicStore) {
     }
 
     private suspend fun saveDownloadCover(uid: String, track: Track): Boolean = withContext(Dispatchers.IO) {
-        val cover = track.cover ?: return@withContext true
+        val cover = track.cover
+        if (cover == null || cover.startsWith("tune-embedded:")) {
+            val file = downloaded(uid, track.id) ?: return@withContext true
+            if (savedEmbeddedCover(track.id) == null) {
+                val extracted = extractAndSaveEmbeddedCover(uid, track.id, file)
+                if (extracted != null && cover == null) {
+                    updateDownloadedEntry(uid, track.id) { row ->
+                        if (row.text("coverUri") == null) {
+                            row.put("coverUri", embeddedCoverUri(track.id))
+                            true
+                        } else false
+                    }
+                }
+            }
+            return@withContext true
+        }
         val url = coverUrl(cover, 800) ?: return@withContext true
         val file = artwork(uid, cover)
         if (file.isFile) return@withContext true
         val request = ImageRequest.Builder(context).data(url).size(800).allowHardware(false).build()
-        val result = context.imageLoader.execute(request) as? SuccessResult ?: return@withContext false
-        val bitmap = (result.drawable as? BitmapDrawable)?.bitmap ?: return@withContext false
-        val bytes = ByteArrayOutputStream()
-        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, bytes)) return@withContext false
-        synchronized(this@MusicFiles) {
-            if (file.isFile || downloaded(uid, track.id) == null) return@synchronized
-            val output = AtomicFile(file)
-            val stream = output.startWrite()
-            try {
-                bytes.writeTo(stream)
-                output.finishWrite(stream)
-                if (coverIndexUid == uid) savedCoverNames.add(file.name)
-            } catch (error: Exception) {
-                output.failWrite(stream)
-                throw error
+        val result = context.imageLoader.execute(request) as? SuccessResult
+        val bitmap = (result?.drawable as? BitmapDrawable)?.bitmap
+        if (bitmap != null) {
+            val bytes = ByteArrayOutputStream()
+            if (bitmap.compress(Bitmap.CompressFormat.JPEG, 92, bytes)) {
+                synchronized(this@MusicFiles) {
+                    if (!file.isFile && downloaded(uid, track.id) != null) {
+                        writeCoverBytes(uid, file, bytes.toByteArray())
+                    }
+                }
+                return@withContext true
             }
         }
-        true
+        val audioFile = downloaded(uid, track.id) ?: return@withContext false
+        val extracted = extractAndSaveEmbeddedCover(uid, track.id, audioFile, cover)
+        extracted != null
     }
 
     fun hasId(id: String): Boolean {
@@ -414,14 +572,39 @@ internal class MusicFiles(private val store: MusicStore) {
         }
     }
 
-    fun enqueue(tracks: List<Track>) {
-        store.requireUser()
+    fun enqueue(tracks: List<Track>, automatic: Boolean = false) {
+        val uid = store.requireUser().uid
         if (store.offline) throw MusicError("Выключите офлайн-режим, чтобы скачать музыку")
+        val exhaustedIds = if (automatic) exhaustedDownloadIds(uid) else emptySet()
+        var queuedAny = false
         tracks.distinctBy { it.id }.filter { canDownload(it) }.forEach { track ->
-            if (pending.putIfAbsent(track.id, track) == null) setStatus(track, null)
+            val current = _status.value[track.id]
+            if (automatic && DownloadRetryPolicy.shouldSkipAutomaticEnqueue(track.id, current, exhaustedIds)) {
+                return@forEach
+            }
+            if (!automatic) {
+                markExhausted(uid, track.id, exhausted = false)
+            }
+            val attempts = if (automatic) (current?.attempts ?: 0) else 0
+            if (pending.putIfAbsent(track.id, track) == null) {
+                setStatus(track, null, attempts = attempts, exhausted = false)
+                queuedAny = true
+            }
         }
+        if (!queuedAny) return
         saveQueue()
         startQueue()
+    }
+
+    fun dismissFailed(trackId: String) {
+        pending.remove(trackId)
+        _status.update { it - trackId }
+        saveQueue()
+    }
+
+    fun clearFailed() {
+        _status.update { current -> current.filterValues { it.error == null } }
+        saveQueue()
     }
 
     fun switchUser(uid: String?) {
@@ -429,6 +612,7 @@ internal class MusicFiles(private val store: MusicStore) {
         stopQueue()
         pending.clear()
         streamCache.clear()
+        probedDurations.clear()
         _status.value = emptyMap()
         user = uid
         coverIndexReady = false
@@ -454,6 +638,7 @@ internal class MusicFiles(private val store: MusicStore) {
                     fileIndexReady = true
                 }
                 downloaded()
+                backfillLocalMetadata(uid)
             }
         }
         _paused.value = uid != null && store.preferences.getBoolean("downloadsPaused:$uid", false)
@@ -463,12 +648,53 @@ internal class MusicFiles(private val store: MusicStore) {
                 val track = Track.parse(row.obj("track")) ?: return@forEach
                 if (downloaded(uid, track.id) == null) {
                     val error = row.text("error")
+                    val attempts = row.optInt("attempts", if (error != null) 1 else 0)
+                    val exhausted = row.optBoolean("exhausted", false)
                     if (error == null) pending[track.id] = track
-                    setStatus(track, null, error)
+                    setStatus(track, null, error, attempts, exhausted)
                 }
             }
             startQueue()
             store.scope.launch(Dispatchers.IO) { syncReplacements() }
+        }
+    }
+
+    private fun backfillLocalMetadata(uid: String) {
+        val entries = downloadEntries(uid)
+        if (entries.isEmpty()) return
+        var changed = false
+        val updated = entries.map { row ->
+            val track = Track.parse(row) ?: return@map row
+            val file = downloaded(uid, track.id) ?: return@map row
+            var modified = false
+            if (track.duration <= 0L) {
+                val probed = AudioFileProbe.durationMs(file)
+                if (probed != null && probed > 0L) {
+                    probedDurations[track.id] = probed
+                    row.put("durationMs", probed)
+                    if (row.optLong("audioDurationMs", 0L) <= 0L) row.put("audioDurationMs", probed)
+                    modified = true
+                }
+            }
+            val cover = track.cover
+            val needsCover = cover.isNullOrBlank() ||
+                (!cover.startsWith("tune-embedded:") && !cover.startsWith("tune-cover:") && !artwork(uid, cover).isFile)
+            if (needsCover && savedEmbeddedCover(track.id) == null) {
+                val extracted = extractAndSaveEmbeddedCover(uid, track.id, file, cover)
+                if (extracted != null && cover.isNullOrBlank()) {
+                    row.put("coverUri", embeddedCoverUri(track.id))
+                    modified = true
+                }
+            }
+            if (modified) changed = true
+            row
+        }
+        if (changed && user == uid) {
+            synchronized(this) {
+                store.preferences.edit().putString("downloads:$uid", JSONArray(updated).toString()).apply()
+                cachedDownloaded = null
+            }
+            _revision.value++
         }
     }
 
@@ -523,9 +749,10 @@ internal class MusicFiles(private val store: MusicStore) {
                     delay(2_000)
                     continue
                 }
+                val previousAttempts = _status.value[track.id]?.attempts ?: 0
                 var updatedTrack = track
                 try {
-                    setStatus(track, 0)
+                    setStatus(track, 0, attempts = previousAttempts)
                     val quality = store.downloadQuality
                     val context = currentCoroutineContext()
                     withContext(Dispatchers.IO) {
@@ -551,20 +778,20 @@ internal class MusicFiles(private val store: MusicStore) {
                         } else if (alternatives.isNotEmpty()) {
                             fetch(Stream(alternatives), target, id, connection.wifi) { percent ->
                                 context.ensureActive()
-                                setStatus(track, percent)
+                                setStatus(track, percent, attempts = previousAttempts)
                             }
                         } else if (track.unavailable && !store.versions.isSyntheticTrackId(track.id)) {
                             if (!store.externalFallbackEnabled) throw MusicError("Трек недоступен", 404)
                             externalSource = downloadExternalToFile(uid, track, target, id, connection.wifi) { percent ->
                                 context.ensureActive()
-                                setStatus(track, percent)
+                                setStatus(track, percent, attempts = previousAttempts)
                             }
                         } else {
                             try {
                                 val stream = originalSource(uid, track.id, quality)
                                 fetch(stream, target, id, connection.wifi) { percent ->
                                     context.ensureActive()
-                                    setStatus(track, percent)
+                                    setStatus(track, percent, attempts = previousAttempts)
                                 }
                             } catch (error: MusicError) {
                                 if (error.status != 401 && store.externalFallbackEnabled && !store.offline &&
@@ -572,7 +799,7 @@ internal class MusicFiles(private val store: MusicStore) {
                                 ) {
                                     externalSource = downloadExternalToFile(uid, track, target, id, connection.wifi) { percent ->
                                         context.ensureActive()
-                                        setStatus(track, percent)
+                                        setStatus(track, percent, attempts = previousAttempts)
                                     }
                                 } else {
                                     throw error
@@ -583,6 +810,22 @@ internal class MusicFiles(private val store: MusicStore) {
                         existing(streamDirectory(uid), key(track.id, "external"))?.delete()
                         existing(streamDirectory(uid), key(track.id, quality))?.delete()
                         updatedTrack = store.versions.refreshTrackMetadata(track)
+                        val savedAudioFile = downloaded(uid, track.id)
+                        if (savedAudioFile != null) {
+                            if (updatedTrack.duration <= 0L || externalSource != null) {
+                                val probed = AudioFileProbe.durationMs(savedAudioFile)
+                                if (probed != null && probed > 0L) {
+                                    probedDurations[track.id] = probed
+                                    if (updatedTrack.duration <= 0L) {
+                                        updatedTrack = updatedTrack.copy(duration = probed)
+                                    }
+                                }
+                            }
+                            val extracted = extractAndSaveEmbeddedCover(uid, track.id, savedAudioFile, updatedTrack.cover)
+                            if (updatedTrack.cover.isNullOrBlank() && extracted != null) {
+                                updatedTrack = updatedTrack.copy(cover = embeddedCoverUri(track.id))
+                            }
+                        }
                         val canonUrl = if (edition == AudioEdition.ALTERNATE) store.versions.canonicalAudioUrl(track.id) else null
                         val canonRev = if (edition == AudioEdition.ALTERNATE) store.versions.canonicalAudioRev(track.id) else null
                         val canonDur = if (edition == AudioEdition.ALTERNATE) {
@@ -594,6 +837,7 @@ internal class MusicFiles(private val store: MusicStore) {
                         updateIndex(uid, updatedTrack, edition, canonUrl, canonRev, canonDur, externalSource?.name)
                     }
                     forcedReplace.remove(track.id)
+                    markExhausted(uid, track.id, exhausted = false)
                     _status.value = _status.value - track.id
                     _revision.value++
                     prepareDownloadAssets(uid, updatedTrack)
@@ -602,11 +846,14 @@ internal class MusicFiles(private val store: MusicStore) {
                     val wait = if (error is IOException) downloadConnection().wait else null
                     if (wait != null) {
                         _networkWait.value = wait
-                        setStatus(track, null)
+                        setStatus(track, null, attempts = previousAttempts)
                         continue
                     }
                     forcedReplace.remove(track.id)
-                    setStatus(track, null, error.message ?: "Не удалось скачать трек")
+                    val message = error.message ?: "Не удалось скачать трек"
+                    val (attempts, exhausted) = DownloadRetryPolicy.nextFailureState(previousAttempts, error, message)
+                    if (exhausted) markExhausted(uid, track.id, exhausted = true)
+                    setStatus(track, null, message, attempts, exhausted)
                 }
                 pending.remove(track.id)
                 saveQueue()
@@ -638,14 +885,26 @@ internal class MusicFiles(private val store: MusicStore) {
     private fun saveQueue() {
         val uid = user ?: return
         val failed = _status.value.values.filter { it.error != null }
-        val queue = pending.values.map { DownloadStatus(it) } + failed
+        val queue = pending.values.map { track ->
+            val current = _status.value[track.id]
+            DownloadStatus(track, attempts = current?.attempts ?: 0, exhausted = current?.exhausted ?: false)
+        } + failed
         store.preferences.edit().putString("downloadsQueue:$uid", JSONArray(queue.map { entry ->
-            JSONObject().put("track", entry.track.stored()).put("error", entry.error)
+            JSONObject().put("track", entry.track.stored())
+                .put("error", entry.error)
+                .put("attempts", entry.attempts)
+                .put("exhausted", entry.exhausted)
         }).toString()).apply()
     }
 
-    private fun setStatus(track: Track, percent: Int?, error: String? = null) {
-        val value = DownloadStatus(track, percent, error)
+    private fun setStatus(
+        track: Track,
+        percent: Int?,
+        error: String? = null,
+        attempts: Int = 0,
+        exhausted: Boolean = false,
+    ) {
+        val value = DownloadStatus(track, percent, error, attempts, exhausted)
         _status.update { it + (track.id to value) }
     }
 
@@ -711,10 +970,15 @@ internal class MusicFiles(private val store: MusicStore) {
                 updateIndex(uid, track, edition = null)
                 cachedDownloaded = null
                 words(uid, track.id).delete()
-                if (cover != null && index(uid).none { it.cover == cover }) {
+                if (cover != null && !cover.startsWith("tune-embedded:") && index(uid).none { it.cover == cover }) {
                     val artFile = artwork(uid, cover)
                     artFile.delete()
                     if (coverIndexUid == uid && !artFile.isFile) savedCoverNames.remove(artFile.name)
+                }
+                if (local(uid, track.id) == null && pinnedExternal(uid, track.id) == null) {
+                    val embFile = embeddedCoverFile(uid, track.id)
+                    embFile.delete()
+                    if (coverIndexUid == uid && !embFile.isFile) savedCoverNames.remove(embFile.name)
                 }
             }
         }
@@ -725,10 +989,12 @@ internal class MusicFiles(private val store: MusicStore) {
     suspend fun replace(track: Track, uri: Uri) {
         val uid = store.requireUser().uid
         withContext(Dispatchers.IO) {
-            install(directory(uid), key(track.id, "local")) { out ->
+            val saved = install(directory(uid), key(track.id, "local")) { out ->
                 val input = context.contentResolver.openInputStream(uri) ?: throw MusicError("Не удалось открыть аудиофайл")
                 input.use { it.copyTo(out) }
             }
+            AudioFileProbe.durationMs(saved)?.let { probedDurations[track.id] = it }
+            extractAndSaveEmbeddedCover(uid, track.id, saved, track.cover)
         }
         resolvedLocal.remove("$uid:${track.id}")
         _revision.value++
@@ -782,6 +1048,8 @@ internal class MusicFiles(private val store: MusicStore) {
             }
         }
         clearExternalCache(uid, track.id)
+        AudioFileProbe.durationMs(saved)?.let { probedDurations[track.id] = it }
+        extractAndSaveEmbeddedCover(uid, track.id, saved, track.cover)
         resolvedLocal.remove("$uid:${track.id}")
         _revision.value++
         return saved
@@ -809,26 +1077,36 @@ internal class MusicFiles(private val store: MusicStore) {
 
     // Called by ExoPlayer on its loader thread, including when it preloads a new item.
     fun resolveAudio(uid: String, track: String, forceFile: Boolean): ResolvedAudio {
-        fun mark(result: ResolvedAudio, external: Boolean = false): ResolvedAudio {
+        fun mark(result: ResolvedAudio, external: Boolean = false, localFile: File? = null): ResolvedAudio {
             resolvedLocal["$uid:$track"] = result.local
             if (!external) store.externalAudio.clearActive(track)
+            if (localFile != null) {
+                probeDurationIfNeeded(uid, track, localFile)
+                if (savedEmbeddedCover(track) == null) {
+                    val knownCover = knownTracks[track]?.cover
+                    if (knownCover.isNullOrBlank()) {
+                        extractAndSaveEmbeddedCover(uid, track, localFile)
+                    }
+                }
+            }
             return result
         }
         if (store.profile.value?.uid != uid) throw MusicError("Войдите через Яндекс", 401)
         val savedPreference = selectedVersion(uid, track)
         val preference = if (savedPreference == "alternate" && !store.allowsPluginAudio(uid, track)) "auto" else savedPreference
         val offline = store.offline
-        if (preference == "auto" || preference == "local") local(uid, track)?.let { return mark(ResolvedAudio(Uri.fromFile(it))) }
+        if (preference == "auto" || preference == "local") local(uid, track)?.let { return mark(ResolvedAudio(Uri.fromFile(it)), localFile = it) }
         if (preference == "auto") {
             pinnedExternal(uid, track)?.let { file ->
                 (store.externalAudio.pinnedSource(track) ?: store.externalAudio.savedSource(track))?.let { src ->
                     store.externalAudio.setActive(track, src)
                 }
-                return mark(ResolvedAudio(Uri.fromFile(file)), external = true)
+                return mark(ResolvedAudio(Uri.fromFile(file)), external = true, localFile = file)
             }
             if (store.externalAudio.hasPinnedHit(track) && !offline && !store.versions.isSyntheticTrackId(track)) {
                 val pinnedMeta = knownTracks[track] ?: Track(id = track, title = "", artists = emptyList(), duration = 0L)
-                return mark(resolveExternal(uid, pinnedMeta, streamDirectory(uid), forceFile), external = true)
+                val resolved = resolveExternal(uid, pinnedMeta, streamDirectory(uid), forceFile)
+                return mark(resolved, external = true, localFile = resolved.uri.path?.let(::File))
             }
         }
         val alternatives = if (preference == "original") emptyList() else alternateSources(uid, track)
@@ -853,22 +1131,22 @@ internal class MusicFiles(private val store: MusicStore) {
             }
             if (extSrc != null) {
                 store.externalAudio.setActive(track, extSrc)
-                return mark(ResolvedAudio(Uri.fromFile(file)), external = true)
+                return mark(ResolvedAudio(Uri.fromFile(file)), external = true, localFile = file)
             }
-            return mark(ResolvedAudio(Uri.fromFile(file)))
+            return mark(ResolvedAudio(Uri.fromFile(file)), localFile = file)
         }
         val quality = store.streamQuality
         val directory = streamDirectory(uid)
         val id = key(track, if (edition == AudioEdition.ALTERNATE) "alternate:${store.versions.audioCacheTag(track)}" else quality)
         existing(directory, id)?.let {
             it.setLastModified(System.currentTimeMillis())
-            return mark(ResolvedAudio(Uri.fromFile(it)))
+            return mark(ResolvedAudio(Uri.fromFile(it)), localFile = it)
         }
         if (edition == AudioEdition.ORIGINAL && store.externalFallbackEnabled) {
             existing(directory, key(track, "external"))?.let {
                 it.setLastModified(System.currentTimeMillis())
                 store.externalAudio.restoreSource(track)
-                return mark(ResolvedAudio(Uri.fromFile(it)), external = true)
+                return mark(ResolvedAudio(Uri.fromFile(it)), external = true, localFile = it)
             }
         }
         if (store.offline) throw MusicError("Включён офлайн-режим")
@@ -876,7 +1154,8 @@ internal class MusicFiles(private val store: MusicStore) {
         val meta = knownTracks[track]
         if (edition == AudioEdition.ORIGINAL && meta?.unavailable == true && !store.versions.isSyntheticTrackId(track)) {
             if (!store.externalFallbackEnabled) throw MusicError("Трек недоступен", 404)
-            return mark(resolveExternal(uid, meta, directory, forceFile), external = true)
+            val resolved = resolveExternal(uid, meta, directory, forceFile)
+            return mark(resolved, external = true, localFile = resolved.uri.path?.let(::File))
         }
         val info = if (edition == AudioEdition.ALTERNATE) {
             Stream(alternatives)
@@ -887,7 +1166,8 @@ internal class MusicFiles(private val store: MusicStore) {
                 if ((error as? MusicError)?.status != 401 && meta != null && store.externalFallbackEnabled &&
                     !store.offline && !store.versions.isSyntheticTrackId(track)
                 ) {
-                    return mark(resolveExternal(uid, meta, directory, forceFile), external = true)
+                    val resolved = resolveExternal(uid, meta, directory, forceFile)
+                    return mark(resolved, external = true, localFile = resolved.uri.path?.let(::File))
                 }
                 throw error
             }
@@ -898,7 +1178,7 @@ internal class MusicFiles(private val store: MusicStore) {
         }
         val file = fetch(info, directory, id)
         trim(directory, file)
-        return mark(ResolvedAudio(Uri.fromFile(file)))
+        return mark(ResolvedAudio(Uri.fromFile(file)), localFile = file)
     }
 
     private fun downloadExternalToFile(
@@ -949,6 +1229,7 @@ internal class MusicFiles(private val store: MusicStore) {
             }
         }
         trim(directory, file)
+        extractAndSaveEmbeddedCover(uid, track.id, file, track.cover)
         return ResolvedAudio(Uri.fromFile(file))
     }
 

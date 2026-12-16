@@ -44,6 +44,7 @@ internal data class Track(
     val waveEnergy: Float? = null,
     val similarArtists: List<String> = emptyList(),
     val chart: ChartInfo? = null,
+    val backgroundVideo: String? = null,
 ) {
     val artistText get() = artists.joinToString(", ") { it.title }
     val copyLabel get() = listOf(artistText, title).filter(String::isNotBlank).joinToString(" — ")
@@ -70,6 +71,7 @@ internal data class Track(
         .put("language", language)
         .put("similarArtists", if (similarArtists.isNotEmpty()) JSONArray(similarArtists) else null)
         .put("chart", chart?.stored())
+        .put("backgroundVideoUri", backgroundVideo)
         .put("artists", JSONArray(artists.map { it.stored() }))
         .put("albums", JSONArray(listOfNotNull(album?.stored())))
 
@@ -116,6 +118,7 @@ internal data class Track(
                 language = language,
                 similarArtists = similarArtists,
                 chart = ChartInfo.parse(data.optJSONObject("chart") ?: data.optJSONObject("chartPosition")),
+                backgroundVideo = normalizeVideoUri(data.text("backgroundVideoUri")),
             )
         }
     }
@@ -362,9 +365,19 @@ internal fun selectTrackFilters(raw: List<TrackFilter>, catalogIds: Set<String>)
     return if (selected.size >= 2) selected else emptyList()
 }
 
+internal fun normalizeVideoUri(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    return when {
+        trimmed.startsWith("https://", ignoreCase = true) -> "https://" + trimmed.substring(8)
+        trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
+        trimmed.startsWith("//") -> "https:$trimmed"
+        else -> "https://$trimmed"
+    }
+}
+
 internal fun coverUrl(cover: String?, size: Int): String? {
     if (cover.isNullOrBlank()) return null
-    if (cover.startsWith("tune-cover:")) return null
+    if (cover.startsWith("tune-cover:") || cover.startsWith("tune-embedded:")) return null
     val trimmed = cover.trim()
     val side = when {
         size <= 100 -> 100

@@ -116,7 +116,7 @@ internal fun MainActivity.trackActionsSheet(track: Track, actions: List<MenuActi
     body.addView(handle, dark.full(28))
     body.addView(dark.row().apply {
         setPadding(dark.dp(20), dark.dp(5), dark.dp(20), dark.dp(9))
-        addView(dark.art(track.cover, 200, corner = 10), LinearLayout.LayoutParams(dark.dp(56), dark.dp(56)))
+        addView(dark.art(track.cover, 200, corner = 10, trackId = track.id), LinearLayout.LayoutParams(dark.dp(56), dark.dp(56)))
         addView(dark.column().apply {
             setPadding(dark.dp(12), 0, 0, 0)
             addView(dark.line(track.title, 17, bold = true))

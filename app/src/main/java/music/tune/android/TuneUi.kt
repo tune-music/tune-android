@@ -32,6 +32,11 @@ import coil.dispose
 import coil.load
 import coil.request.CachePolicy
 import androidx.core.graphics.ColorUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 internal class TuneColors(val light: Boolean) {
     val background = if (light) Color.WHITE else Color.BLACK
@@ -162,11 +167,19 @@ internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
         accessibilityDelegate = ButtonAccessibility
     }
 
-    fun art(uri: String?, size: Int, circle: Boolean = false, corner: Int = 10, backdrop: Boolean = true, tone: ((Int) -> Unit)? = null): CoverView =
+    fun art(
+        uri: String?,
+        size: Int,
+        circle: Boolean = false,
+        corner: Int = 10,
+        backdrop: Boolean = true,
+        trackId: String? = null,
+        tone: ((Int) -> Unit)? = null,
+    ): CoverView =
         CoverView(context, tone, showPlaceholder = backdrop).apply {
             background = shape(if (backdrop) palette.lifted else Color.TRANSPARENT, if (circle) 500 else corner)
             clipToOutline = circle || corner > 0
-            bind(uri, size)
+            bind(uri, size, trackId)
         }
 
     fun chip(label: String, active: Boolean = false, click: () -> Unit) = button(label, active, click).apply {
@@ -290,8 +303,10 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
     private val placeholder = IconView(context, Symbol.NOTE, Palette.muted)
     private var lastOffline = (context.applicationContext as? TuneApp)?.store?.offline == true
     private var lastCover: String? = null
+    private var lastTrackId: String? = null
     private var lastSize: Int = 0
     private var loaded = false
+    private var probeJob: Job? = null
 
     init {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -304,18 +319,28 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (!loaded && lastCover != null && image.tag == null) {
-            bind(lastCover, lastSize)
+        if (!loaded && (lastCover != null || lastTrackId != null) && image.tag == null) {
+            bind(lastCover, lastSize, lastTrackId)
         }
     }
 
-    fun bind(cover: String?, size: Int) {
+    override fun onDetachedFromWindow() {
+        probeJob?.cancel()
+        probeJob = null
+        super.onDetachedFromWindow()
+    }
+
+    fun bind(cover: String?, size: Int, trackId: String? = null) {
         lastCover = cover
+        lastTrackId = trackId
         lastSize = size
+        probeJob?.cancel()
+        probeJob = null
         val store = (context.applicationContext as? TuneApp)?.store
         val offline = store?.offline == true
         val downloaded = cover?.let { store?.files?.savedCover(it) }
-        val source = MetadataOverrides.image(context, cover) ?: downloaded ?: coverUrl(cover, size)
+        val embedded = trackId?.let { store?.files?.savedEmbeddedCover(it) }
+        val source = MetadataOverrides.image(context, cover) ?: downloaded ?: coverUrl(cover, size) ?: embedded
         if (source == image.tag && lastOffline == offline) return
         image.tag = source
         lastOffline = offline
@@ -325,7 +350,21 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
             image.dispose()
             image.setImageDrawable(null)
             tone?.invoke(Palette.lifted)
-        } else image.load(source) {
+            if (trackId != null && store != null) {
+                probeJob = store.scope.launch {
+                    val extracted = withContext(Dispatchers.IO) { store.files.ensureEmbeddedCover(trackId) }
+                    if (extracted != null && isAttachedToWindow && lastTrackId == trackId && lastCover == cover) {
+                        bind(cover, size, trackId)
+                    }
+                }
+            }
+        } else {
+            loadSource(source, size, offline, embedded)
+        }
+    }
+
+    private fun loadSource(source: Any, size: Int, offline: Boolean, embeddedFallback: File?) {
+        image.load(source) {
             crossfade(130)
             size(size)
             if (offline) networkCachePolicy(CachePolicy.DISABLED)
@@ -338,6 +377,11 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
                 }
             }, onError = { _, _ ->
                 if (image.tag == source) {
+                    if (source !is File && embeddedFallback != null && embeddedFallback.isFile) {
+                        image.tag = embeddedFallback
+                        loadSource(embeddedFallback, size, offline, null)
+                        return@listener
+                    }
                     image.tag = null
                     loaded = false
                     image.setImageDrawable(null)

@@ -26,6 +26,7 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.BaseAdapter
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
@@ -143,6 +144,38 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private var lastStatusSignature: String? = null
     private val soundButton = ui.icon(Symbol.SETTINGS, "Настройки звука", click = ::showSound)
     private val sleepButton = ui.icon(Symbol.MOON, "Таймер сна", click = ::sleepTimer)
+    private val outputButton = ui.icon(Symbol.OUTPUT, "Устройство вывода", click = ::output)
+    private val queueButton = ui.icon(Symbol.QUEUE, "Очередь", click = ::showQueue)
+    private val playlistButton = ui.icon(Symbol.PLAYLIST_ADD, "Добавить в плейлист") {
+        activity.currentTrack()?.let { activity.pickPlaylist(listOf(it)) }
+    }
+    private val shareButton = ui.icon(Symbol.SHARE, "Поделиться") {
+        activity.currentTrack()?.let { activity.share(it.url) }
+    }
+    private val speedButton = ui.icon(Symbol.CLOCK, "Скорость воспроизведения", click = ::pickSpeed)
+    private val qualityButton = ui.icon(Symbol.WAVE, "Качество звука", click = ::pickQuality)
+    private val bottomLikeButton = ui.icon(Symbol.HEART, "Мне нравится") {
+        activity.currentTrack()?.let { activity.rate(it) }
+    }
+    private val bottomDislikeButton = ui.icon(Symbol.THUMB_DOWN, "Не нравится") {
+        activity.currentTrack()?.let { activity.rate(it, true) }
+    }
+    private val variantsButton = ui.icon(Symbol.LINK, "Другие источники") {
+        activity.currentTrack()?.let { activity.showExternalVariants(it) }
+    }
+    private val copyButton = ui.icon(Symbol.COPY, "Скопировать название") {
+        activity.currentTrack()?.let { activity.copyTrackTitle(it) }
+    }
+    private val bottomBarSlot = FrameLayout(activity)
+    private var lastBottomActions: List<PlayerBottomAction> = emptyList()
+    private var panelOpened = false
+    private var activityActive = true
+    private var videoBackdropActive = false
+    private var horizontalDragging = false
+    private val videoBackdrop = PlayerVideoBackdrop(activity) { visible ->
+        videoBackdropActive = visible
+        syncCoverOpacity()
+    }
     private var dragging = false
     private var dialog: Dialog? = null
     private var lyricJob: Job? = null
@@ -245,13 +278,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
             addView(repeat)
         }, ui.full(90))
         controls.addView(ui.space(11))
-        controls.addView(ui.row().apply {
-            listOf<View>(lyricButton, ui.icon(Symbol.OUTPUT, "Устройство вывода", click = ::output),
-                soundButton, sleepButton, downloadSlot, ui.icon(Symbol.QUEUE, "Очередь", click = ::showQueue)).forEach { item ->
-                (item as? IconView)?.iconSize = 21
-                addView(item, LinearLayout.LayoutParams(0, ui.dp(44), 1f))
-            }
-        }, ui.full(44))
+        controls.addView(bottomBarSlot, ui.full(44))
+        rebuildBottomBar()
         body.addView(controls, ui.full())
         addView(body, ViewGroup.LayoutParams(-1, -2))
     }
@@ -268,6 +296,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
     val view: FrameLayout = PlayerSurface().apply {
         background = backdrop
         isClickable = true
+        addView(videoBackdrop.view, FrameLayout.LayoutParams(-1, -1))
         addView(container, FrameLayout.LayoutParams(-1, -1))
     }.also { viewReady = true }
 
@@ -333,14 +362,14 @@ internal class PlayerPanel(private val activity: MainActivity) {
                 animateSeekThickness(true)
             }
             override fun onStopTrackingTouch(bar: SeekBar) {
-                val length = player?.duration ?: 0
+                val length = effectiveDurationMs()
                 if (length > 0) player?.seekTo(length * bar.progress / 1000)
                 dragging = false
                 animateSeekThickness(false)
             }
             override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
                 if (!fromUser) return
-                val length = player?.duration ?: 0
+                val length = effectiveDurationMs()
                 if (length > 0) {
                     val position = length * progress / 1000
                     elapsed.text = timeLabel(position)
@@ -395,9 +424,147 @@ internal class PlayerPanel(private val activity: MainActivity) {
         updateDownload()
         updateSoundButton()
         updateSleepButton()
+        updateBottomBarStates()
         updateStatusIcons()
+        syncVideoBackdrop()
         queueAdapter?.notifyDataSetChanged()
         progress()
+    }
+
+    fun refreshBottomBar() {
+        rebuildBottomBar()
+        updateBottomBarStates()
+    }
+
+    fun onOpened() {
+        panelOpened = true
+        syncVideoBackdrop()
+    }
+
+    fun onClosed() {
+        panelOpened = false
+        syncVideoBackdrop()
+    }
+
+    fun onActivityResume() {
+        activityActive = true
+        syncVideoBackdrop()
+    }
+
+    fun onActivityPause() {
+        activityActive = false
+        syncVideoBackdrop()
+    }
+
+    fun updateVideoSetting() {
+        syncVideoBackdrop()
+    }
+
+    fun release() {
+        dismiss()
+        videoBackdrop.release()
+    }
+
+    private fun bottomActionView(action: PlayerBottomAction): View = when (action) {
+        PlayerBottomAction.LYRICS -> lyricButton
+        PlayerBottomAction.OUTPUT -> outputButton
+        PlayerBottomAction.SOUND -> soundButton
+        PlayerBottomAction.SLEEP -> sleepButton
+        PlayerBottomAction.DOWNLOAD -> downloadSlot
+        PlayerBottomAction.QUEUE -> queueButton
+        PlayerBottomAction.PLAYLIST -> playlistButton
+        PlayerBottomAction.SHARE -> shareButton
+        PlayerBottomAction.SPEED -> speedButton
+        PlayerBottomAction.QUALITY -> qualityButton
+        PlayerBottomAction.LIKE -> bottomLikeButton
+        PlayerBottomAction.DISLIKE -> bottomDislikeButton
+        PlayerBottomAction.VARIANTS -> variantsButton
+        PlayerBottomAction.COPY -> copyButton
+    }
+
+    private fun rebuildBottomBar() {
+        val actions = PlayerBottomBarConfig.load(store.preferences)
+        if (actions == lastBottomActions && bottomBarSlot.childCount > 0) return
+        lastBottomActions = actions
+        (bottomBarSlot.getChildAt(0) as? ViewGroup)?.let { old ->
+            if (old is HorizontalScrollView) (old.getChildAt(0) as? ViewGroup)?.removeAllViews()
+            else old.removeAllViews()
+        }
+        bottomBarSlot.removeAllViews()
+        val row = ui.row()
+        if (actions.size <= 6) {
+            actions.forEach { action ->
+                val item = bottomActionView(action)
+                (item.parent as? ViewGroup)?.removeView(item)
+                (item as? IconView)?.iconSize = 21
+                row.addView(item, LinearLayout.LayoutParams(0, ui.dp(44), 1f))
+            }
+            bottomBarSlot.addView(row, FrameLayout.LayoutParams(-1, ui.dp(44)))
+        } else {
+            val scroll = HorizontalScrollView(activity).apply {
+                isHorizontalScrollBarEnabled = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+            }
+            actions.forEach { action ->
+                val item = bottomActionView(action)
+                (item.parent as? ViewGroup)?.removeView(item)
+                (item as? IconView)?.iconSize = 21
+                row.addView(item, LinearLayout.LayoutParams(ui.dp(48), ui.dp(44)).apply {
+                    marginEnd = ui.dp(6)
+                })
+            }
+            scroll.addView(row, FrameLayout.LayoutParams(-2, ui.dp(44)))
+            bottomBarSlot.addView(scroll, FrameLayout.LayoutParams(-1, ui.dp(44)))
+        }
+    }
+
+    private fun updateBottomBarStates() {
+        rebuildBottomBar()
+        val track = activity.currentTrack() ?: return
+        val liked = track.id in store.likes.value
+        activity.setIcon(bottomLikeButton, if (liked) Symbol.HEART_FILLED else Symbol.HEART,
+            if (liked) "Убрать из «Мне нравится»" else "Мне нравится", if (liked) Palette.accent else Palette.text)
+        val disliked = track.id in store.dislikes.value
+        activity.setIcon(bottomDislikeButton, if (disliked) Symbol.THUMB_DOWN_FILLED else Symbol.THUMB_DOWN,
+            if (disliked) "Снять дизлайк" else "Не нравится", if (disliked) Palette.accent else Palette.text)
+        val speed = store.preferences.getFloat("speed", 1f).coerceIn(.5f, 2f)
+        val speedActive = abs(speed - 1f) > 0.001f
+        activity.setIcon(speedButton, Symbol.CLOCK, "Скорость воспроизведения",
+            if (speedActive) Palette.accent else 0xd9ffffff.toInt())
+        speedButton.background = if (speedActive) ui.touch(0x24ffffff, 22) else ui.touch()
+        val canVariants = (store.externalFallbackEnabled && !store.offline && !store.versions.isSyntheticTrackId(track.id)) ||
+            store.files.hasPinnedExternal(track) || store.externalAudio.hasPinnedVariant(track.id)
+        variantsButton.isEnabled = canVariants
+        variantsButton.alpha = if (canVariants) 1f else .35f
+        val activeSource = store.externalAudio.activeSources.value[track.id] != null
+        activity.setIcon(variantsButton, Symbol.LINK, "Другие источники",
+            if (activeSource) Palette.accent else 0xd9ffffff.toInt())
+    }
+
+    private fun syncVideoBackdrop() {
+        val track = activity.currentTrack()
+        val p = player
+        val enabled = store.preferences.getBoolean("playerVideoBackground", true)
+        val playing = p != null && (p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING))
+        videoBackdrop.bind(
+            videoUrl = track?.backgroundVideo,
+            enabled = enabled,
+            audioPlaying = playing,
+            panelVisible = panelOpened && activityActive,
+            lyricsOpen = showingLyrics,
+            offline = store.offline,
+        )
+    }
+
+    private fun syncCoverOpacity() {
+        val target = if (videoBackdropActive && !showingLyrics && !horizontalDragging) 0f else 1f
+        if (art.alpha == target) return
+        art.animate().cancel()
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            art.animate().alpha(target).setDuration(260).start()
+        } else {
+            art.alpha = target
+        }
     }
 
     fun updateDownload() {
@@ -531,21 +698,30 @@ internal class PlayerPanel(private val activity: MainActivity) {
         }
     }
 
+    private fun effectiveDurationMs(): Long {
+        val playerDuration = player?.duration?.takeIf { it > 0 && it != androidx.media3.common.C.TIME_UNSET }
+        if (playerDuration != null) return playerDuration
+        val track = activity.currentTrack() ?: return 0L
+        return store.files.resolvedDurationMs(track.id)?.takeIf { it > 0L }
+            ?: track.duration.takeIf { it > 0L }
+            ?: 0L
+    }
+
     fun progress() {
         val player = player ?: return
-        val length = player.duration.takeIf { it > 0 } ?: activity.currentTrack()?.duration ?: 0
+        val length = effectiveDurationMs()
+        val track = activity.currentTrack()
+        val uid = store.profile.value?.uid
+        val local = uid != null && track != null && (store.files.isPlayingLocal(uid, track.id) ||
+            (store.offline && (store.files.has(track) || store.files.hasReplacement(track))))
         val currentPos = player.currentPosition.coerceIn(0, length.coerceAtLeast(0))
         val total = if (showRemaining && length > 0) "-${timeLabel((length - currentPos).coerceAtLeast(0))}" else timeLabel(length)
         if (!dragging && duration.text != total) duration.text = total
-        seek.isEnabled = length > 0 && player.isCurrentMediaItemSeekable
+        seek.isEnabled = length > 0 && (player.isCurrentMediaItemSeekable || local)
         if (!dragging) {
             val position = timeLabel(player.currentPosition)
             if (elapsed.text != position) elapsed.text = position
             seek.progress = if (length > 0) (player.currentPosition * 1000 / length).toInt().coerceIn(0, 1000) else 0
-            val track = activity.currentTrack()
-            val uid = store.profile.value?.uid
-            val local = uid != null && track != null && (store.files.isPlayingLocal(uid, track.id) ||
-                (store.offline && (store.files.has(track) || store.files.hasReplacement(track))))
             seek.secondaryProgress = when {
                 length <= 0 -> 0
                 local -> 1000
@@ -646,6 +822,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
         activity.setIcon(lyricButton, Symbol.LYRICS, if (showingLyrics) "Показать обложку" else "Текст песни",
             if (showingLyrics) Palette.accent else Palette.text)
         lyricButton.background = if (showingLyrics) ui.touch(0x24ffffff, 22) else ui.touch()
+        syncVideoBackdrop()
+        syncCoverOpacity()
         if (showingLyrics) loadLyrics(track)
         else lyricJob?.cancel()
     }
@@ -833,8 +1011,11 @@ internal class PlayerPanel(private val activity: MainActivity) {
         val seekMore = object : Runnable {
             override fun run() {
                 val player = player ?: return
-                if (player.duration > 0 && player.isCurrentMediaItemSeekable) {
-                    player.seekTo((player.currentPosition + step).coerceIn(0L, player.duration))
+                val length = effectiveDurationMs()
+                if (length > 0 && (player.isCurrentMediaItemSeekable || activity.currentTrack()?.let { t ->
+                        store.profile.value?.uid?.let { store.files.isPlayingLocal(it, t.id) }
+                    } == true)) {
+                    player.seekTo((player.currentPosition + step).coerceIn(0L, length))
                 }
                 if (isPressed) postDelayed(this, 230)
             }
@@ -907,6 +1088,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
                     animate().cancel()
                     if (drag == PlayerDrag.HORIZONTAL) {
                         dragOriginX = dx
+                        horizontalDragging = true
+                        syncCoverOpacity()
                         art.startDrag()
                     } else {
                         dragOriginY = dy
@@ -962,6 +1145,8 @@ internal class PlayerPanel(private val activity: MainActivity) {
                         (kotlin.math.abs(moveX) > ui.dp(20) && kotlin.math.abs(projected) > ui.dp(220)))) {
                     if (moveX < 0) art.finishDrag(1, activity::next) else art.finishDrag(-1, activity::previousTrack)
                 } else art.settle()
+                horizontalDragging = false
+                syncCoverOpacity()
             }
         }
 
@@ -1001,7 +1186,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
                     minimumHeight = ui.dp(58)
                     setPadding(ui.dp(16), 0, ui.dp(if (editing) 10 else 14), 0)
                     background = ui.touch()
-                    addView(ui.art(track.cover, 100, corner = 8), LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)))
+                    addView(ui.art(track.cover, 100, corner = 8, trackId = track.id), LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)))
                     addView(ui.column().apply {
                         setPadding(ui.dp(12), 0, ui.dp(6), 0)
                         addView(TrackTitle(ui, 16, badgeSize = 13, onDark = true).apply {
@@ -1182,6 +1367,35 @@ internal class PlayerPanel(private val activity: MainActivity) {
             val target = commands[index].second
             if (target == null) player.removeMediaItem(position)
             else if (target in 0 until player.mediaItemCount) player.moveMediaItem(position, target)
+        }
+    }
+
+    private fun pickSpeed() {
+        val speeds = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f)
+        val current = store.preferences.getFloat("speed", 1f).coerceIn(.5f, 2f)
+        val labels = speeds.map { value ->
+            val formatted = NumberFormat.getNumberInstance(Locale.forLanguageTag("ru")).apply {
+                maximumFractionDigits = 2
+            }.format(value) + "×"
+            if (abs(value - current) < 0.01f) "$formatted · сейчас" else formatted
+        }
+        activity.choose("Скорость воспроизведения", labels) { idx ->
+            store.preferences.edit().putFloat("speed", speeds[idx]).apply()
+            updateBottomBarStates()
+            updateStatusIcons()
+        }
+    }
+
+    private fun pickQuality() {
+        val qualities = listOf("lossless" to "Высокое", "nq" to "Обычное", "lq" to "Экономное")
+        val current = store.streamQuality
+        val labels = qualities.map { (id, title) -> if (id == current) "$title · сейчас" else title }
+        activity.choose("Качество звука", labels) { idx ->
+            val chosen = qualities[idx].first
+            if (chosen != current) {
+                store.streamQuality = chosen
+                activity.currentTrack()?.id?.let(activity::reloadVersion)
+            }
         }
     }
 
