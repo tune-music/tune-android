@@ -136,10 +136,36 @@
             </intent-filter>
         </activity-alias>
         <activity-alias
+            android:name=".LauncherLightBars"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_light_bars"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
             android:name=".LauncherMono"
             android:enabled="false"
             android:exported="true"
             android:icon="@mipmap/ic_launcher_mono"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherMonoBars"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_mono_bars"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />

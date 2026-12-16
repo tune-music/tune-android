@@ -152,29 +152,22 @@ class NewIssuesTest {
     }
 
     @Test
-    fun customIconMathClampsAndQuantizes() {
-        assertEquals(0.62f, CustomIconMath.clampScale(0.2f), 0.0001f)
-        assertEquals(1.0f, CustomIconMath.clampScale(1.5f), 0.0001f)
-        assertEquals(0.25f, CustomIconMath.clampCropCenter(0.05f, 0.25f), 0.0001f)
-        assertEquals(0.75f, CustomIconMath.clampCropCenter(0.99f, 0.25f), 0.0001f)
-
-        val pixels = IntArray(16) { 0xffd97706.toInt() }
-        val palette = CustomIconMath.quantizePalette(pixels)
-        assertFalse(palette.isLightImage)
-    }
-
-    @Test
     fun lockscreenShortLabelsAndBuiltinIconsAreConsistent() {
         assertEquals("Умно", LockscreenReactionPolicy.shortLabel(LockscreenReactionPolicy.MODE_SMART))
         assertEquals("Только лайк", LockscreenReactionPolicy.shortLabel(LockscreenReactionPolicy.MODE_LIKE_ONLY))
         assertEquals("Лайк и дизлайк", LockscreenReactionPolicy.shortLabel(LockscreenReactionPolicy.MODE_BOTH))
         assertEquals("Выкл.", LockscreenReactionPolicy.shortLabel(LockscreenReactionPolicy.MODE_NONE))
 
-        assertEquals(7, BuiltinAppIcon.entries.size)
+        assertEquals(9, BuiltinAppIcon.entries.size)
         assertEquals(BuiltinAppIcon.entries.size, BuiltinAppIcon.entries.map { it.id }.distinct().size)
         assertEquals(BuiltinAppIcon.entries.size, BuiltinAppIcon.entries.map { it.aliasClass }.distinct().size)
+        assertEquals(4, BuiltinAppIcon.entries.count { it.group == AppIconGroup.CLASSIC })
+        assertEquals(4, BuiltinAppIcon.entries.count { it.group == AppIconGroup.ALTERNATIVE })
+        assertEquals(1, BuiltinAppIcon.entries.count { it.group == AppIconGroup.OTHER })
         assertTrue(BuiltinAppIcon.entries.any { it.id == "bars" })
         assertTrue(BuiltinAppIcon.entries.any { it.id == "dark_bars" })
+        assertTrue(BuiltinAppIcon.entries.any { it.id == "light_bars" })
+        assertTrue(BuiltinAppIcon.entries.any { it.id == "mono_bars" })
         assertEquals("Без цензуры", BuiltinAppIcon.REBEL.title)
     }
 }
