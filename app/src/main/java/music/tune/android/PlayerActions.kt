@@ -79,6 +79,13 @@ internal object LockscreenReactionPolicy {
         MODE_NONE to "Без реакций",
     )
 
+    fun shortLabel(mode: String?): String = when (mode) {
+        MODE_LIKE_ONLY -> "Только лайк"
+        MODE_BOTH -> "Лайк и дизлайк"
+        MODE_NONE -> "Выкл."
+        else -> "Умно"
+    }
+
     fun isOwnContext(
         contextKind: String,
         contextItem: String?,

@@ -5,24 +5,28 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.net.Uri
+import android.os.Build
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 @SuppressLint("ViewConstructor")
 internal class IconCropView(
     context: Context,
     private val onCropChanged: () -> Unit,
 ) : View(context) {
+    var onZoomChanged: ((Float) -> Unit)? = null
     private var source: Bitmap? = null
     private var rotationSteps = 0
     private var zoom = 1f
@@ -61,6 +65,7 @@ internal class IconCropView(
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 zoom = (zoom * detector.scaleFactor).coerceIn(1f, 5f)
                 clampCenter()
+                onZoomChanged?.invoke(zoom)
                 invalidate()
                 return true
             }
@@ -73,8 +78,18 @@ internal class IconCropView(
         zoom = 1f
         centerX = 0.5f
         centerY = 0.5f
+        onZoomChanged?.invoke(zoom)
         invalidate()
         onCropChanged()
+    }
+
+    fun setZoom(value: Float, notifyPreview: Boolean = true) {
+        val next = value.coerceIn(1f, 5f)
+        if (abs(next - zoom) < 0.001f) return
+        zoom = next
+        clampCenter()
+        invalidate()
+        if (notifyPreview) onCropChanged()
     }
 
     fun rotate90() {
@@ -90,6 +105,7 @@ internal class IconCropView(
         zoom = 1f
         centerX = 0.5f
         centerY = 0.5f
+        onZoomChanged?.invoke(zoom)
         invalidate()
         onCropChanged()
     }
@@ -244,21 +260,44 @@ internal class IconCropView(
 
     companion object {
         fun decodeBitmapFromUri(context: Context, uri: Uri, maxDim: Int = 1280): Bitmap? {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, bounds)
-            } ?: return null
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-            var sample = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxDim * 2) {
-                sample *= 2
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    val src = ImageDecoder.createSource(context.contentResolver, uri)
+                    return ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val w = info.size.width
+                        val h = info.size.height
+                        val longest = max(w, h)
+                        if (longest > maxDim && w > 0 && h > 0) {
+                            val scale = maxDim.toFloat() / longest.toFloat()
+                            decoder.setTargetSize(
+                                (w * scale).roundToInt().coerceAtLeast(1),
+                                (h * scale).roundToInt().coerceAtLeast(1),
+                            )
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Fall through to single-read ByteArray decode for quirky providers
+                }
             }
-            return context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(
-                    it,
-                    null,
+            return try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+                if (bytes.isEmpty()) return null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+                var sample = 1
+                while (max(bounds.outWidth, bounds.outHeight) / sample > maxDim * 2) {
+                    sample *= 2
+                }
+                BitmapFactory.decodeByteArray(
+                    bytes,
+                    0,
+                    bytes.size,
                     BitmapFactory.Options().apply { inSampleSize = sample },
                 )
+            } catch (_: Throwable) {
+                null
             }
         }
     }

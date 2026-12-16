@@ -503,14 +503,16 @@ internal class PlayerPanel(private val activity: MainActivity) {
         } else {
             val scroll = HorizontalScrollView(activity).apply {
                 isHorizontalScrollBarEnabled = false
+                isHorizontalFadingEdgeEnabled = true
+                setFadingEdgeLength(ui.dp(24))
                 overScrollMode = View.OVER_SCROLL_NEVER
             }
-            actions.forEach { action ->
+            actions.forEachIndexed { idx, action ->
                 val item = bottomActionView(action)
                 (item.parent as? ViewGroup)?.removeView(item)
                 (item as? IconView)?.iconSize = 21
-                row.addView(item, LinearLayout.LayoutParams(ui.dp(48), ui.dp(44)).apply {
-                    marginEnd = ui.dp(6)
+                row.addView(item, LinearLayout.LayoutParams(ui.dp(46), ui.dp(44)).apply {
+                    if (idx < actions.lastIndex) marginEnd = ui.dp(6)
                 })
             }
             scroll.addView(row, FrameLayout.LayoutParams(-2, ui.dp(44)))
@@ -1063,7 +1065,9 @@ internal class PlayerPanel(private val activity: MainActivity) {
                 dragOriginX = 0f
                 dragOriginY = 0f
                 startsInLyrics = showingLyrics && startedIn(lyricScroll)
-                drag = if (startedIn(seek)) PlayerDrag.CHILD else null
+                drag = if (startedIn(seek) || (startedIn(bottomBarSlot) && bottomBarSlot.getChildAt(0) is HorizontalScrollView)) {
+                    PlayerDrag.CHILD
+                } else null
             }
             val worldX = event.rawX - event.x
             val worldY = event.rawY - event.y

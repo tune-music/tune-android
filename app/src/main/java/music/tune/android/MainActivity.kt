@@ -40,6 +40,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
@@ -232,24 +233,38 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var listHasContent = false
     private val playbackBindings = mutableSetOf<() -> Unit>()
     private var downloadRows = emptyList<Triple<String, String?, Boolean>>()
-    private var pendingIconUri: Uri? = null
+    private var pendingIconBitmap: Bitmap? = null
     private var studioCropView: IconCropView? = null
     private var studioRefresh: (() -> Unit)? = null
+    private val customIconPicker = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) handlePickedIconUri(uri)
+    }
     private val customIconDocument = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@registerForActivityResult
-        pendingIconUri = uri
-        if (route.screen == Screen.ICON_STUDIO) {
-            action {
-                val bmp = withContext(Dispatchers.IO) { IconCropView.decodeBitmapFromUri(this@MainActivity, uri) }
-                if (bmp == null) {
-                    toast("Не удалось открыть картинку")
-                } else {
-                    studioCropView?.setBitmap(bmp)
-                    studioRefresh?.invoke()
-                }
+        if (uri != null) handlePickedIconUri(uri)
+    }
+
+    private fun launchCustomIconPicker() {
+        try {
+            customIconPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } catch (_: android.content.ActivityNotFoundException) {
+            customIconDocument.launch("image/*")
+        }
+    }
+
+    private fun handlePickedIconUri(uri: Uri) {
+        action {
+            val bmp = withContext(Dispatchers.IO) { IconCropView.decodeBitmapFromUri(this@MainActivity, uri) }
+            if (bmp == null) {
+                toast("Не удалось открыть выбранную картинку")
+                return@action
             }
-        } else {
-            push(Screen.ICON_STUDIO)
+            pendingIconBitmap = bmp
+            if (route.screen == Screen.ICON_STUDIO && studioCropView != null) {
+                studioCropView?.setBitmap(bmp)
+                studioRefresh?.invoke()
+            } else {
+                push(Screen.ICON_STUDIO)
+            }
         }
     }
     private var downloadsDiskBytes: Long? = null
@@ -5474,9 +5489,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 val lockMode = prefs.getString(LockscreenReactionPolicy.PREF_KEY, LockscreenReactionPolicy.MODE_SMART)
                     ?.takeIf { key -> LockscreenReactionPolicy.options.any { it.first == key } }
                     ?: LockscreenReactionPolicy.MODE_SMART
-                settingsPicker("Кнопки на экране блокировки", lockMode, LockscreenReactionPolicy.options) {
-                    prefs.edit().putString(LockscreenReactionPolicy.PREF_KEY, it).apply()
-                    settings(loadAi = false, force = true)
+                val lockIndex = LockscreenReactionPolicy.options.indexOfFirst { it.first == lockMode }
+                line("Экран блокировки", LockscreenReactionPolicy.shortLabel(lockMode), chevron = true) {
+                    choose("Кнопки на экране блокировки", LockscreenReactionPolicy.options.map { it.second }, lockIndex) { idx ->
+                        prefs.edit().putString(LockscreenReactionPolicy.PREF_KEY, LockscreenReactionPolicy.options[idx].first).apply()
+                        settings(loadAi = false, force = true)
+                    }
                 }
                 toggle(
                     "Видеофон в плеере",
@@ -5613,11 +5631,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun appIconSettings() {
         val body = settingsBody ?: return
+        val savedScrollY = settingsScroll?.scrollY ?: 0
         body.removeAllViews()
         val selected = AppIconManager.current(this)
 
         body.addView(settingsGroupView("Встроенные иконки",
-            "Лаунчер может обновить значок на рабочем столе с небольшой задержкой.") {
+            "Чтобы лаунчер не сбрасывал значок, новая иконка применится сразу после выхода из Tune.") {
             BuiltinAppIcon.entries.forEach { icon ->
                 add(lineView().apply {
                     background = ui.touch()
@@ -5640,8 +5659,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
                     setOnClickListener {
                         if (icon != selected) {
-                            AppIconManager.apply(this@MainActivity, icon)
-                            toast("Иконка «${icon.title}» выбрана")
+                            AppIconManager.select(this@MainActivity, icon)
+                            toast("Иконка «${icon.title}» применится при выходе из Tune")
                             appIconSettings()
                         }
                     }
@@ -5651,10 +5670,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }, ui.full())
 
         val customIcons = AppIconManager.listCustom(this)
-        body.addView(settingsGroupView("Своя иконка",
-            "Загрузите любую картинку, выберите область обрезки и стиль — Tune сам оформит готовую иконку и добавит её на рабочий стол.") {
+        body.addView(settingsGroupView("Мои иконки",
+            "Создавайте свои иконки из картинок — они сохраняются здесь в списке, их можно добавить ярлыком на экран или экспортировать в галерею.") {
             line("Создать из картинки", icon = Symbol.PHOTO, color = ui.palette.accentText, chevron = true) {
-                customIconDocument.launch("image/*")
+                launchCustomIconPicker()
             }
             customIcons.forEach { item ->
                 add(lineView().apply {
@@ -5712,16 +5731,17 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 })
             }
         }, ui.full())
+        if (savedScrollY > 0) settingsScroll?.post { settingsScroll?.scrollTo(0, savedScrollY) }
     }
 
     private fun iconStudioSettings() {
         val body = settingsBody ?: return
         body.removeAllViews()
-        val uri = pendingIconUri
-        if (uri == null) {
+        val initialBitmap = pendingIconBitmap
+        if (initialBitmap == null) {
             body.addView(ui.pagePlaceholder(Symbol.PHOTO, "Картинка не выбрана",
                 "Выберите фото или логотип, чтобы сделать иконку Tune") {
-                customIconDocument.launch("image/*")
+                launchCustomIconPicker()
             }, ui.full())
             return
         }
@@ -5732,18 +5752,17 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
         val largePreview = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = ui.shape(ui.palette.lifted, 20)
+            background = ui.shape(ui.palette.lifted, 18)
             clipToOutline = true
         }
-        val circlePreview = ImageView(this).apply {
+        val tilePreview = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            background = ui.shape(ui.palette.lifted, 500)
+            background = ui.shape(ui.palette.lifted, 13)
             clipToOutline = true
         }
-        val roundedPreview = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = ui.shape(ui.palette.lifted, 12)
-            clipToOutline = true
+        val tileLabel = ui.line("Tune", 11, ui.palette.muted, bold = true).apply {
+            gravity = Gravity.CENTER
+            maxWidth = ui.dp(72)
         }
 
         val cropView = IconCropView(this) {
@@ -5751,9 +5770,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         studioCropView = cropView
 
-        fun scheduleRender() {
+        fun scheduleRender(debounceMs: Long = 0L) {
             renderJob?.cancel()
             renderJob = lifecycleScope.launch {
+                if (debounceMs > 0L) delay(debounceMs)
                 val cropped = cropView.extractCroppedBitmap(512) ?: return@launch
                 val rendered = withContext(Dispatchers.Default) {
                     try {
@@ -5765,91 +5785,143 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 val previous = currentPreview
                 currentPreview = rendered
                 largePreview.setImageBitmap(rendered)
-                circlePreview.setImageBitmap(rendered)
-                roundedPreview.setImageBitmap(rendered)
+                tilePreview.setImageBitmap(rendered)
                 if (previous != null && previous !== rendered) previous.recycle()
             }
         }
-        studioRefresh = ::scheduleRender
+        studioRefresh = { scheduleRender(0L) }
 
-        body.addView(ui.column().apply {
-            setPadding(ui.dp(16), ui.dp(12), ui.dp(16), 0)
-            addView(FrameLayout(this@MainActivity).apply {
-                background = ui.shape(0xff111115.toInt(), 18)
-                clipToOutline = true
-                addView(cropView, FrameLayout.LayoutParams(-1, ui.dp(270)))
-            }, ui.full())
-            addView(ui.space(10))
-            addView(ui.row().apply {
-                addView(ui.chip("Повернуть") { cropView.rotate90() }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = ui.dp(6) })
-                addView(ui.chip("Сброс") { cropView.resetCrop() }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = ui.dp(6) })
-                addView(ui.chip("Другое фото") { customIconDocument.launch("image/*") }, LinearLayout.LayoutParams(0, -2, 1.2f))
-            }, ui.full())
-        }, ui.full())
+        fun compactChip(label: String, click: () -> Unit) = ui.chip(label, click = click).apply {
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            textSize = 13f
+            minHeight = ui.dp(38)
+            setPadding(ui.dp(10), ui.dp(6), ui.dp(10), ui.dp(6))
+        }
 
-        body.addView(settingsGroupView("Результат на экране", "Сдвиньте и увеличьте картинку выше — жёлтый круг показывает безопасную зону иконки.") {
-            add(ui.row().apply {
-                setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
-                gravity = Gravity.CENTER_VERTICAL
-                addView(largePreview, LinearLayout.LayoutParams(ui.dp(76), ui.dp(76)).apply { marginEnd = ui.dp(18) })
-                addView(ui.column().apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    addView(circlePreview, LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)))
-                    addView(ui.space(4))
-                    addView(ui.text("Круг", 11, ui.palette.muted))
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(ui.column().apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    addView(roundedPreview, LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)))
-                    addView(ui.space(4))
-                    addView(ui.text("Квадрат", 11, ui.palette.muted))
-                }, LinearLayout.LayoutParams(0, -2, 1f))
+        val zoomSeek = SeekBar(this).apply {
+            max = 400
+            progress = 0
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
+                    if (fromUser) cropView.setZoom(1f + value / 100f, notifyPreview = false)
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar) = scheduleRender(0L)
+            })
+        }
+        cropView.onZoomChanged = { zoomValue ->
+            val target = ((zoomValue - 1f) * 100f).toInt().coerceIn(0, 400)
+            if (zoomSeek.progress != target) zoomSeek.progress = target
+        }
+
+        body.addView(settingsGroupView("Область обрезки", "Сдвигайте и масштабируйте картинку — жёлтый круг показывает безопасную зону.") {
+            add(ui.column().apply {
+                setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(8))
+                addView(FrameLayout(this@MainActivity).apply {
+                    background = ui.shape(0xff111115.toInt(), 16)
+                    clipToOutline = true
+                    addView(cropView, FrameLayout.LayoutParams(-1, ui.dp(260)))
+                }, ui.full())
+                addView(ui.space(10))
+                addView(ui.row().apply {
+                    addView(compactChip("Повернуть") { cropView.rotate90() }, LinearLayout.LayoutParams(0, -2, 1.15f).apply { marginEnd = ui.dp(6) })
+                    addView(compactChip("Сброс") { cropView.resetCrop() }, LinearLayout.LayoutParams(0, -2, 0.9f).apply { marginEnd = ui.dp(6) })
+                    addView(compactChip("Фото") { launchCustomIconPicker() }, LinearLayout.LayoutParams(0, -2, 0.9f))
+                }, ui.full())
+                addView(ui.space(8))
+                addView(ui.row().apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(ui.text("Масштаб", 14, ui.palette.muted), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = ui.dp(10) })
+                    addView(zoomSeek, ui.weight())
+                }, ui.full())
             })
         }, ui.full())
 
-        fun chipStrip(
+        body.addView(settingsGroupView("Предпросмотр") {
+            add(ui.row().apply {
+                setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
+                gravity = Gravity.CENTER
+                addView(largePreview, LinearLayout.LayoutParams(ui.dp(78), ui.dp(78)).apply { marginEnd = ui.dp(18) })
+                addView(ui.column().apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    background = ui.shape(if (ui.palette.light) 0x10000000 else 0x40000000, 14)
+                    setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
+                    addView(tilePreview, LinearLayout.LayoutParams(ui.dp(56), ui.dp(56)))
+                    addView(ui.space(5))
+                    addView(tileLabel)
+                })
+            })
+        }, ui.full())
+
+        fun segmentedStrip(
             items: List<Pair<String, Boolean>>,
             onClickIndex: (Int) -> Unit,
         ): View {
-            val row = ui.row().apply { setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(10)) }
-            val chips = ArrayList<TextView>(items.size)
-            items.forEachIndexed { idx, (title, active) ->
-                lateinit var chipView: TextView
-                chipView = ui.chip(title, active) {
-                    chips.forEachIndexed { i, v ->
-                        val selected = i == idx
-                        v.background = ui.glassTouch(30, active = selected)
-                        v.setTextColor(if (selected) ui.palette.accentText else ui.palette.text)
-                        v.isSelected = selected
-                    }
-                    onClickIndex(idx)
-                }
-                chips.add(chipView)
-                row.addView(chipView, LinearLayout.LayoutParams(-2, -2).apply {
-                    if (idx < items.lastIndex) marginEnd = ui.dp(8)
-                })
+            val trackBg = if (ui.palette.light) 0x12000000 else 0x18ffffff
+            val container = FrameLayout(this).apply {
+                setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8))
             }
-            return HorizontalScrollView(this).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(row, FrameLayout.LayoutParams(-2, -2))
+            val track = ui.row().apply {
+                background = ui.shape(trackBg, 14)
+                setPadding(ui.dp(3), ui.dp(3), ui.dp(3), ui.dp(3))
+            }
+            val buttons = ArrayList<TextView>(items.size)
+            fun applyState(view: TextView, selected: Boolean) {
+                view.background = if (selected) ui.shape(ui.palette.accent, 11) else null
+                view.setTextColor(if (selected) Color.BLACK else ui.palette.text)
+                view.isSelected = selected
+            }
+            items.forEachIndexed { idx, (title, active) ->
+                val seg = ui.text(title, 13, if (active) Color.BLACK else ui.palette.text, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setAutoSizeTextTypeUniformWithConfiguration(10, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+                    setPadding(ui.dp(4), ui.dp(8), ui.dp(4), ui.dp(8))
+                    applyState(this, active)
+                    setOnClickListener {
+                        buttons.forEachIndexed { i, b -> applyState(b, i == idx) }
+                        onClickIndex(idx)
+                    }
+                    isFocusable = true
+                }
+                buttons.add(seg)
+                track.addView(seg, LinearLayout.LayoutParams(0, ui.dp(34), 1f))
+            }
+            container.addView(track, FrameLayout.LayoutParams(-1, -2))
+            return container
+        }
+
+        val labelField = EditText(this).apply {
+            setText("Tune")
+            hint = "Название ярлыка"
+            setTextColor(ui.palette.text)
+            setHintTextColor(ui.palette.muted)
+            textSize = 15f
+            background = null
+            setSingleLine()
+            setPadding(ui.dp(8), ui.dp(4), 0, ui.dp(4))
+            doAfterTextChanged { editable ->
+                tileLabel.text = editable?.toString()?.trim()?.ifBlank { "Tune" } ?: "Tune"
             }
         }
 
         body.addView(settingsGroupView("Обработка и фон") {
-            add(chipStrip(CustomIconStyle.entries.map { it.title to (it == options.style) }) { idx ->
+            add(segmentedStrip(CustomIconStyle.entries.map { it.title to (it == options.style) }) { idx ->
                 options = options.copy(style = CustomIconStyle.entries[idx])
-                scheduleRender()
+                scheduleRender(0L)
             })
-            add(chipStrip(CustomIconBackdrop.entries.map { it.title to (it == options.backdrop) }) { idx ->
+            add(segmentedStrip(CustomIconBackdrop.entries.map { it.title to (it == options.backdrop) }) { idx ->
                 options = options.copy(backdrop = CustomIconBackdrop.entries[idx])
-                scheduleRender()
+                scheduleRender(0L)
             })
             toggle("Улучшить чёткость и цвета", options.enhance) { enabled ->
                 options = options.copy(enhance = enabled)
-                scheduleRender()
+                scheduleRender(0L)
             }
             add(lineView().apply {
-                addView(ui.text("Размер объекта", 15, ui.palette.text), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = ui.dp(12) })
+                addView(ui.text("Объект", 15, ui.palette.text), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = ui.dp(12) })
                 addView(SeekBar(this@MainActivity).apply {
                     max = 38
                     progress = ((options.contentScale - 0.62f) * 100f).toInt().coerceIn(0, 38)
@@ -5857,95 +5929,112 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         override fun onProgressChanged(bar: SeekBar, value: Int, fromUser: Boolean) {
                             if (fromUser) {
                                 options = options.copy(contentScale = 0.62f + value / 100f)
-                                scheduleRender()
+                                scheduleRender(55L)
                             }
                         }
                         override fun onStartTrackingTouch(bar: SeekBar) = Unit
-                        override fun onStopTrackingTouch(bar: SeekBar) = Unit
+                        override fun onStopTrackingTouch(bar: SeekBar) = scheduleRender(0L)
                     })
                 }, ui.weight())
             })
-        }, ui.full())
-
-        val labelField = EditText(this).apply {
-            setText("Tune")
-            hint = "Подпись ярлыка"
-            setTextColor(ui.palette.text)
-            setHintTextColor(ui.palette.muted)
-            textSize = 16f
-            background = null
-            setSingleLine()
-            setPadding(0, ui.dp(6), 0, ui.dp(6))
-        }
-        body.addView(settingsGroupView("Название на экране") {
             add(lineView().apply {
-                addView(labelField, ui.full())
+                addView(ui.text("Название", 15, ui.palette.text), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = ui.dp(8) })
+                addView(labelField, ui.weight())
             })
         }, ui.full())
 
-        body.addView(ui.row().apply {
-            setPadding(ui.dp(16), ui.dp(18), ui.dp(16), ui.dp(8))
-            val pinBtn = ui.button("На рабочий стол", primary = true) {
-                val label = labelField.text.toString().trim().ifBlank { "Tune" }
-                action {
-                    val cropped = cropView.extractCroppedBitmap(512) ?: return@action
-                    val (preview, adaptive) = withContext(Dispatchers.Default) {
-                        try {
-                            val p = CustomIconProcessor.renderSquare(cropped, options, 512)
-                            val a = CustomIconProcessor.renderAdaptive(cropped, options, 432)
-                            p to a
-                        } finally {
-                            cropped.recycle()
-                        }
-                    }
-                    val saved = withContext(Dispatchers.IO) {
-                        AppIconManager.saveCustom(this@MainActivity, label, preview, adaptive)
-                    }
-                    val pinned = AppIconManager.pinShortcut(this@MainActivity, saved.id, saved.label, adaptive)
+        suspend fun saveCurrentToApp(label: String): SavedCustomIcon? {
+            val cropped = cropView.extractCroppedBitmap(512) ?: return null
+            val (preview, adaptive) = withContext(Dispatchers.Default) {
+                try {
+                    val p = CustomIconProcessor.renderSquare(cropped, options, 512)
+                    val a = CustomIconProcessor.renderAdaptive(cropped, options, 432)
+                    p to a
+                } finally {
+                    cropped.recycle()
+                }
+            }
+            return withContext(Dispatchers.IO) {
+                try {
+                    AppIconManager.saveCustom(this@MainActivity, label, preview, adaptive)
+                } finally {
                     preview.recycle()
                     adaptive.recycle()
-                    toast(if (pinned) "Запрос отправлен лаунчеру" else "Иконка сохранена, но лаунчер не поддержал ярлык")
+                }
+            }
+        }
+
+        body.addView(ui.column().apply {
+            setPadding(ui.dp(16), ui.dp(18), ui.dp(16), ui.dp(12))
+            val saveListBtn = ui.button("Сохранить в список", primary = true) {
+                val label = labelField.text.toString().trim().ifBlank { "Tune" }
+                action {
+                    if (saveCurrentToApp(label) != null) {
+                        toast("Иконка сохранена в список")
+                        if (route.screen == Screen.ICON_STUDIO && stack.isNotEmpty()) {
+                            stack.removeLast()
+                            render()
+                        }
+                    } else {
+                        toast("Не удалось сохранить иконку")
+                    }
                 }
             }.apply {
+                isSingleLine = true
                 background = ui.touch(ui.palette.accent, 22)
                 setTextColor(Color.BLACK)
             }
-            val saveBtn = ui.button("Сохранить PNG") {
-                val label = labelField.text.toString().trim().ifBlank { "Tune" }
-                action {
-                    val cropped = cropView.extractCroppedBitmap(1024) ?: return@action
-                    val ok = withContext(Dispatchers.IO) {
-                        val rendered = try {
-                            CustomIconProcessor.renderSquare(cropped, options, 1024)
-                        } finally {
-                            cropped.recycle()
-                        }
-                        try {
-                            AppIconManager.savePngToGallery(this@MainActivity, rendered, label)
-                        } finally {
-                            rendered.recycle()
-                        }
+            addView(saveListBtn, ui.full(46))
+            addView(ui.space(10))
+            addView(ui.row().apply {
+                val pinBtn = ui.button("На рабочий стол") {
+                    val label = labelField.text.toString().trim().ifBlank { "Tune" }
+                    action {
+                        val saved = saveCurrentToApp(label) ?: return@action
+                        val pinned = AppIconManager.pinSaved(this@MainActivity, saved)
+                        toast(if (pinned) "Сохранено и отправлено лаунчеру" else "Сохранено в список, но лаунчер не поддержал ярлык")
                     }
-                    toast(if (ok) "PNG 1024×1024 сохранён в Pictures/Tune" else "Не удалось сохранить PNG")
+                }.apply {
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    textSize = 13f
                 }
-            }
-            addView(pinBtn, LinearLayout.LayoutParams(0, ui.dp(46), 1.3f).apply { marginEnd = ui.dp(8) })
-            addView(saveBtn, LinearLayout.LayoutParams(0, ui.dp(46), 1f))
+                val galleryBtn = ui.button("В галерею") {
+                    val label = labelField.text.toString().trim().ifBlank { "Tune" }
+                    action {
+                        saveCurrentToApp(label)
+                        val cropped = cropView.extractCroppedBitmap(1024) ?: return@action
+                        val ok = withContext(Dispatchers.IO) {
+                            val rendered = try {
+                                CustomIconProcessor.renderSquare(cropped, options, 1024)
+                            } finally {
+                                cropped.recycle()
+                            }
+                            try {
+                                AppIconManager.savePngToGallery(this@MainActivity, rendered, label)
+                            } finally {
+                                rendered.recycle()
+                            }
+                        }
+                        toast(if (ok) "Сохранено в список и Pictures/Tune" else "Не удалось сохранить PNG")
+                    }
+                }.apply {
+                    isSingleLine = true
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    textSize = 13f
+                }
+                addView(pinBtn, LinearLayout.LayoutParams(0, ui.dp(44), 1.25f).apply { marginEnd = ui.dp(8) })
+                addView(galleryBtn, LinearLayout.LayoutParams(0, ui.dp(44), 1f))
+            }, ui.full())
         }, ui.full())
 
-        action {
-            val bmp = withContext(Dispatchers.IO) { IconCropView.decodeBitmapFromUri(this@MainActivity, uri) }
-            if (bmp == null) {
-                toast("Не удалось открыть картинку")
-                return@action
-            }
-            cropView.setBitmap(bmp)
-            scheduleRender()
-        }
+        cropView.setBitmap(initialBitmap)
+        scheduleRender(0L)
     }
 
     private fun playerActionsSettings() {
         val body = settingsBody ?: return
+        val savedScrollY = settingsScroll?.scrollY ?: 0
         val prefs = store.preferences
         val destructive = if (ui.palette.light) 0xffba2828.toInt() else 0xffff6861.toInt()
         body.removeAllViews()
@@ -5977,14 +6066,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
                     addView(row, FrameLayout.LayoutParams(-1, ui.dp(40)))
                 } else {
-                    val scroll = android.widget.HorizontalScrollView(this@MainActivity).apply {
+                    val scroll = HorizontalScrollView(this@MainActivity).apply {
                         isHorizontalScrollBarEnabled = false
+                        isHorizontalFadingEdgeEnabled = true
+                        setFadingEdgeLength(ui.dp(24))
                     }
-                    active.forEach { action ->
+                    active.forEachIndexed { idx, action ->
                         row.addView(IconView(this@MainActivity, action.symbol, 0xe6ffffff.toInt()).apply {
                             iconSize = 20
                             contentDescription = action.label
-                        }, LinearLayout.LayoutParams(ui.dp(44), ui.dp(40)).apply { marginEnd = ui.dp(4) })
+                        }, LinearLayout.LayoutParams(ui.dp(44), ui.dp(40)).apply {
+                            if (idx < active.lastIndex) marginEnd = ui.dp(4)
+                        })
                     }
                     scroll.addView(row, FrameLayout.LayoutParams(-2, ui.dp(40)))
                     addView(scroll, FrameLayout.LayoutParams(-1, ui.dp(40)))
@@ -6049,6 +6142,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             }, ui.full())
         }
+        if (savedScrollY > 0) settingsScroll?.post { settingsScroll?.scrollTo(0, savedScrollY) }
     }
 
     private fun showUpdate(update: AppUpdate) {
@@ -6821,6 +6915,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         playbackMotion.stop()
         videoPanel?.pause()
         playerPanel?.onActivityPause()
+        if (!isChangingConfigurations) {
+            AppIconManager.applyPendingIfNeeded(this)
+        }
         super.onStop()
     }
 

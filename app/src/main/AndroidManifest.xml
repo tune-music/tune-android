@@ -84,10 +84,10 @@
             </intent-filter>
         </activity-alias>
         <activity-alias
-            android:name=".LauncherRebel"
+            android:name=".LauncherBars"
             android:enabled="false"
             android:exported="true"
-            android:icon="@mipmap/ic_launcher_rebel"
+            android:icon="@mipmap/ic_launcher_bars"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
@@ -101,6 +101,19 @@
             android:enabled="false"
             android:exported="true"
             android:icon="@mipmap/ic_launcher_dark"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherDarkBars"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_dark_bars"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
@@ -127,6 +140,19 @@
             android:enabled="false"
             android:exported="true"
             android:icon="@mipmap/ic_launcher_mono"
+            android:label="@string/app_name"
+            android:targetActivity=".MainActivity">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <activity-alias
+            android:name=".LauncherRebel"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_rebel"
             android:label="@string/app_name"
             android:targetActivity=".MainActivity">
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />

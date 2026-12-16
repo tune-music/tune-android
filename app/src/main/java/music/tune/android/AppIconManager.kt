@@ -29,28 +29,35 @@ internal enum class BuiltinAppIcon(
     TUNE(
         id = "tune",
         title = "Tune",
-        subtitle = "Фирменная иконка",
+        subtitle = "Классическая с кружками",
         aliasClass = "music.tune.android.LauncherTune",
         previewRes = R.drawable.app_icon_tune,
     ),
-    REBEL(
-        id = "rebel",
-        title = "Без правил",
-        subtitle = "Бунтарская нота против ограничений",
-        aliasClass = "music.tune.android.LauncherRebel",
-        previewRes = R.drawable.app_icon_rebel,
+    BARS(
+        id = "bars",
+        title = "Tune · Полосочки",
+        subtitle = "Классическая с полосочками",
+        aliasClass = "music.tune.android.LauncherBars",
+        previewRes = R.drawable.app_icon_bars,
     ),
     DARK(
         id = "dark",
         title = "Ночная",
-        subtitle = "Глубокий чёрный и золото",
+        subtitle = "Тёмный фон, кружки с золотом",
         aliasClass = "music.tune.android.LauncherDark",
         previewRes = R.drawable.app_icon_dark,
+    ),
+    DARK_BARS(
+        id = "dark_bars",
+        title = "Ночная · Полосочки",
+        subtitle = "Тёмный фон и полосочки",
+        aliasClass = "music.tune.android.LauncherDarkBars",
+        previewRes = R.drawable.app_icon_dark_bars,
     ),
     LIGHT(
         id = "light",
         title = "Светлая",
-        subtitle = "Светлый фон и тёмные полосы",
+        subtitle = "Светлый фон и золотые акценты",
         aliasClass = "music.tune.android.LauncherLight",
         previewRes = R.drawable.app_icon_light,
     ),
@@ -60,6 +67,13 @@ internal enum class BuiltinAppIcon(
         subtitle = "Спокойный графит и белый",
         aliasClass = "music.tune.android.LauncherMono",
         previewRes = R.drawable.app_icon_mono,
+    ),
+    REBEL(
+        id = "rebel",
+        title = "Без цензуры",
+        subtitle = "Перечёркнутый символ Яндекса",
+        aliasClass = "music.tune.android.LauncherRebel",
+        previewRes = R.drawable.app_icon_rebel,
     ),
 }
 
@@ -73,6 +87,7 @@ internal data class SavedCustomIcon(
 
 internal object AppIconManager {
     private const val PREF_KEY = "appIcon"
+    private const val PENDING_KEY = "appIconPending"
 
     fun current(context: Context): BuiltinAppIcon {
         val prefs = context.getSharedPreferences("tune", Context.MODE_PRIVATE)
@@ -85,26 +100,52 @@ internal object AppIconManager {
         } ?: BuiltinAppIcon.TUNE
     }
 
-    fun apply(context: Context, target: BuiltinAppIcon) {
-        val pm = context.packageManager
-        val pkg = context.packageName
-        // Enable target alias BEFORE disabling others so launcher never drops the app icon.
-        pm.setComponentEnabledSetting(
-            ComponentName(pkg, target.aliasClass),
-            PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
-            PackageManager.DONT_KILL_APP,
-        )
-        BuiltinAppIcon.entries.filter { it != target }.forEach { other ->
-            pm.setComponentEnabledSetting(
-                ComponentName(pkg, other.aliasClass),
-                PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-                PackageManager.DONT_KILL_APP,
-            )
-        }
+    fun select(context: Context, target: BuiltinAppIcon) {
         context.getSharedPreferences("tune", Context.MODE_PRIVATE)
             .edit()
             .putString(PREF_KEY, target.id)
+            .putString(PENDING_KEY, target.id)
             .apply()
+    }
+
+    fun applyPendingIfNeeded(context: Context) {
+        val prefs = context.getSharedPreferences("tune", Context.MODE_PRIVATE)
+        val pendingId = prefs.getString(PENDING_KEY, null) ?: return
+        val target = BuiltinAppIcon.entries.firstOrNull { it.id == pendingId } ?: run {
+            prefs.edit().remove(PENDING_KEY).apply()
+            return
+        }
+        prefs.edit().remove(PENDING_KEY).apply()
+        applyNow(context, target)
+    }
+
+    private fun applyNow(context: Context, target: BuiltinAppIcon) {
+        val pm = context.packageManager
+        val pkg = context.packageName
+        val targetComponent = ComponentName(pkg, target.aliasClass)
+        val targetState = pm.getComponentEnabledSetting(targetComponent)
+        val targetAlreadyActive = targetState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+            (target == BuiltinAppIcon.TUNE && targetState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+        if (!targetAlreadyActive) {
+            pm.setComponentEnabledSetting(
+                targetComponent,
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
+                PackageManager.DONT_KILL_APP,
+            )
+        }
+        BuiltinAppIcon.entries.filter { it != target }.forEach { other ->
+            val component = ComponentName(pkg, other.aliasClass)
+            val state = pm.getComponentEnabledSetting(component)
+            val shouldDisable = state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                (other == BuiltinAppIcon.TUNE && state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+            if (shouldDisable) {
+                pm.setComponentEnabledSetting(
+                    component,
+                    PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                    PackageManager.DONT_KILL_APP,
+                )
+            }
+        }
     }
 
     private fun customDir(context: Context): File =

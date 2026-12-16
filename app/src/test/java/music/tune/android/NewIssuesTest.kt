@@ -162,4 +162,19 @@ class NewIssuesTest {
         val palette = CustomIconMath.quantizePalette(pixels)
         assertFalse(palette.isLightImage)
     }
+
+    @Test
+    fun lockscreenShortLabelsAndBuiltinIconsAreConsistent() {
+        assertEquals("Умно", LockscreenReactionPolicy.shortLabel(LockscreenReactionPolicy.MODE_SMART))
+        assertEquals("Только лайк", LockscreenReactionPolicy.shortLabel(LockscreenReactionPolicy.MODE_LIKE_ONLY))
+        assertEquals("Лайк и дизлайк", LockscreenReactionPolicy.shortLabel(LockscreenReactionPolicy.MODE_BOTH))
+        assertEquals("Выкл.", LockscreenReactionPolicy.shortLabel(LockscreenReactionPolicy.MODE_NONE))
+
+        assertEquals(7, BuiltinAppIcon.entries.size)
+        assertEquals(BuiltinAppIcon.entries.size, BuiltinAppIcon.entries.map { it.id }.distinct().size)
+        assertEquals(BuiltinAppIcon.entries.size, BuiltinAppIcon.entries.map { it.aliasClass }.distinct().size)
+        assertTrue(BuiltinAppIcon.entries.any { it.id == "bars" })
+        assertTrue(BuiltinAppIcon.entries.any { it.id == "dark_bars" })
+        assertEquals("Без цензуры", BuiltinAppIcon.REBEL.title)
+    }
 }
