@@ -170,4 +170,17 @@ class NewIssuesTest {
         assertTrue(BuiltinAppIcon.entries.any { it.id == "mono_bars" })
         assertEquals("Без цензуры", BuiltinAppIcon.REBEL.title)
     }
+
+    @Test
+    fun videoTimelineSyncComputesModuloAndCircularDrift() {
+        assertEquals(0L, VideoTimelineSync.targetPositionMs(5_000L, 0L))
+        assertEquals(0L, VideoTimelineSync.targetPositionMs(-2_000L, 10_000L))
+        assertEquals(3_000L, VideoTimelineSync.targetPositionMs(83_000L, 10_000L))
+        assertEquals(83_000L, VideoTimelineSync.targetPositionMs(83_000L, 210_000L))
+
+        assertEquals(0L, VideoTimelineSync.circularDriftMs(500L, 2_000L, 0L))
+        assertEquals(120L, VideoTimelineSync.circularDriftMs(4_120L, 4_000L, 10_000L))
+        assertEquals(2_500L, VideoTimelineSync.circularDriftMs(7_500L, 5_000L, 10_000L))
+        assertEquals(100L, VideoTimelineSync.circularDriftMs(50L, 9_950L, 10_000L))
+    }
 }

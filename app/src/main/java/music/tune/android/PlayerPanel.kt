@@ -38,7 +38,9 @@ import androidx.media3.session.SessionCommand
 import androidx.core.animation.doOnEnd
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.Insets
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -60,6 +62,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private var topTone = Palette.lifted
     private var toneAnimator: ValueAnimator? = null
     private val backdrop = SmoothGradientDrawable(Palette.lifted, 0xff0d0d0d.toInt())
+    private val backdropView = View(activity).apply { background = backdrop }
     private var viewReady = false
     private val art = CoverTrackPager(ui) { tone -> animateTone(tone) }
     private val lyricBody = ui.column()
@@ -172,8 +175,14 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private var activityActive = true
     private var videoBackdropActive = false
     private var horizontalDragging = false
-    private val videoBackdrop = PlayerVideoBackdrop(activity) { visible ->
+    private var videoLookupJob: Job? = null
+    private var videoLookupTrackId: String? = null
+    private val videoBackdrop = PlayerVideoBackdrop(
+        activity,
+        { player?.currentPosition?.coerceAtLeast(0L) ?: 0L },
+    ) { visible ->
         videoBackdropActive = visible
+        syncBackdropCrossfade()
         syncCoverOpacity()
     }
     private var dragging = false
@@ -294,9 +303,10 @@ internal class PlayerPanel(private val activity: MainActivity) {
     }
 
     val view: FrameLayout = PlayerSurface().apply {
-        background = backdrop
+        setBackgroundColor(0xff0d0d0d.toInt())
         isClickable = true
         addView(videoBackdrop.view, FrameLayout.LayoutParams(-1, -1))
+        addView(backdropView, FrameLayout.LayoutParams(-1, -1))
         addView(container, FrameLayout.LayoutParams(-1, -1))
     }.also { viewReady = true }
 
@@ -363,7 +373,11 @@ internal class PlayerPanel(private val activity: MainActivity) {
             }
             override fun onStopTrackingTouch(bar: SeekBar) {
                 val length = effectiveDurationMs()
-                if (length > 0) player?.seekTo(length * bar.progress / 1000)
+                if (length > 0) {
+                    val target = length * bar.progress / 1000
+                    player?.seekTo(target)
+                    videoBackdrop.syncToAudio(target, currentSpeed(), force = true)
+                }
                 dragging = false
                 animateSeekThickness(false)
             }
@@ -376,7 +390,10 @@ internal class PlayerPanel(private val activity: MainActivity) {
                     if (showRemaining) {
                         duration.text = "-${timeLabel((length - position).coerceAtLeast(0))}"
                     }
-                    if (!dragging) player?.seekTo(position)
+                    if (!dragging) {
+                        player?.seekTo(position)
+                        videoBackdrop.syncToAudio(position, currentSpeed(), force = true)
+                    }
                 }
             }
         })
@@ -461,6 +478,9 @@ internal class PlayerPanel(private val activity: MainActivity) {
     }
 
     fun release() {
+        videoLookupJob?.cancel()
+        videoLookupJob = null
+        videoLookupTrackId = null
         dismiss()
         videoBackdrop.release()
     }
@@ -543,19 +563,59 @@ internal class PlayerPanel(private val activity: MainActivity) {
             if (activeSource) Palette.accent else 0xd9ffffff.toInt())
     }
 
+    private fun currentSpeed() = store.preferences.getFloat("speed", 1f).coerceIn(.5f, 2f)
+
     private fun syncVideoBackdrop() {
         val track = activity.currentTrack()
         val p = player
         val enabled = store.preferences.getBoolean("playerVideoBackground", true)
         val playing = p != null && (p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING))
         videoBackdrop.bind(
-            videoUrl = track?.backgroundVideo,
+            videoUrl = resolveVideoUrl(track, enabled),
             enabled = enabled,
             audioPlaying = playing,
             panelVisible = panelOpened && activityActive,
             lyricsOpen = showingLyrics,
             offline = store.offline,
+            playbackSpeed = currentSpeed(),
         )
+    }
+
+    private fun syncBackdropCrossfade() {
+        val target = if (videoBackdropActive) 0f else 1f
+        if (backdropView.alpha == target) return
+        backdropView.animate().cancel()
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            backdropView.animate().alpha(target).setDuration(if (videoBackdropActive) 300L else 200L).start()
+        } else {
+            backdropView.alpha = target
+        }
+    }
+
+    private fun resolveVideoUrl(track: Track?, enabled: Boolean): String? {
+        if (track == null) return null
+        if (!track.backgroundVideo.isNullOrBlank()) return track.backgroundVideo
+        synchronized(resolvedVideoCache) {
+            if (resolvedVideoCache.containsKey(track.id)) return resolvedVideoCache[track.id]
+        }
+        if (enabled && panelOpened && activityActive && !store.offline && !track.uploaded &&
+            !store.versions.isSyntheticTrackId(track.id) && videoLookupTrackId != track.id) {
+            videoLookupJob?.cancel()
+            videoLookupTrackId = track.id
+            val trackId = track.id
+            videoLookupJob = activity.lifecycleScope.launch {
+                try {
+                    val resolved = optional { store.online { tracks(listOf(trackId)) } }?.firstOrNull()?.backgroundVideo
+                    synchronized(resolvedVideoCache) { resolvedVideoCache[trackId] = resolved }
+                    if (activity.currentTrack()?.id == trackId && resolved != null) {
+                        syncVideoBackdrop()
+                    }
+                } finally {
+                    if (videoLookupTrackId == trackId) videoLookupTrackId = null
+                }
+            }
+        }
+        return null
     }
 
     private fun syncCoverOpacity() {
@@ -717,6 +777,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         val local = uid != null && track != null && (store.files.isPlayingLocal(uid, track.id) ||
             (store.offline && (store.files.has(track) || store.files.hasReplacement(track))))
         val currentPos = player.currentPosition.coerceIn(0, length.coerceAtLeast(0))
+        videoBackdrop.syncToAudio(currentPos, currentSpeed(), force = false)
         val total = if (showRemaining && length > 0) "-${timeLabel((length - currentPos).coerceAtLeast(0))}" else timeLabel(length)
         if (!dragging && duration.text != total) duration.text = total
         seek.isEnabled = length > 0 && (player.isCurrentMediaItemSeekable || local)
@@ -889,6 +950,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
                         setOnClickListener {
                             lyricScroll.resetManualScroll()
                             player?.seekTo(time)
+                            videoBackdrop.syncToAudio(time, currentSpeed(), force = true)
                         }
                     }
                     lyricBody.addView(this, ui.full().apply { bottomMargin = ui.dp(18) })
@@ -1017,7 +1079,9 @@ internal class PlayerPanel(private val activity: MainActivity) {
                 if (length > 0 && (player.isCurrentMediaItemSeekable || activity.currentTrack()?.let { t ->
                         store.profile.value?.uid?.let { store.files.isPlayingLocal(it, t.id) }
                     } == true)) {
-                    player.seekTo((player.currentPosition + step).coerceIn(0L, length))
+                    val target = (player.currentPosition + step).coerceIn(0L, length)
+                    player.seekTo(target)
+                    videoBackdrop.syncToAudio(target, currentSpeed(), force = true)
                 }
                 if (isPressed) postDelayed(this, 230)
             }
@@ -1385,6 +1449,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         }
         activity.choose("Скорость воспроизведения", labels) { idx ->
             store.preferences.edit().putFloat("speed", speeds[idx]).apply()
+            syncVideoBackdrop()
             updateBottomBarStates()
             updateStatusIcons()
         }
@@ -1435,6 +1500,13 @@ internal class PlayerPanel(private val activity: MainActivity) {
         scrollAnimator?.cancel()
         toneAnimator?.cancel()
         seekThicknessAnimator?.cancel()
+        backdropView.animate().cancel()
         dialog?.dismiss()
+    }
+
+    private companion object {
+        private val resolvedVideoCache = object : LinkedHashMap<String, String?>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String?>?) = size > 128
+        }
     }
 }
