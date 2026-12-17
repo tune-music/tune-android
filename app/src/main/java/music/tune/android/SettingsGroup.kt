@@ -36,6 +36,9 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
         addView(ui.text(title, 16, if (enabled) color else ui.palette.muted), ui.weight())
         if (value.isNotBlank()) addView(ui.text(value, 15, ui.palette.muted).apply {
             fontFeatureSettings = "tnum"
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            maxWidth = ui.dp(160)
             setPadding(ui.dp(8), 0, 0, 0)
         })
         if (checked) addView(IconView(ui.context, Symbol.CHECK, ui.palette.accentText).apply {

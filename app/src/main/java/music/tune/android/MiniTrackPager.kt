@@ -39,7 +39,7 @@ internal class MiniTrackPager(
             view.visibility = if (track == null) View.INVISIBLE else View.VISIBLE
             title.bind(track)
             artist.text = track?.artistText.orEmpty()
-            art.bind(track?.cover, 200)
+            art.bind(track?.cover, 200, track?.id)
         }
     }
 

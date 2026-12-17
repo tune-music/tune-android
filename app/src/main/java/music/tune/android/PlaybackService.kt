@@ -26,6 +26,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mp3.Mp3Extractor
 import androidx.media3.session.MediaSession
 import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaLibraryService
@@ -145,6 +147,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             key == "pitchWithSpeed" || key == "speed" -> speed()
             key == "crossfade" -> crossfade?.settingsChanged()
             key == "offline" && !store.offline -> restoreOnlineWave()
+            key == LockscreenReactionPolicy.PREF_KEY -> updateMediaButtons()
         }
     }
 
@@ -161,7 +164,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             if (resolved.headers.isEmpty()) spec.withUri(resolved.uri)
             else spec.buildUpon().setUri(resolved.uri).setHttpRequestHeaders(resolved.headers).build()
         }
-        player = ExoPlayer.Builder(this, soundRenderers(enableHaptics = true)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
+        val extractors = DefaultExtractorsFactory()
+            .setMp3ExtractorFlags(Mp3Extractor.FLAG_ENABLE_CONSTANT_BITRATE_SEEKING)
+        player = ExoPlayer.Builder(this, soundRenderers(enableHaptics = true)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving, extractors))
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true)
@@ -172,7 +177,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 it.addListener(this)
             }
         crossfade = Crossfade(player, scope, create = {
-            ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
+            ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving, extractors))
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), false)
                 .build()
         }, setting = { store.preferences.getInt("crossfade", -1) }, gain = ::baseVolume,
@@ -224,6 +229,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
         scope.launch { store.likes.collect { updateMediaButtons() } }
         scope.launch { store.dislikes.collect { updateMediaButtons() } }
+        scope.launch { store.ownPlaylists.collect { updateMediaButtons() } }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
@@ -485,15 +491,43 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             session?.setMediaButtonPreferences(emptyList())
             return
         }
+        val context = QueueItems.context(player.currentMediaItem)
         val liked = track.id in store.likes.value
         val disliked = track.id in store.dislikes.value
-        val like = CommandButton.Builder(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
-            .setDisplayName(if (liked) "Убрать из «Мне нравится»" else "Мне нравится")
-            .setSessionCommand(SessionCommand(QueueItems.LIKE, Bundle.EMPTY)).setSlots(CommandButton.SLOT_BACK_SECONDARY).build()
-        val dislike = CommandButton.Builder(if (disliked) CommandButton.ICON_THUMB_DOWN_FILLED else CommandButton.ICON_THUMB_DOWN_UNFILLED)
-            .setDisplayName(if (disliked) "Снять дизлайк" else "Не нравится")
-            .setSessionCommand(SessionCommand(QueueItems.DISLIKE, Bundle.EMPTY)).setSlots(CommandButton.SLOT_FORWARD_SECONDARY).build()
-        session?.setMediaButtonPreferences(listOf(like, dislike))
+        val ownPlaylistIds = store.ownPlaylists.value.mapTo(HashSet()) { "${it.owner}:${it.id}" }
+        val mode = store.preferences.getString(LockscreenReactionPolicy.PREF_KEY, LockscreenReactionPolicy.MODE_SMART)
+        val visibility = LockscreenReactionPolicy.resolve(
+            mode = mode,
+            contextKind = context.kind,
+            contextItem = context.item,
+            contextName = context.name,
+            ownUid = activeUser,
+            ownPlaylistIds = ownPlaylistIds,
+            isTrackLiked = liked,
+        )
+        val buttons = buildList {
+            if (visibility.showDislike) {
+                val dislikeSlot = if (visibility.showLike) CommandButton.SLOT_BACK_SECONDARY else CommandButton.SLOT_BACK_SECONDARY
+                add(
+                    CommandButton.Builder(if (disliked) CommandButton.ICON_THUMB_DOWN_FILLED else CommandButton.ICON_THUMB_DOWN_UNFILLED)
+                        .setDisplayName(if (disliked) "Снять дизлайк" else "Не нравится")
+                        .setSessionCommand(SessionCommand(QueueItems.DISLIKE, Bundle.EMPTY))
+                        .setSlots(dislikeSlot)
+                        .build()
+                )
+            }
+            if (visibility.showLike) {
+                val likeSlot = if (visibility.showDislike) CommandButton.SLOT_FORWARD_SECONDARY else CommandButton.SLOT_BACK_SECONDARY
+                add(
+                    CommandButton.Builder(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
+                        .setDisplayName(if (liked) "Убрать из «Мне нравится»" else "Мне нравится")
+                        .setSessionCommand(SessionCommand(QueueItems.LIKE, Bundle.EMPTY))
+                        .setSlots(likeSlot)
+                        .build()
+                )
+            }
+        }
+        session?.setMediaButtonPreferences(buttons)
     }
     override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
         listen?.position = old.positionMs

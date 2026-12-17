@@ -1006,7 +1006,7 @@ internal class MusicStore(val context: Context) {
         }
         applyCatalogLibraryOverlay(uid)
         if (!remove && !offline && autoDownload(card)) {
-            files.enqueue(tracks)
+            files.enqueue(tracks, automatic = true)
         }
     }
 
@@ -1184,12 +1184,12 @@ internal class MusicStore(val context: Context) {
                         tracks(ids.filterNot(files::hasId))
                     }
                 }
-                if (profile.value?.uid == user.uid && tracks != null && !offline) optional { files.enqueue(tracks) }
+                if (profile.value?.uid == user.uid && tracks != null && !offline) optional { files.enqueue(tracks, automatic = true) }
             }
             for (card in (ownCards + savedCards).distinctBy { it.key }) {
                 val tracks = optional { online { playlist(card).tracks } }
                 if (profile.value?.uid != user.uid || offline) break
-                if (tracks != null) optional { files.enqueue(tracks) }
+                if (tracks != null) optional { files.enqueue(tracks, automatic = true) }
             }
         }
     }

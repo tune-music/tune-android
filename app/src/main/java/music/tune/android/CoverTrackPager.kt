@@ -23,10 +23,10 @@ internal class CoverTrackPager(private val ui: TuneUi, private val onTone: (Int)
 
         fun bind(value: Track?) {
             if (value == null) tone = Palette.lifted
-            else if (track?.cover != value.cover) tone = null
+            else if (track?.id != value.id || track?.cover != value.cover) tone = null
             track = value
             cover.visibility = if (value == null) View.INVISIBLE else View.VISIBLE
-            cover.bind(value?.cover, 640)
+            cover.bind(value?.cover, 640, value?.id)
         }
     }
 

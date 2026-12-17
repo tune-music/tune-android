@@ -29,10 +29,12 @@ import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -73,7 +75,8 @@ private enum class Screen(val label: String) {
     WAVE_ROOMS("Моя волна на двоих"), STATIONS("Все волны"), KIDS("Детям"), STATS("Статистика"), DEVICES("Устройства"),
     PODCASTS("Подкасты"), BOOKS("Аудиокниги"), HIDDEN_ARTISTS("Скрытые исполнители"), STORAGE("Занятое место"),
     REPLACEMENT("Подмена"), ARTIST_COLLECTION("У вас в коллекции"), ARTIST_WAVE("Слушали в Волне"),
-    CHANGES("Что нового"), ERROR_LOG("Журнал ошибок")
+    CHANGES("Что нового"), ERROR_LOG("Журнал ошибок"), PLAYER_ACTIONS("Кнопки в плеере"),
+    APP_ICON("Иконка приложения")
 }
 
 private data class ReplacementTarget(val kind: String, val id: String, val title: String, val track: Track? = null)
@@ -226,7 +229,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var pendingSettingsRefresh = false
     private var listHasContent = false
     private val playbackBindings = mutableSetOf<() -> Unit>()
-    private var downloadRows = emptyList<Pair<String, String?>>()
+    private var downloadRows = emptyList<Triple<String, String?, Boolean>>()
     private var downloadsDiskBytes: Long? = null
     private var downloadsDiskKey: Pair<Int, Int>? = null
     private var downloadsDiskJob: Job? = null
@@ -1037,7 +1040,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (homeStage == null) content.addView(bar, ui.full(56))
             }
         }
-        if (current.screen == Screen.SETTINGS) {
+        if (current.screen in setOf(Screen.SETTINGS, Screen.PLAYER_ACTIONS, Screen.APP_ICON)) {
             val body = ui.column().apply { setPadding(0, 0, 0, ui.dp(20)) }
             val scroll = ScrollView(this).apply {
                 isVerticalScrollBarEnabled = false
@@ -1167,7 +1170,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         reattachToast()
     }
 
-    private fun toolbar(current: Route): View = if (current.screen == Screen.SETTINGS) {
+    private fun toolbar(current: Route): View = if (current.screen in setOf(Screen.SETTINGS, Screen.PLAYER_ACTIONS, Screen.APP_ICON)) {
         FrameLayout(this).apply {
             addView(ui.line(current.screen.label, 17, bold = true), FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(ui.glassCircleIcon(Symbol.BACK, "Назад", sizeDp = 40, iconDp = 18) { onBackPressedDispatcher.onBackPressed() },
@@ -1898,6 +1901,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             Screen.REPLACEMENT -> current.replacement?.let(::replacement)
             Screen.CHANGES -> changes()
             Screen.ERROR_LOG -> errorLogRows()
+            Screen.PLAYER_ACTIONS -> playerActionsSettings()
+            Screen.APP_ICON -> appIconSettings()
         }
     }
 
@@ -3067,7 +3072,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun downloads() {
         val running = store.files.status.value.values.toList()
-        downloadRows = running.map { it.track.id to it.error }
+        downloadRows = running.map { Triple(it.track.id, it.error, it.exhausted) }
         val saved = store.files.downloaded()
         preloadTrackChips("downloads")
         loadTrackChips("downloads", saved)
@@ -3105,14 +3110,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 running.forEach { state ->
                     add(Row.Layout {
                         val latest = store.files.status.value[state.track.id] ?: state
-                        shortcut(if (state.error == null) Symbol.DOWNLOAD else Symbol.REPEAT, state.track.title,
-                            downloadLabel(latest), subtitleTag = DOWNLOAD_PROGRESS) {
-                            if (state.error != null) action { store.files.enqueue(listOf(state.track)) }
-                        }.make().apply { tag = state.track.id }
+                        downloadStatusRow(latest)
                     })
                 }
                 if (active && failed.isNotEmpty()) add(shortcut(Symbol.REPEAT, "Повторить ошибки") {
                     action { store.files.enqueue(failed.map { it.track }) }
+                })
+                if (failed.isNotEmpty()) add(shortcut(Symbol.CLOSE, "Очистить ошибки") {
+                    store.files.clearFailed()
                 })
                 if (active) add(shortcut(Symbol.CLOSE, "Отменить загрузки") { store.files.cancelDownloads() })
             }
@@ -3131,12 +3136,76 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }, keepScroll = true)
     }
 
-    private fun downloadLabel(state: DownloadStatus) =
-        state.error ?: state.percent?.let { "Скачивается · $it%" } ?: "В очереди"
+    private fun downloadLabel(state: DownloadStatus): String {
+        val status = when {
+            state.error != null -> if (state.exhausted) "${state.error} · повторите вручную" else state.error
+            state.percent != null -> "Скачивается · ${state.percent}%"
+            else -> "В очереди"
+        }
+        val artist = state.track.artistText
+        return if (artist.isNotBlank()) "$artist · $status" else status
+    }
+
+    private fun downloadStatusRow(state: DownloadStatus): View {
+        val track = state.track
+        fun showOptions(anchor: View) {
+            val actions = mutableListOf(
+                MenuAction("Скопировать название", Symbol.COPY) { copyTrackTitle(track) },
+            )
+            if (state.error != null) {
+                actions += MenuAction("Повторить загрузку", Symbol.REPEAT) {
+                    action { store.files.enqueue(listOf(track), automatic = false) }
+                }
+            }
+            if (store.externalFallbackEnabled && !store.offline && !store.versions.isSyntheticTrackId(track.id)) {
+                actions += MenuAction("Варианты из других сервисов", Symbol.LINK) { showExternalVariants(track) }
+            }
+            if (state.error != null) {
+                actions += MenuAction("Убрать из списка", Symbol.CLOSE, destructive = true) {
+                    store.files.dismissFailed(track.id)
+                }
+            }
+            actionMenu(anchor, actions)
+        }
+        return ui.row().apply {
+            tag = track.id
+            background = ui.touch()
+            minimumHeight = ui.dp(60)
+            setPadding(ui.dp(16), ui.dp(5), ui.dp(8), ui.dp(5))
+            if (track.cover != null) {
+                addView(ui.art(track.cover, 100, corner = 8, trackId = track.id), LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+            } else {
+                val glyph = IconView(this@MainActivity, if (state.error == null) Symbol.DOWNLOAD else Symbol.REPEAT, ui.palette.text)
+                glyph.background = ui.shape(ui.palette.lifted)
+                glyph.iconSize = 22
+                addView(glyph, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+            }
+            addView(ui.column().apply {
+                setPadding(ui.dp(12), 0, ui.dp(4), 0)
+                addView(ui.line(track.title, 15, bold = true))
+                addView(ui.space(4))
+                addView(ui.line(downloadLabel(state), 12, ui.palette.muted).apply { tag = DOWNLOAD_PROGRESS })
+            }, ui.weight())
+            lateinit var more: IconView
+            more = ui.icon(Symbol.MORE, "Действия с «${track.title}»", ui.palette.muted) {
+                showOptions(more)
+            }.apply { iconSize = 18 }
+            addView(more, LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)))
+            setOnClickListener {
+                if (state.error != null) action { store.files.enqueue(listOf(track), automatic = false) }
+            }
+            setOnLongClickListener {
+                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                showOptions(more)
+                true
+            }
+            isFocusable = true
+        }
+    }
 
     private fun updateDownloadRows() {
         val states = store.files.status.value
-        if (downloadRows != states.values.map { it.track.id to it.error }) {
+        if (downloadRows != states.values.map { Triple(it.track.id, it.error, it.exhausted) }) {
             downloads()
             return
         }
@@ -5122,7 +5191,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         sheet.window?.setLayout(-1, sheetHeight)
     }
 
-    private fun pickPlaylist(tracks: List<Track>, done: () -> Unit = {}) {
+    internal fun pickPlaylist(tracks: List<Track>, done: () -> Unit = {}) {
         action {
             val uid = store.requireUser().uid
             val cards = store.online { playlists(uid) }
@@ -5363,14 +5432,39 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     reopenSettings = true
                     recreate()
                 }
+                line("Иконка приложения", AppIconManager.current(this@MainActivity).displayTitle, chevron = true) {
+                    push(Screen.APP_ICON)
+                }
             })
             add(settingsGroupView("Воспроизведение",
-                "«Авто» использует точки перехода Яндекса и сведение в волнах-сетах. Для треков без разметки переход занимает 4 секунды.") {
+                "«Авто» использует точки перехода Яндекса и сведение в волнах-сетах. Для треков без разметки переход занимает 4 секунды. Режим «Умно» скрывает дизлайк на экране блокировки в избранном и своих плейлистах.") {
                 val stored = prefs.getInt("crossfade", -1)
                 settingsPicker("Плавный переход", stored.takeIf { value -> transitionOptions.any { it.first == value } } ?: -1,
                     transitionOptions) { prefs.edit().putInt("crossfade", it).apply(); settings(loadAi = false, force = true) }
                 toggle("Выравнивать громкость", prefs.getBoolean("normalize", true)) {
                     prefs.edit().putBoolean("normalize", it).apply()
+                }
+                val bottomCount = PlayerBottomBarConfig.load(prefs).size
+                line("Кнопки в плеере", plural(bottomCount, "кнопка", "кнопки", "кнопок"), chevron = true) {
+                    push(Screen.PLAYER_ACTIONS)
+                }
+                val lockMode = prefs.getString(LockscreenReactionPolicy.PREF_KEY, LockscreenReactionPolicy.MODE_SMART)
+                    ?.takeIf { key -> LockscreenReactionPolicy.options.any { it.first == key } }
+                    ?: LockscreenReactionPolicy.MODE_SMART
+                val lockIndex = LockscreenReactionPolicy.options.indexOfFirst { it.first == lockMode }
+                line("Экран блокировки", LockscreenReactionPolicy.shortLabel(lockMode), chevron = true) {
+                    choose("Кнопки на экране блокировки", LockscreenReactionPolicy.options.map { it.second }, lockIndex) { idx ->
+                        prefs.edit().putString(LockscreenReactionPolicy.PREF_KEY, LockscreenReactionPolicy.options[idx].first).apply()
+                        settings(loadAi = false, force = true)
+                    }
+                }
+                toggle(
+                    "Видеофон в плеере",
+                    prefs.getBoolean("playerVideoBackground", true),
+                    "Показывать видео-оформление трека в полноэкранном плеере, если оно есть",
+                ) {
+                    prefs.edit().putBoolean("playerVideoBackground", it).apply()
+                    playerPanel?.updateVideoSetting()
                 }
             })
             add(settingsGroupView {
@@ -5497,6 +5591,166 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
+    private fun appIconSettings() {
+        val body = settingsBody ?: return
+        val savedScrollY = settingsScroll?.scrollY ?: 0
+        body.removeAllViews()
+        val selected = AppIconManager.current(this)
+        val groups = AppIconGroup.entries
+
+        groups.forEachIndexed { idx, group ->
+            val footer = if (idx == groups.lastIndex) {
+                "Чтобы лаунчер не сбрасывал значок, новая иконка применится сразу после выхода из Tune."
+            } else ""
+            body.addView(settingsGroupView(group.title, footer) {
+                BuiltinAppIcon.entries.filter { it.group == group }.forEach { icon ->
+                    add(lineView().apply {
+                        background = ui.touch()
+                        val preview = ImageView(this@MainActivity).apply {
+                            setImageResource(icon.previewRes)
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            background = ui.shape(ui.palette.lifted, 12)
+                            clipToOutline = true
+                        }
+                        addView(preview, LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)).apply { marginEnd = ui.dp(14) })
+                        addView(ui.column().apply {
+                            addView(ui.line(icon.title, 16, ui.palette.text, bold = true))
+                            addView(ui.space(2))
+                            addView(ui.line(icon.subtitle, 13, ui.palette.muted))
+                        }, ui.weight())
+                        if (icon == selected) {
+                            addView(IconView(this@MainActivity, Symbol.CHECK, ui.palette.accentText).apply {
+                                iconSize = 18
+                            }, LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)))
+                        }
+                        setOnClickListener {
+                            if (icon != selected) {
+                                AppIconManager.select(this@MainActivity, icon)
+                                toast("Иконка «${icon.displayTitle}» применится при выходе из Tune")
+                                appIconSettings()
+                            }
+                        }
+                        isFocusable = true
+                    })
+                }
+            }, ui.full())
+        }
+        if (savedScrollY > 0) settingsScroll?.post { settingsScroll?.scrollTo(0, savedScrollY) }
+    }
+
+    private fun playerActionsSettings() {
+        val body = settingsBody ?: return
+        val savedScrollY = settingsScroll?.scrollY ?: 0
+        val prefs = store.preferences
+        val destructive = if (ui.palette.light) 0xffba2828.toInt() else 0xffff6861.toInt()
+        body.removeAllViews()
+
+        val active = PlayerBottomBarConfig.load(prefs)
+        val remaining = buildList {
+            if (PlayerBottomAction.PLAYLIST !in active) add(PlayerBottomAction.PLAYLIST)
+            PlayerBottomAction.entries.filter { it !in active && it != PlayerBottomAction.PLAYLIST }.forEach(::add)
+        }
+
+        fun commit(next: List<PlayerBottomAction>) {
+            PlayerBottomBarConfig.save(prefs, next)
+            playerPanel?.refreshBottomBar()
+            playerActionsSettings()
+        }
+
+        val previewCard = ui.column().apply {
+            setPadding(ui.dp(16), ui.dp(16), ui.dp(16), ui.dp(4))
+            val surface = FrameLayout(this@MainActivity).apply {
+                background = ui.shape(0xff141416.toInt(), 16)
+                setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
+                val row = ui.row()
+                if (active.size <= 6) {
+                    active.forEach { action ->
+                        row.addView(IconView(this@MainActivity, action.symbol, 0xe6ffffff.toInt()).apply {
+                            iconSize = 20
+                            contentDescription = action.label
+                        }, LinearLayout.LayoutParams(0, ui.dp(40), 1f))
+                    }
+                    addView(row, FrameLayout.LayoutParams(-1, ui.dp(40)))
+                } else {
+                    val scroll = HorizontalScrollView(this@MainActivity).apply {
+                        isHorizontalScrollBarEnabled = false
+                        isHorizontalFadingEdgeEnabled = true
+                        setFadingEdgeLength(ui.dp(24))
+                    }
+                    active.forEachIndexed { idx, action ->
+                        row.addView(IconView(this@MainActivity, action.symbol, 0xe6ffffff.toInt()).apply {
+                            iconSize = 20
+                            contentDescription = action.label
+                        }, LinearLayout.LayoutParams(ui.dp(44), ui.dp(40)).apply {
+                            if (idx < active.lastIndex) marginEnd = ui.dp(4)
+                        })
+                    }
+                    scroll.addView(row, FrameLayout.LayoutParams(-2, ui.dp(40)))
+                    addView(scroll, FrameLayout.LayoutParams(-1, ui.dp(40)))
+                }
+            }
+            addView(surface, ui.full())
+        }
+        body.addView(previewCard, ui.full())
+
+        body.addView(settingsGroupView("На панели",
+            "Настройте кнопки нижней панели полноэкранного плеера и их порядок. При более 6 кнопок панель прокручивается.") {
+            active.forEachIndexed { idx, action ->
+                add(lineView().apply {
+                    addView(IconView(this@MainActivity, action.symbol, ui.palette.text).apply { iconSize = 21 },
+                        LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)).apply { marginEnd = ui.dp(12) })
+                    addView(ui.text(action.label, 16, ui.palette.text), ui.weight())
+                    val up = ui.icon(Symbol.ARROW_UP, "Выше", if (idx > 0) ui.palette.muted else 0x33888888) {
+                        if (idx > 0) {
+                            val next = active.toMutableList()
+                            next.add(idx - 1, next.removeAt(idx))
+                            commit(next)
+                        }
+                    }.apply { iconSize = 15; isEnabled = idx > 0 }
+                    val down = ui.icon(Symbol.ARROW_DOWN, "Ниже", if (idx < active.lastIndex) ui.palette.muted else 0x33888888) {
+                        if (idx < active.lastIndex) {
+                            val next = active.toMutableList()
+                            next.add(idx + 1, next.removeAt(idx))
+                            commit(next)
+                        }
+                    }.apply { iconSize = 15; isEnabled = idx < active.lastIndex }
+                    val remove = ui.icon(Symbol.MINUS_CIRCLE, "Убрать", if (active.size > 1) destructive else 0x33888888) {
+                        if (active.size > 1) commit(active - action)
+                    }.apply { iconSize = 17; isEnabled = active.size > 1 }
+                    addView(up, LinearLayout.LayoutParams(ui.dp(34), ui.dp(36)))
+                    addView(down, LinearLayout.LayoutParams(ui.dp(34), ui.dp(36)))
+                    addView(remove, LinearLayout.LayoutParams(ui.dp(34), ui.dp(36)))
+                })
+            }
+        }, ui.full())
+
+        if (remaining.isNotEmpty()) {
+            body.addView(settingsGroupView("Можно добавить") {
+                remaining.forEach { action ->
+                    add(lineView().apply {
+                        background = ui.touch()
+                        addView(IconView(this@MainActivity, action.symbol, ui.palette.muted).apply { iconSize = 21 },
+                            LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)).apply { marginEnd = ui.dp(12) })
+                        addView(ui.text(action.label, 16, ui.palette.text), ui.weight())
+                        addView(IconView(this@MainActivity, Symbol.ADD, ui.palette.accentText).apply { iconSize = 18 },
+                            LinearLayout.LayoutParams(ui.dp(30), ui.dp(30)))
+                        setOnClickListener { commit(active + action) }
+                        isFocusable = true
+                    })
+                }
+            }, ui.full())
+        }
+
+        if (active != PlayerBottomBarConfig.defaults) {
+            body.addView(settingsGroupView {
+                line("Сбросить по умолчанию", color = ui.palette.accentText) {
+                    commit(PlayerBottomBarConfig.defaults)
+                }
+            }, ui.full())
+        }
+        if (savedScrollY > 0) settingsScroll?.post { settingsScroll?.scrollTo(0, savedScrollY) }
+    }
+
     private fun showUpdate(update: AppUpdate) {
         val instructions = "После загрузки откройте APK, чтобы обновить Tune."
         tuneConfirm("Доступна версия ${update.version}", "Скачать APK",
@@ -5508,8 +5762,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun changes() {
         rows(listOf(
             heading("Tune ${BuildConfig.VERSION_NAME}"),
-            note("Добавлены интеграция ВКонтакте (вход в настройках), просмотр и выбор всех найденных вариантов трека с постоянным сохранением (работает для любых треков, в том числе скачанных и в офлайн-режиме) и кэшированием списка, а также параллельный поиск по нескольким площадкам. Исправлены кроссфейд, история прослушиваний, галочки и автоскачивание плейлистов. Для SoundCloud и YouTube Music может понадобиться VPN или прокси."),
+            note("Добавлены выбор иконки приложения («Tune», «Tune Альтернатива» и «Без цензуры»), настройка кнопок нижней панели плеера с прокруткой и кнопкой добавления в плейлист, видеофон треков в полноэкранном плеере и защита от случайного дизлайка на экране блокировки. Исправлены длительность и перемотка треков с внешних источников, показ встроенных обложек и бесконечные повторы ошибок загрузки (с копированием названия)."),
             heading("В прошлых версиях"),
+            note("Добавлены интеграция ВКонтакте (вход в настройках), просмотр и выбор всех найденных вариантов трека с постоянным сохранением (работает для любых треков, в том числе скачанных и в офлайн-режиме) и кэшированием списка, а также параллельный поиск по нескольким площадкам. Исправлены кроссфейд, история прослушиваний, галочки и автоскачивание плейлистов. Для SoundCloud и YouTube Music может понадобиться VPN или прокси."),
             note("Добавлен плейлист «Чарт» на вкладку «Тренды», копирование «Исполнитель — Название» (в меню трека и долгим нажатием в плеере), офлайн-поиск и показ скачанных треков на странице исполнителя без интернета. Исправлены вылет полноэкранного плеера в офлайн-режиме и полоса буферизации скачанных треков. Появилось воспроизведение, кэширование и скачивание недоступных треков через другие сервисы (экспериментально: работает без VPN, но срабатывает не для всех треков и иногда может подобрать другую версию; отключается в настройках)."),
             note("Новый режим вибрации «Весь трек»: тактильный отклик передаёт весь трек целиком — вокал, инструменты, бас и ударные с плавным изменением тембра и динамики. Обновлены режимы «Ритм и бас» и «Только ритм» для более живой и чистой вибрации без ложных срабатываний."),
             note("Улучшен плавный переход между треками (учёт резких концовок и вступлений, обрезка тишины и фазовая синхронизация стыка), обновлён детектор ритма для вибрации на 23-полосный SuperFlux, исправлены границы несинхронизированного текста и надёжность загрузки обложек."),
@@ -6220,6 +6475,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             it.view.translationY = root.height.toFloat()
             it.view.animate().translationY(0f).setDuration(250).start()
             it.update()
+            it.onOpened()
         }
         reattachToast()
         updateSystemBars()
@@ -6227,6 +6483,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     internal fun closePlayer(animate: Boolean = false) {
         val panel = playerPanel ?: return
+        panel.onClosed()
         panel.dismiss()
         playerPanel = null
         content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -6235,10 +6492,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
             closingPlayer = panel.view
             panel.view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             panel.view.animate().translationY(root.height.toFloat()).setDuration(220).withEndAction {
+                panel.release()
                 root.removeView(panel.view)
                 if (closingPlayer === panel.view) closingPlayer = null
             }.start()
-        } else root.removeView(panel.view)
+        } else {
+            panel.release()
+            root.removeView(panel.view)
+        }
         if (route.screen == Screen.HOME) waveHead?.resumeGlow()
         reattachToast()
         updateSystemBars()
@@ -6274,12 +6535,17 @@ class MainActivity : ComponentActivity(), Player.Listener {
     override fun onStop() {
         playbackMotion.stop()
         videoPanel?.pause()
+        playerPanel?.onActivityPause()
+        if (!isChangingConfigurations) {
+            AppIconManager.applyPendingIfNeeded(this)
+        }
         super.onStop()
     }
 
     override fun onStart() {
         super.onStart()
         playbackMotion.start()
+        playerPanel?.onActivityResume()
         checkForUpdates()
         if (!store.offline) lifecycleScope.launch { store.refreshCatalogOnResume() }
     }
@@ -6287,6 +6553,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     override fun onResume() {
         super.onResume()
         waveHead?.refreshVolume()
+        playerPanel?.onActivityResume()
         store.files.resumeForegroundQueue()
     }
 
@@ -6369,7 +6636,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun updateProgress() {
         if (!::miniProgress.isInitialized) return
         val player = controller ?: return
-        val duration = player.duration
+        val track = currentTrack()
+        val duration = player.duration.takeIf { it > 0 && it != androidx.media3.common.C.TIME_UNSET }
+            ?: track?.let { store.files.resolvedDurationMs(it.id)?.takeIf { ms -> ms > 0L } ?: it.duration.takeIf { ms -> ms > 0L } }
+            ?: 0L
         miniProgress.progress = if (duration > 0) (1000 * player.currentPosition / duration).toInt().coerceIn(0, 1000) else 0
         playerPanel?.progress()
     }
@@ -6381,7 +6651,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         toastHost = null
         toastPill = null
         videoPanel?.release()
-        playerPanel?.dismiss()
+        playerPanel?.release()
         controller?.removeListener(this)
         controllerFuture?.let(MediaController::releaseFuture)
         super.onDestroy()
@@ -6538,7 +6808,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         fun bind(row: Row.Music) {
             val track = row.track
             boundId = track.id
-            art.bind(track.cover, 200)
+            art.bind(track.cover, 200, track.id)
             title.bind(track)
             val playing = currentTrack()?.id == track.id
             val checked = selecting && track.id in selectedTracks
