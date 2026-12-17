@@ -3,6 +3,7 @@ package music.tune.android
 import android.content.Context
 import android.graphics.Matrix
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.view.TextureView
 import android.view.View
 import android.widget.FrameLayout
@@ -14,8 +15,10 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,20 +26,44 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+internal object VideoTimelineSync {
+    fun targetPositionMs(audioPositionMs: Long, videoDurationMs: Long): Long {
+        if (videoDurationMs <= 0L) return 0L
+        return audioPositionMs.coerceAtLeast(0L) % videoDurationMs
+    }
+
+    fun circularDriftMs(actualMs: Long, targetMs: Long, videoDurationMs: Long): Long {
+        if (videoDurationMs <= 0L) return 0L
+        val a = ((actualMs % videoDurationMs) + videoDurationMs) % videoDurationMs
+        val t = ((targetMs % videoDurationMs) + videoDurationMs) % videoDurationMs
+        val raw = abs(a - t)
+        return minOf(raw, videoDurationMs - raw)
+    }
+}
 
 @OptIn(UnstableApi::class)
 internal class PlayerVideoBackdrop(
     private val context: Context,
+    private val audioPositionProvider: () -> Long,
     private val onVisibilityChanged: (Boolean) -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var player: ExoPlayer? = null
     private var loadJob: Job? = null
+    private var syncFallbackJob: Job? = null
+    private var hideJob: Job? = null
     private var currentUrl: String? = null
     private var videoWidth = 0
     private var videoHeight = 0
     private var frameReady = false
     private var lastVisibleReported = false
+    private var currentSpeed = 1f
+    private var initialSyncDone = false
+    private var awaitingSyncSeek = false
+    private var lastSeekElapsedMs = 0L
+    private var lastShouldPlay = false
 
     private val texture = TextureView(context).apply {
         addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyCenterCrop() }
@@ -55,7 +82,6 @@ internal class PlayerVideoBackdrop(
     }
 
     val view: FrameLayout = FrameLayout(context).apply {
-        alpha = 0f
         visibility = View.GONE
         addView(texture, FrameLayout.LayoutParams(-1, -1))
         addView(scrim, FrameLayout.LayoutParams(-1, -1))
@@ -68,53 +94,112 @@ internal class PlayerVideoBackdrop(
         panelVisible: Boolean,
         lyricsOpen: Boolean,
         offline: Boolean,
+        playbackSpeed: Float = 1f,
     ) {
+        val speed = playbackSpeed.coerceIn(0.5f, 2f)
+        if (abs(currentSpeed - speed) > 0.01f) {
+            currentSpeed = speed
+            player?.setPlaybackSpeed(speed)
+        }
         scrim.background = if (lyricsOpen) lyricsScrim else normalScrim
+        val shouldPlay = audioPlaying
+
         if (!enabled || offline || !panelVisible || videoUrl.isNullOrBlank()) {
             loadJob?.cancel()
             loadJob = null
-            if (currentUrl != null || frameReady) {
+            syncFallbackJob?.cancel()
+            syncFallbackJob = null
+            if (currentUrl != null || frameReady || awaitingSyncSeek) {
                 currentUrl = null
-                hideVideo()
+                initialSyncDone = false
+                awaitingSyncSeek = false
+                frameReady = false
+                lastShouldPlay = false
+                reportVisible(false)
                 player?.pause()
                 player?.clearMediaItems()
+                scheduleHideView()
+            } else {
+                lastShouldPlay = false
             }
             return
         }
 
+        hideJob?.cancel()
+        hideJob = null
+        // Keep TextureView VISIBLE before ExoPlayer starts so SurfaceTexture is always allocated.
+        if (view.visibility != View.VISIBLE) {
+            view.visibility = View.VISIBLE
+        }
+
         if (currentUrl == videoUrl && player != null) {
-            player?.playWhenReady = audioPlaying && !lyricsOpen
-            if (frameReady) showVideo()
+            player?.playWhenReady = shouldPlay
+            if (shouldPlay && !lastShouldPlay) {
+                syncToAudio(audioPositionProvider(), speed, force = true)
+            }
+            lastShouldPlay = shouldPlay
+            if (frameReady && !awaitingSyncSeek) {
+                reportVisible(true)
+            }
             return
         }
 
-        currentUrl = videoUrl
-        hideVideo()
+        syncFallbackJob?.cancel()
+        syncFallbackJob = null
         loadJob?.cancel()
+        currentUrl = videoUrl
+        initialSyncDone = false
+        awaitingSyncSeek = false
+        frameReady = false
+        lastShouldPlay = shouldPlay
+        reportVisible(false)
+
         loadJob = scope.launch {
             // Let the audio stream claim network and decoder priority first.
             delay(450)
             if (currentUrl != videoUrl) return@launch
             val exo = ensurePlayer()
             frameReady = false
+            exo.setPlaybackSpeed(currentSpeed)
             exo.setMediaItem(MediaItem.fromUri(videoUrl))
             exo.prepare()
-            exo.playWhenReady = audioPlaying && !lyricsOpen
+            exo.playWhenReady = lastShouldPlay
         }
     }
 
-    fun setPlaying(playing: Boolean) {
-        player?.playWhenReady = playing
+    fun syncToAudio(audioPositionMs: Long, playbackSpeed: Float, force: Boolean = false) {
+        val speed = playbackSpeed.coerceIn(0.5f, 2f)
+        if (abs(currentSpeed - speed) > 0.01f) {
+            currentSpeed = speed
+            player?.setPlaybackSpeed(speed)
+        }
+        if (currentUrl == null || !initialSyncDone || awaitingSyncSeek) return
+        val exo = player ?: return
+        val dur = exo.duration.takeIf { it > 250L && it != C.TIME_UNSET } ?: return
+        val target = VideoTimelineSync.targetPositionMs(audioPositionMs, dur)
+        val drift = VideoTimelineSync.circularDriftMs(exo.currentPosition, target, dur)
+        val now = SystemClock.elapsedRealtime()
+        val threshold = if (force) 150L else 650L
+        val cooldown = if (force) 120L else 800L
+        if (drift > threshold && now - lastSeekElapsedMs >= cooldown) {
+            lastSeekElapsedMs = now
+            exo.seekTo(target)
+        }
     }
 
     fun release() {
         loadJob?.cancel()
         loadJob = null
+        syncFallbackJob?.cancel()
+        syncFallbackJob = null
+        hideJob?.cancel()
+        hideJob = null
         currentUrl = null
+        initialSyncDone = false
+        awaitingSyncSeek = false
         frameReady = false
+        lastShouldPlay = false
         reportVisible(false)
-        view.animate().cancel()
-        view.alpha = 0f
         view.visibility = View.GONE
         player?.setVideoTextureView(null)
         player?.release()
@@ -122,12 +207,27 @@ internal class PlayerVideoBackdrop(
         scope.cancel()
     }
 
+    private fun scheduleHideView() {
+        hideJob?.cancel()
+        hideJob = scope.launch {
+            delay(220)
+            if (currentUrl == null) {
+                view.visibility = View.GONE
+            }
+        }
+    }
+
     private fun ensurePlayer(): ExoPlayer {
         player?.let { return it }
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(12_000)
+            .setReadTimeoutMs(15_000)
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(2500, 8000, 900, 1500)
             .build()
         return ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
             .setLoadControl(loadControl)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -148,40 +248,58 @@ internal class PlayerVideoBackdrop(
                         applyCenterCrop()
                     }
 
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (playbackState != Player.STATE_READY || currentUrl == null) return
+                        if (!initialSyncDone) {
+                            initialSyncDone = true
+                            val dur = instance.duration
+                            val target = if (dur > 250L && dur != C.TIME_UNSET) {
+                                VideoTimelineSync.targetPositionMs(audioPositionProvider(), dur)
+                            } else {
+                                0L
+                            }
+                            if (target > 150L) {
+                                awaitingSyncSeek = true
+                                lastSeekElapsedMs = SystemClock.elapsedRealtime()
+                                instance.seekTo(target)
+                                syncFallbackJob?.cancel()
+                                syncFallbackJob = scope.launch {
+                                    delay(650)
+                                    if (awaitingSyncSeek && currentUrl != null) {
+                                        awaitingSyncSeek = false
+                                        if (frameReady) reportVisible(true)
+                                    }
+                                }
+                            } else if (frameReady) {
+                                reportVisible(true)
+                            }
+                        } else if (awaitingSyncSeek) {
+                            awaitingSyncSeek = false
+                            syncFallbackJob?.cancel()
+                            syncFallbackJob = null
+                            if (frameReady) reportVisible(true)
+                        }
+                    }
+
                     override fun onRenderedFirstFrame() {
                         if (currentUrl == null) return
+                        applyCenterCrop()
                         frameReady = true
-                        showVideo()
+                        if (!awaitingSyncSeek) {
+                            reportVisible(true)
+                        }
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
                         frameReady = false
-                        hideVideo()
+                        awaitingSyncSeek = false
+                        syncFallbackJob?.cancel()
+                        syncFallbackJob = null
+                        reportVisible(false)
                     }
                 })
                 player = instance
             }
-    }
-
-    private fun showVideo() {
-        reportVisible(true)
-        view.animate().cancel()
-        if (view.visibility != View.VISIBLE) {
-            view.alpha = 0f
-            view.visibility = View.VISIBLE
-        }
-        view.animate().alpha(1f).setDuration(300).start()
-    }
-
-    private fun hideVideo() {
-        frameReady = false
-        reportVisible(false)
-        view.animate().cancel()
-        if (view.visibility == View.VISIBLE) {
-            view.animate().alpha(0f).setDuration(200).withEndAction {
-                if (!frameReady) view.visibility = View.GONE
-            }.start()
-        }
     }
 
     private fun reportVisible(visible: Boolean) {
