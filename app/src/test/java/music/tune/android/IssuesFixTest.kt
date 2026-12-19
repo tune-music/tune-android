@@ -79,19 +79,19 @@ class IssuesFixTest {
             duration = 385_000L,
         )
 
-        val exact = ExternalAudioCandidate("v1", "Спокойная ночь", "Кино", 384_000L, ExternalAudioSource.YOUTUBE_MUSIC)
+        val exact = ExternalAudioCandidate("v1", "Спокойная ночь", "Кино", 384_000L, ExternalAudioSource.LMUSIC)
         assertTrue(scoreExternalCandidate(track, exact) >= 80)
 
         val artistInTitle = ExternalAudioCandidate("v2", "Кино — Спокойная ночь", "Various Topic", 388_000L, ExternalAudioSource.SOUNDCLOUD)
         assertTrue(scoreExternalCandidate(track, artistInTitle) >= 60)
 
-        val wrongDuration = ExternalAudioCandidate("v3", "Спокойная ночь", "Кино", 120_000L, ExternalAudioSource.YOUTUBE_MUSIC)
+        val wrongDuration = ExternalAudioCandidate("v3", "Спокойная ночь", "Кино", 120_000L, ExternalAudioSource.LMUSIC)
         assertEquals(-1, scoreExternalCandidate(track, wrongDuration))
 
         val slowed = ExternalAudioCandidate("v4", "Спокойная ночь (slowed + reverb)", "Кино", 385_000L, ExternalAudioSource.SOUNDCLOUD)
         assertEquals(-1, scoreExternalCandidate(track, slowed))
 
-        val cover = ExternalAudioCandidate("v5", "Спокойная ночь (Acoustic Cover)", "Кино", 385_000L, ExternalAudioSource.YOUTUBE_MUSIC)
+        val cover = ExternalAudioCandidate("v5", "Спокойная ночь (Acoustic Cover)", "Кино", 385_000L, ExternalAudioSource.LMUSIC)
         assertEquals(-1, scoreExternalCandidate(track, cover))
     }
 
@@ -142,6 +142,30 @@ class IssuesFixTest {
         assertFalse(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = false, hasPluginAudio = false, externalFallbackEnabled = true, isSynthetic = true))
         assertTrue(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = true, hasPluginAudio = false, externalFallbackEnabled = false, isSynthetic = false))
         assertTrue(canDownloadTrack(unavailable, hasDownloaded = false, hasReplacement = false, hasPluginAudio = true, externalFallbackEnabled = false, isSynthetic = false))
+    }
+
+    @Test
+    fun soundCloudProxyUrlsAndRewrittenM3u8() {
+        val rawM3u8 = "https://playback.media-streaming.soundcloud.cloud/abc/playlist.m3u8?a=1&b=c+d"
+        val hls = scProxyHlsUrl(SC_PROXY_BASE, rawM3u8)
+        assertEquals(
+            "$SC_PROXY_BASE/sc/hls?url=https%3A%2F%2Fplayback.media-streaming.soundcloud.cloud%2Fabc%2Fplaylist.m3u8%3Fa%3D1%26b%3Dc%2Bd",
+            hls,
+        )
+        val rewritten = scProxyMediaUrl("https://proxy.example/", rawM3u8, rewrite = true)
+        assertEquals(
+            "https://proxy.example/sc/media?url=https%3A%2F%2Fplayback.media-streaming.soundcloud.cloud%2Fabc%2Fplaylist.m3u8%3Fa%3D1%26b%3Dc%2Bd&rewrite=1",
+            rewritten,
+        )
+        val direct = scProxyMediaUrl("https://proxy.example/", "https://cf-media.sndcdn.com/x.mp3?sig=1=2", rewrite = false)
+        assertEquals(
+            "https://proxy.example/sc/media?url=https%3A%2F%2Fcf-media.sndcdn.com%2Fx.mp3%3Fsig%3D1%3D2",
+            direct,
+        )
+        val initUrl = scProxyMediaUrl(SC_PROXY_BASE, "https://playback.media-streaming.soundcloud.cloud/abc/init.mp4?p=1", rewrite = false)
+        val segUrl = scProxyMediaUrl(SC_PROXY_BASE, "https://playback.media-streaming.soundcloud.cloud/abc/seg0.m4s?p=1", rewrite = false)
+        val m3u8 = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"$initUrl\"\n#EXTINF:10.0,\n$segUrl\n"
+        assertEquals(listOf(initUrl, segUrl), parseHlsStreamUrls(m3u8, rewritten))
     }
 
     @Test

@@ -9,10 +9,8 @@ import okhttp3.Dns
 import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
@@ -47,7 +45,6 @@ internal enum class ExternalAudioSource(val shortName: String, val displayName: 
     MP3PM("MP3.pm", "MP3.pm"),
     JIOSAAVN("JioSaavn", "JioSaavn"),
     SOUNDCLOUD("SoundCloud", "SoundCloud"),
-    YOUTUBE_MUSIC("YT Music", "YouTube Music"),
     AUDIUS("Audius", "Audius"),
     INVIDIOUS("Invidious", "Invidious"),
 }
@@ -285,6 +282,17 @@ internal fun selectSoundCloudTranscodings(item: JSONObject): List<SoundCloudTran
         SoundCloudTranscoding(url = url, isHls = isHls, priority = priority)
     }.sortedBy { it.priority }
 }
+
+internal const val SC_PROXY_BASE = "https://tune-sc-proxy.netlify.app"
+
+internal fun scEncodeQueryParam(value: String): String =
+    URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+internal fun scProxyHlsUrl(base: String, streamUrl: String): String =
+    "${base.trimEnd('/')}/sc/hls?url=${scEncodeQueryParam(streamUrl)}"
+
+internal fun scProxyMediaUrl(base: String, mediaUrl: String, rewrite: Boolean): String =
+    "${base.trimEnd('/')}/sc/media?url=${scEncodeQueryParam(mediaUrl)}${if (rewrite) "&rewrite=1" else ""}"
 
 private val AUDIO_NON_ALNUM = Regex("[^\\p{L}\\p{N}]+")
 private val PARENS_SUFFIX = Regex("\\s*[(\\[]([^)\\]]*)[)\\]]")
@@ -893,7 +901,6 @@ internal class ExternalAudio(private val store: MusicStore) {
             exclude,
             listOf(
                 ExternalAudioSource.AUDIUS to { tryAudius(track, query) },
-                ExternalAudioSource.YOUTUBE_MUSIC to { tryYouTubeMusic(track, query) },
                 ExternalAudioSource.INVIDIOUS to { tryInvidiousAuto(track, query) },
             ),
         )
@@ -967,13 +974,6 @@ internal class ExternalAudio(private val store: MusicStore) {
                     scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it) }
                 }
             }
-            add {
-                searchYouTubeMusic(rawQuery, withSongsFilter = true)
-                    .ifEmpty { searchYouTubeMusic(rawQuery, withSongsFilter = false) }
-                    .mapNotNull { cand ->
-                        scoreLooseCandidate(track, cand).takeIf { it >= 0 }?.let { ExternalAudioOption(cand, it) }
-                    }
-            }
         }
 
         val scope = RaceCancelScope()
@@ -1044,11 +1044,8 @@ internal class ExternalAudio(private val store: MusicStore) {
             ExternalAudioSource.MP3PM,
             ExternalAudioSource.AUDIUS -> probeCandidateHit(cand)
             ExternalAudioSource.JIOSAAVN -> resolveJioSaavnHit(cand)
-            ExternalAudioSource.SOUNDCLOUD -> {
-                val clientId = soundCloudClientId(forceRefresh = false) ?: return null
-                resolveSoundCloudItem(cand, option.soundCloudTranscodings, option.soundCloudAuth, clientId)
-            }
-            ExternalAudioSource.YOUTUBE_MUSIC -> resolveYouTubePlayer(cand)
+            ExternalAudioSource.SOUNDCLOUD ->
+                resolveSoundCloudItem(cand, option.soundCloudTranscodings, option.soundCloudAuth)
             ExternalAudioSource.INVIDIOUS -> null
         }
     }
@@ -1478,23 +1475,31 @@ internal class ExternalAudio(private val store: MusicStore) {
     )
 
     private fun searchSoundCloudItems(query: String): List<SoundCloudEntry> {
-        var clientId = soundCloudClientId(forceRefresh = false) ?: return emptyList()
         val headers = mapOf("User-Agent" to WEB_UA)
-        var (status, search) = getJsonWithStatus(
-            "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=20",
+        var search = getJson(
+            "$SC_PROXY_BASE/sc/search?q=${scEncodeQueryParam(query)}&limit=20&compact=1",
             headers,
         )
-        if (status in setOf(401, 403)) {
-            clientId = soundCloudClientId(forceRefresh = true) ?: return emptyList()
-            val retry = getJsonWithStatus(
+        if ((search as? JSONObject)?.optJSONArray("collection") == null) {
+            var clientId = soundCloudClientId(forceRefresh = false) ?: return emptyList()
+            val (status, direct) = getJsonWithStatus(
                 "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=20",
                 headers,
             )
-            search = retry.second
+            search = if (status in setOf(401, 403)) {
+                clientId = soundCloudClientId(forceRefresh = true) ?: return emptyList()
+                getJsonWithStatus(
+                    "https://api-v2.soundcloud.com/search/tracks?q=${encode(query)}&client_id=$clientId&limit=20",
+                    headers,
+                ).second
+            } else {
+                direct
+            }
         }
         val collection = (search as? JSONObject)?.arr("collection")?.objects().orEmpty()
         return collection.mapNotNull { item ->
-            if (item.text("policy") == "SNIP") return@mapNotNull null
+            val policy = item.text("policy").orEmpty()
+            if (policy == "SNIP" || policy == "BLOCK") return@mapNotNull null
             val id = item.text("id") ?: return@mapNotNull null
             val title = item.text("title") ?: return@mapNotNull null
             val artist = item.obj("user").text("username").orEmpty()
@@ -1510,9 +1515,54 @@ internal class ExternalAudio(private val store: MusicStore) {
         candidate: ExternalAudioCandidate,
         transcodings: List<SoundCloudTranscoding>,
         trackAuth: String?,
-        clientId: String,
     ): ExternalAudioHit? {
         val headers = mapOf("User-Agent" to WEB_UA)
+        val authQuery = trackAuth?.takeIf(String::isNotBlank)?.let { "&auth=${scEncodeQueryParam(it)}" }.orEmpty()
+        for (transcoding in transcodings) {
+            val resolveUrl = "$SC_PROXY_BASE/sc/resolve?url=${scEncodeQueryParam(transcoding.url)}$authQuery"
+            val resolved = getJson(resolveUrl, headers) as? JSONObject ?: continue
+            val streamUrl = resolved.text("url")?.takeIf { it.startsWith("https://") } ?: continue
+            if (transcoding.isHls && transcoding.priority <= 3) {
+                return ExternalAudioHit(
+                    source = ExternalAudioSource.SOUNDCLOUD,
+                    url = scProxyHlsUrl(SC_PROXY_BASE, streamUrl),
+                    headers = headers,
+                    title = candidate.title,
+                    artist = candidate.artist,
+                    durationMs = candidate.durationMs,
+                    isHls = false,
+                    supportsRange = false,
+                )
+            } else if (transcoding.isHls) {
+                val proxiedM3u8 = scProxyMediaUrl(SC_PROXY_BASE, streamUrl, rewrite = true)
+                val m3u8 = getText(proxiedM3u8, headers, maxChars = 1024 * 1024) ?: continue
+                val probeUrl = parseHlsStreamUrls(m3u8, proxiedM3u8).firstOrNull() ?: continue
+                if (!probeStream(probeUrl, headers).ok) continue
+                return ExternalAudioHit(
+                    source = ExternalAudioSource.SOUNDCLOUD,
+                    url = proxiedM3u8,
+                    headers = headers,
+                    title = candidate.title,
+                    artist = candidate.artist,
+                    durationMs = candidate.durationMs,
+                    isHls = true,
+                    supportsRange = true,
+                )
+            } else {
+                return ExternalAudioHit(
+                    source = ExternalAudioSource.SOUNDCLOUD,
+                    url = scProxyMediaUrl(SC_PROXY_BASE, streamUrl, rewrite = false),
+                    headers = headers,
+                    title = candidate.title,
+                    artist = candidate.artist,
+                    durationMs = candidate.durationMs,
+                    isHls = false,
+                    supportsRange = true,
+                )
+            }
+        }
+
+        val clientId = soundCloudClientId(forceRefresh = false) ?: return null
         val authSuffix = trackAuth?.takeIf(String::isNotBlank)?.let { "&track_authorization=${encode(it)}" }.orEmpty()
         for (transcoding in transcodings) {
             val sep = if ('?' in transcoding.url) '&' else '?'
@@ -1567,7 +1617,6 @@ internal class ExternalAudio(private val store: MusicStore) {
     private fun trySoundCloudQuery(track: Track, query: String): ExternalAudioHit? {
         val entries = searchSoundCloudItems(query)
         if (entries.isEmpty()) return null
-        val clientId = soundCloudClientId(forceRefresh = false) ?: return null
         val scored = entries.mapNotNull { entry ->
             val durationMs = entry.candidate.durationMs
             if (track.duration > 60_000L && durationMs in 1L..39_999L) return@mapNotNull null
@@ -1576,99 +1625,7 @@ internal class ExternalAudio(private val store: MusicStore) {
         }.sortedByDescending { it.second }
 
         for ((entry, _) in scored.take(3)) {
-            resolveSoundCloudItem(entry.candidate, entry.transcodings, entry.trackAuth, clientId)?.let { return it }
-        }
-        return null
-    }
-
-    private fun tryYouTubeMusic(track: Track, query: String): ExternalAudioHit? {
-        val candidates = searchYouTubeMusic(query, withSongsFilter = true)
-            .ifEmpty { searchYouTubeMusic(query, withSongsFilter = false) }
-        for (candidate in rankCandidates(track, candidates).take(2)) {
-            val hit = resolveYouTubePlayer(candidate)
-            if (hit != null) return hit
-        }
-        return null
-    }
-
-    private fun searchYouTubeMusic(query: String, withSongsFilter: Boolean): List<ExternalAudioCandidate> {
-        val body = JSONObject()
-            .put("context", JSONObject().put("client", JSONObject()
-                .put("clientName", "WEB_REMIX")
-                .put("clientVersion", "1.20250312.01.00")
-                .put("hl", "ru")
-                .put("gl", "RU")))
-            .put("query", query)
-        if (withSongsFilter) body.put("params", "EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D")
-        val root = postJson(
-            "https://music.youtube.com/youtubei/v1/search?prettyPrint=false",
-            body,
-            mapOf("User-Agent" to WEB_UA, "Origin" to "https://music.youtube.com"),
-        ) ?: return emptyList()
-        val renderers = mutableListOf<JSONObject>()
-        collectRenderers(root, "musicResponsiveListItemRenderer", renderers)
-        return renderers.mapNotNull { item ->
-            val videoId = item.obj("playlistItemData").text("videoId")
-                ?: item.obj("overlay").obj("musicItemThumbnailOverlayRenderer").obj("content")
-                    .obj("musicPlayButtonRenderer").obj("playNavigationEndpoint").obj("watchEndpoint").text("videoId")
-                ?: return@mapNotNull null
-            val columns = item.arr("flexColumns").objects()
-            val title = runsText(columns.getOrNull(0)) ?: return@mapNotNull null
-            val subtitleRuns = columns.getOrNull(1)?.obj("musicResponsiveListItemFlexColumnRenderer")
-                ?.obj("text")?.arr("runs")?.objects().orEmpty()
-            val parts = subtitleRuns.mapNotNull { it.text("text")?.trim() }.filter { it.isNotBlank() && it != "•" }
-            val durationMs = parts.lastOrNull()?.let(::parseDurationTextMs) ?: 0L
-            val skipWords = setOf("трек", "песня", "сингл", "альбом", "song", "single", "album", "видео", "video")
-            val artist = parts.firstOrNull { parseDurationTextMs(it) == 0L && it.lowercase(Locale.ROOT) !in skipWords }.orEmpty()
-            ExternalAudioCandidate(videoId, title, artist, durationMs, ExternalAudioSource.YOUTUBE_MUSIC)
-        }
-    }
-
-    private fun resolveYouTubePlayer(candidate: ExternalAudioCandidate): ExternalAudioHit? {
-        val clients = listOf(
-            Pair(
-                JSONObject().put("clientName", "IOS").put("clientVersion", "20.10.4").put("deviceModel", "iPhone16,2").put("hl", "ru").put("gl", "RU"),
-                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
-            ),
-            Pair(
-                JSONObject().put("clientName", "ANDROID_VR").put("clientVersion", "1.60.19").put("androidSdkVersion", 32).put("hl", "ru").put("gl", "RU"),
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            ),
-        )
-        for ((clientObj, ua) in clients) {
-            val payload = JSONObject()
-                .put("context", JSONObject().put("client", clientObj))
-                .put("videoId", candidate.id)
-                .put("contentCheckOk", true)
-                .put("racyOk", true)
-            val response = postJson(
-                "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
-                payload,
-                mapOf("User-Agent" to ua),
-            ) ?: continue
-            val status = response.obj("playabilityStatus").text("status")
-            if (status != null && status != "OK") continue
-            val formats = response.obj("streamingData").arr("adaptiveFormats").objects()
-            val audio = formats.filter {
-                val mime = it.text("mimeType").orEmpty()
-                (mime.startsWith("audio/mp4") || mime.startsWith("audio/webm")) && !it.text("url").isNullOrBlank()
-            }.sortedWith(compareByDescending<JSONObject> {
-                it.text("mimeType")?.startsWith("audio/mp4") == true
-            }.thenByDescending { it.optInt("bitrate", 0) }).firstOrNull() ?: continue
-            val streamUrl = audio.text("url")?.takeIf { it.startsWith("https://") } ?: continue
-            val headers = mapOf("User-Agent" to ua)
-            val probe = probeStream(streamUrl, headers, requireFullGet = true)
-            if (probe.ok) {
-                return ExternalAudioHit(
-                    source = ExternalAudioSource.YOUTUBE_MUSIC,
-                    url = streamUrl,
-                    headers = headers,
-                    title = candidate.title,
-                    artist = candidate.artist,
-                    durationMs = candidate.durationMs,
-                    supportsRange = probe.supportsRange,
-                )
-            }
+            resolveSoundCloudItem(entry.candidate, entry.transcodings, entry.trackAuth)?.let { return it }
         }
         return null
     }
@@ -1763,27 +1720,6 @@ internal class ExternalAudio(private val store: MusicStore) {
             if (score < 0) null else candidate to score
         }.sortedByDescending { it.second }.map { it.first }
 
-    private fun runsText(column: JSONObject?): String? {
-        val runs = column?.obj("musicResponsiveListItemFlexColumnRenderer")?.obj("text")?.arr("runs")?.objects() ?: return null
-        return runs.mapNotNull { it.text("text") }.joinToString("").trim().takeIf(String::isNotEmpty)
-    }
-
-    private fun collectRenderers(node: Any?, key: String, out: MutableList<JSONObject>) {
-        when (node) {
-            is JSONObject -> {
-                node.optJSONObject(key)?.let(out::add)
-                val keys = node.keys()
-                while (keys.hasNext()) {
-                    val nextKey = keys.next()
-                    if (nextKey != key) collectRenderers(node.opt(nextKey), key, out)
-                }
-            }
-            is JSONArray -> {
-                for (i in 0 until node.length()) collectRenderers(node.opt(i), key, out)
-            }
-        }
-    }
-
     private fun executeCall(request: Request, httpClient: OkHttpClient = client): Response {
         val scope = activeRaceScope.get()
         if (scope?.cancelled?.get() == true) throw IOException("Cancelled")
@@ -1877,22 +1813,6 @@ internal class ExternalAudio(private val store: MusicStore) {
         return code to text?.let { optional { JSONTokener(it).nextValue() } }
     }
 
-    private fun postJson(url: String, body: JSONObject, headers: Map<String, String> = emptyMap()): JSONObject? {
-        if (!url.startsWith("https://")) return null
-        val reqBody = body.toString().toRequestBody(JSON_MEDIA_TYPE)
-        val builder = Request.Builder().url(url).post(reqBody)
-        headers.forEach { (k, v) -> builder.header(k, v) }
-        return try {
-            executeCall(builder.build()).use { response ->
-                if (!response.isSuccessful) return null
-                val text = response.body?.string() ?: return null
-                optional { JSONObject(text) }
-            }
-        } catch (_: IOException) {
-            null
-        }
-    }
-
     private fun encode(text: String): String = URLEncoder.encode(text, "UTF-8")
 
     companion object {
@@ -1904,7 +1824,6 @@ internal class ExternalAudio(private val store: MusicStore) {
         private const val VK_API_VERSION = "5.289"
         private const val WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
         private val VK_HEADERS = mapOf("User-Agent" to WEB_UA, "Origin" to "https://vk.ru", "Referer" to "https://vk.ru/")
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val vkClient = OkHttpClient.Builder()
             .dns(IPV4_FIRST_DNS)
             .connectTimeout(10, TimeUnit.SECONDS)
