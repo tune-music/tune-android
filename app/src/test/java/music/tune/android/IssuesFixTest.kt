@@ -483,4 +483,19 @@ class IssuesFixTest {
             resolved,
         )
     }
+
+    @Test
+    fun soundCloudMediaHostAndContentRangeParsing() {
+        assertTrue(isSoundCloudMediaHost("https://playback.media-streaming.soundcloud.cloud/abc/playlist.m3u8"))
+        assertTrue(isSoundCloudMediaHost("https://cf-media.sndcdn.com/track.mp3"))
+        assertTrue(isSoundCloudMediaHost("https://sndcdn.com/a"))
+        assertTrue(isSoundCloudMediaHost("https://soundcloud.cloud/a"))
+        assertFalse(isSoundCloudMediaHost("https://tune-sc-proxy.netlify.app/sc/search"))
+        assertFalse(isSoundCloudMediaHost("https://evil-sndcdn.com/a.mp3"))
+        assertFalse(isSoundCloudMediaHost("https://example.com/a.mp3"))
+
+        assertEquals(204800, parseContentRangeTotal("bytes 0-12287/204800"))
+        assertEquals(null, parseContentRangeTotal("bytes 0-10/*"))
+        assertEquals(null, parseContentRangeTotal(null))
+    }
 }
