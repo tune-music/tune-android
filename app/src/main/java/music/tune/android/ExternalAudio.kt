@@ -10,6 +10,7 @@ import okhttp3.FormBody
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONArray
@@ -644,6 +645,13 @@ internal class ExternalAudio(private val store: MusicStore) {
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
+    private val scProxyClient = client.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .build()
+    private val scProxyDownloadClient = downloadClient.newBuilder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .readTimeout(40, TimeUnit.SECONDS)
+        .build()
     private val scJsClient = client.newBuilder()
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
@@ -1108,7 +1116,8 @@ internal class ExternalAudio(private val store: MusicStore) {
         if (!url.startsWith("https://")) throw MusicError("Неверный адрес файла")
         val builder = Request.Builder().url(url).get()
         headers.forEach { (k, v) -> builder.header(k, v) }
-        val dlClient = downloadClient.newBuilder()
+        val baseDlClient = if (url.startsWith(SC_PROXY_BASE)) scProxyDownloadClient else downloadClient
+        val dlClient = baseDlClient.newBuilder()
             .readTimeout(40, TimeUnit.SECONDS)
             .apply { if (network != null) socketFactory(network.socketFactory) }
             .build()
@@ -1161,7 +1170,8 @@ internal class ExternalAudio(private val store: MusicStore) {
                 resolvePool.submit(Callable {
                     val builder = Request.Builder().url(seg.url).get()
                     headers.forEach { (k, v) -> builder.header(k, v) }
-                    val raw = downloadClient.newCall(builder.build()).execute().use { response ->
+                    val segClient = if (seg.url.startsWith(SC_PROXY_BASE)) scProxyDownloadClient else downloadClient
+                    val raw = segClient.newCall(builder.build()).execute().use { response ->
                         if (!response.isSuccessful) throw MusicError("Ошибка загрузки потока")
                         val body = response.body ?: throw MusicError("Пустой фрагмент потока")
                         body.bytes()
@@ -1201,7 +1211,8 @@ internal class ExternalAudio(private val store: MusicStore) {
         if (!requireFullGet) builder.header("Range", "bytes=0-1")
         headers.forEach { (k, v) -> builder.header(k, v) }
         return try {
-            executeCall(builder.build()).use { response ->
+            val probeClient = if (url.startsWith(SC_PROXY_BASE)) scProxyClient else client
+            executeCall(builder.build(), probeClient).use { response ->
                 val code = response.code
                 if (code != 200 && code != 206) return StreamProbeResult(false, false)
                 val ct = response.header("Content-Type")?.lowercase(Locale.ROOT)?.substringBefore(';')?.trim().orEmpty()
@@ -1742,7 +1753,8 @@ internal class ExternalAudio(private val store: MusicStore) {
         val builder = Request.Builder().url(url).get()
         headers.forEach { (k, v) -> builder.header(k, v) }
         return try {
-            executeCall(builder.build()).use { response ->
+            val byteClient = if (url.startsWith(SC_PROXY_BASE)) scProxyClient else client
+            executeCall(builder.build(), byteClient).use { response ->
                 if (!response.isSuccessful) return null
                 val bytes = response.body?.bytes() ?: return null
                 if (bytes.size > maxBytes) null else bytes
@@ -1793,7 +1805,8 @@ internal class ExternalAudio(private val store: MusicStore) {
         val builder = Request.Builder().url(url).get()
         headers.forEach { (k, v) -> builder.header(k, v) }
         return try {
-            executeCall(builder.build(), httpClient).use { response ->
+            val effectiveClient = if (httpClient === client && url.startsWith(SC_PROXY_BASE)) scProxyClient else httpClient
+            executeCall(builder.build(), effectiveClient).use { response ->
                 val finalUrl = response.request.url.toString()
                 val code = response.code
                 if (code !in 200..299) return Triple(code, null, finalUrl)
