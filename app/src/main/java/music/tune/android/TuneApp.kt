@@ -39,6 +39,7 @@ class TuneApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        ThemeStore.init(this)
         store = MusicStore(this)
     }
 }

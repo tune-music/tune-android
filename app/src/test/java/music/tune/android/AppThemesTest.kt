@@ -1,0 +1,88 @@
+package music.tune.android
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AppThemesTest {
+    @Test
+    fun homeAndPlayerPresetsAreMoreVividThanSecondaryPages() {
+        val home = PageThemeConfig.presetFor(ThemePage.HOME)
+        val player = PageThemeConfig.presetFor(ThemePage.PLAYER)
+        val search = PageThemeConfig.presetFor(ThemePage.SEARCH)
+        val library = PageThemeConfig.presetFor(ThemePage.LIBRARY)
+        val details = PageThemeConfig.presetFor(ThemePage.DETAILS)
+
+        assertTrue(home.intensity > search.intensity)
+        assertTrue(home.intensity > library.intensity)
+        assertTrue(home.intensity > details.intensity)
+        assertTrue(player.intensity > search.intensity)
+        assertTrue(home.dim < search.dim)
+        assertTrue(player.dim < details.dim)
+    }
+
+    @Test
+    fun perPageInheritanceAndOverrideWorkIndependently() {
+        val initial = AppThemeState(globalSkin = TuneSkin.AQUARIUM)
+        assertEquals(TuneSkin.AQUARIUM, initial.resolve(ThemePage.HOME).skin)
+        assertEquals(TuneSkin.AQUARIUM, initial.resolve(ThemePage.PLAYER).skin)
+
+        val customized = initial
+            .withPage(ThemePage.PLAYER) { it.copy(skinOverride = TuneSkin.NIGHT_OF_KNIGHTS) }
+            .withPage(ThemePage.SEARCH) { it.copy(skinOverride = TuneSkin.CLASSIC) }
+
+        assertEquals(TuneSkin.AQUARIUM, customized.resolve(ThemePage.HOME).skin)
+        assertEquals(TuneSkin.NIGHT_OF_KNIGHTS, customized.resolve(ThemePage.PLAYER).skin)
+        assertEquals(TuneSkin.CLASSIC, customized.resolve(ThemePage.SEARCH).skin)
+        assertFalse(customized.resolve(ThemePage.SEARCH).active)
+        assertTrue(customized.hasAppBackdrop())
+
+        val resetPlayer = customized.resetPage(ThemePage.PLAYER)
+        assertNull(resetPlayer.configFor(ThemePage.PLAYER).skinOverride)
+        assertEquals(TuneSkin.AQUARIUM, resetPlayer.resolve(ThemePage.PLAYER).skin)
+    }
+
+    @Test
+    fun jsonRoundTripPreservesStateAndClampsValues() {
+        val state = AppThemeState(globalSkin = TuneSkin.FRUTIGER_AERO)
+            .withPage(ThemePage.HOME) { it.copy(intensity = 0.84f, dim = 0.25f, blur = 0.12f, parallax = 0.92f) }
+            .withPage(ThemePage.PLAYER) {
+                it.copy(
+                    skinOverride = TuneSkin.NIGHT_OF_KNIGHTS,
+                    intensity = 1.8f,
+                    dim = 1.5f,
+                    blur = -0.3f,
+                    parallax = 2.0f,
+                    overrideVideoCover = true,
+                )
+            }
+
+        val decoded = AppThemeState.fromJson(state.toJson())
+        assertEquals(TuneSkin.FRUTIGER_AERO, decoded.globalSkin)
+        assertEquals(0.84f, decoded.configFor(ThemePage.HOME).intensity, 0.001f)
+        assertEquals(TuneSkin.NIGHT_OF_KNIGHTS, decoded.configFor(ThemePage.PLAYER).skinOverride)
+        assertEquals(1f, decoded.configFor(ThemePage.PLAYER).intensity, 0.001f)
+        assertEquals(0.95f, decoded.configFor(ThemePage.PLAYER).dim, 0.001f)
+        assertEquals(0f, decoded.configFor(ThemePage.PLAYER).blur, 0.001f)
+        assertEquals(1f, decoded.configFor(ThemePage.PLAYER).parallax, 0.001f)
+        assertTrue(decoded.configFor(ThemePage.PLAYER).overrideVideoCover)
+    }
+
+    @Test
+    fun malformedJsonFallsBackToInitialState() {
+        val parsed = AppThemeState.fromJson("{broken json")
+        assertEquals(TuneSkin.CLASSIC, parsed.globalSkin)
+        assertFalse(parsed.hasAppBackdrop())
+    }
+
+    @Test
+    fun coverStaysHiddenWhenClosingLyricsWithActiveVideoCover() {
+        assertEquals(0f, PlayerCoverVisibility.targetAlpha(showingLyrics = false, videoBackdropActive = true, horizontalDragging = false), 0.001f)
+        assertEquals(0f, PlayerCoverVisibility.targetAlpha(showingLyrics = true, videoBackdropActive = true, horizontalDragging = false), 0.001f)
+        assertEquals(0f, PlayerCoverVisibility.targetAlpha(showingLyrics = true, videoBackdropActive = false, horizontalDragging = false), 0.001f)
+        assertEquals(1f, PlayerCoverVisibility.targetAlpha(showingLyrics = false, videoBackdropActive = true, horizontalDragging = true), 0.001f)
+        assertEquals(1f, PlayerCoverVisibility.targetAlpha(showingLyrics = false, videoBackdropActive = false, horizontalDragging = false), 0.001f)
+    }
+}

@@ -7,8 +7,16 @@ import android.widget.LinearLayout
 import android.widget.Switch
 
 internal class SettingsGroup(private val ui: TuneUi, title: String, footer: String) {
+    private val themedDetails = ThemeStore.state.value.resolve(ThemePage.DETAILS)
+    private val cardFill = if (themedDetails.active) {
+        androidx.core.graphics.ColorUtils.setAlphaComponent(themedDetails.spec.panelColor, 188)
+    } else if (ui.palette.light) {
+        android.graphics.Color.WHITE
+    } else {
+        ui.palette.panel
+    }
     private val card = ui.column().apply {
-        background = ui.shape(if (ui.palette.light) android.graphics.Color.WHITE else ui.palette.panel, 12)
+        background = ui.shape(cardFill, 12)
         clipToOutline = true
     }
     val view = ui.column().apply {
