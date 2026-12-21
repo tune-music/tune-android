@@ -23,6 +23,8 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.LruCache
 import android.view.Choreographer
@@ -46,6 +48,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.floor
@@ -58,19 +61,24 @@ internal object ThemeParallaxMotion : SensorEventListener {
     private var subscriberCount = 0
     private var sensorManager: SensorManager? = null
     private var registered = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val wakeListeners = CopyOnWriteArraySet<() -> Unit>()
 
     private val rotationMatrix = FloatArray(9)
     private val orientation = FloatArray(3)
     private var hasBaseline = false
     private var basePitch = 0f
     private var baseRoll = 0f
+    private var lastWokeX = 0f
+    private var lastWokeY = 0f
 
     @Volatile var targetX = 0f
         private set
     @Volatile var targetY = 0f
         private set
 
-    fun retain(context: Context) {
+    fun retain(context: Context, onMotionWake: (() -> Unit)? = null) {
+        if (onMotionWake != null) wakeListeners.add(onMotionWake)
         subscriberCount += 1
         if (!registered && subscriberCount > 0) {
             val manager = context.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
@@ -81,11 +89,12 @@ internal object ThemeParallaxMotion : SensorEventListener {
                 ?: return
             sensorManager = manager
             hasBaseline = false
-            registered = manager.registerListener(this, picked, SensorManager.SENSOR_DELAY_FASTEST)
+            registered = manager.registerListener(this, picked, SensorManager.SENSOR_DELAY_GAME)
         }
     }
 
-    fun release() {
+    fun release(onMotionWake: (() -> Unit)? = null) {
+        if (onMotionWake != null) wakeListeners.remove(onMotionWake)
         subscriberCount = (subscriberCount - 1).coerceAtLeast(0)
         if (subscriberCount == 0 && registered) {
             sensorManager?.unregisterListener(this)
@@ -120,8 +129,19 @@ internal object ThemeParallaxMotion : SensorEventListener {
             basePitch += (rawPitch - basePitch) * 0.004f
             baseRoll += (rawRoll - baseRoll) * 0.004f
         }
-        targetX = ((rawRoll - baseRoll) * 2.8f).coerceIn(-1f, 1f)
-        targetY = ((rawPitch - basePitch) * 2.8f).coerceIn(-1f, 1f)
+        val nextX = ((rawRoll - baseRoll) * 2.8f).coerceIn(-1f, 1f)
+        val nextY = ((rawPitch - basePitch) * 2.8f).coerceIn(-1f, 1f)
+        targetX = nextX
+        targetY = nextY
+        if (abs(nextX - lastWokeX) > 0.004f || abs(nextY - lastWokeY) > 0.004f) {
+            lastWokeX = nextX
+            lastWokeY = nextY
+            if (wakeListeners.isNotEmpty()) {
+                mainHandler.post {
+                    for (listener in wakeListeners) listener()
+                }
+            }
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -132,6 +152,12 @@ private object ThemeBitmapCache {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
     private val sprites = HashMap<String, Bitmap>()
+
+    fun peek(resId: Int, bucket: Int, maxDim: Int = 1600): Bitmap? {
+        if (resId == 0) return null
+        val key = if (bucket <= 0) "img:$resId:$maxDim" else "blur:$resId:$bucket"
+        return cache.get(key)
+    }
 
     fun decode(context: Context, resId: Int, maxDim: Int = 1600): Bitmap? {
         if (resId == 0) return null
@@ -154,14 +180,17 @@ private object ThemeBitmapCache {
 
     fun decodeBlurred(context: Context, resId: Int, bucket: Int): Bitmap? {
         if (resId == 0 || bucket <= 0) return decode(context, resId)
-        val key = "blur:$resId:$bucket"
+        val clamped = bucket.coerceIn(1, 12)
+        val key = "blur:$resId:$clamped"
         cache.get(key)?.let { return it }
-        val source = decode(context, resId, 800) ?: return null
-        val scale = (0.38f - bucket * 0.03f).coerceIn(0.14f, 0.38f)
+        val source = decode(context, resId, 480) ?: return null
+        val maxSide = max(source.width, source.height).toFloat()
+        val targetMax = (420f - clamped * 16f).coerceIn(220f, 420f)
+        val scale = (targetMax / maxSide).coerceAtMost(1f)
         val w = (source.width * scale).roundToInt().coerceAtLeast(16)
         val h = (source.height * scale).roundToInt().coerceAtLeast(16)
         val small = Bitmap.createScaledBitmap(source, w, h, true)
-        val out = stackBlur(small, radius = (bucket * 2 + 2).coerceIn(2, 16))
+        val out = stackBlur(small, radius = (clamped * 2 + 1).coerceIn(1, 22))
         cache.put(key, out)
         return out
     }
@@ -303,6 +332,8 @@ internal class ThemeEyePulse {
     private var smoothBass = 0f
     private var smoothBeat = 0f
 
+    fun isElevated(): Boolean = smoothLevel > 0.01f || smoothBass > 0.01f || smoothBeat > 0.01f
+
     fun reset() {
         smoothLevel = 0f
         smoothBass = 0f
@@ -346,8 +377,19 @@ internal class ThemeBackdropView(
     private var displayY = 0f
     private var scrollOffsetPx = 0f
     private var lastFrameNanos = 0L
+    private var lastParticleDrawMs = 0L
     private var frameScheduled = false
     private var sensorRetained = false
+    private var lastSkin: TuneSkin? = null
+    private var lastVideoBlurRadius = -1
+    private val motionWakeCallback: () -> Unit = {
+        val theme = resolved
+        if (active && isAttachedToWindow && theme != null && theme.active &&
+            theme.config.parallax > 0.01f && (playbackMotion?.enabled != false)
+        ) {
+            scheduleNextFrame()
+        }
+    }
 
     private var loadedKey = ""
     private var lastColorFilterKey = ""
@@ -481,6 +523,7 @@ internal class ThemeBackdropView(
     fun bind(theme: ResolvedPageTheme) {
         resolved = theme
         if (!theme.active) {
+            lastSkin = theme.skin
             visibility = View.GONE
             stopLoop()
             releaseSensor()
@@ -492,7 +535,6 @@ internal class ThemeBackdropView(
         setBackgroundColor(theme.spec.dimColor)
 
         applyColorFilter(theme.spec)
-        applyBlur(theme.config.blur)
         applyVignetteAndDim(theme.spec, theme.config.dim)
         ensureAssets(theme)
 
@@ -511,6 +553,7 @@ internal class ThemeBackdropView(
             }
         }
         syncVideo(theme)
+        applyBlur(theme.config.blur)
         applyTransforms()
         syncLifecycle()
     }
@@ -546,7 +589,9 @@ internal class ThemeBackdropView(
     }
 
     fun setPlaying(isPlaying: Boolean) {
+        if (playing == isPlaying) return
         playing = isPlaying
+        syncLifecycle()
     }
 
     fun setActive(isActive: Boolean) {
@@ -593,25 +638,45 @@ internal class ThemeBackdropView(
         val dt = if (lastFrameNanos == 0L) 0.016f else ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
         lastFrameNanos = frameTimeNanos
 
-        if (theme.config.parallax > 0.01f) {
+        val parallaxActive = theme.config.parallax > 0.01f
+        val targetX = ThemeParallaxMotion.targetX
+        val targetY = ThemeParallaxMotion.targetY
+        val tiltDelta = abs(targetX - displayX) + abs(targetY - displayY)
+        val needMotionFrame = parallaxActive && tiltDelta > 0.0012f
+        if (needMotionFrame) {
             val k = 1f - exp(-dt * 12f)
-            displayX += (ThemeParallaxMotion.targetX - displayX) * k
-            displayY += (ThemeParallaxMotion.targetY - displayY) * k
+            displayX += (targetX - displayX) * k
+            displayY += (targetY - displayY) * k
+            applyTransforms()
+        } else if (parallaxActive && (displayX != targetX || displayY != targetY)) {
+            displayX = targetX
+            displayY = targetY
             applyTransforms()
         }
 
-        if (theme.config.particles && theme.spec.particleKind != ThemeParticleKind.NONE) {
-            particlesView.tiltX = displayX
-            particlesView.tiltY = displayY
-            particlesView.invalidate()
+        val needParticles = theme.config.particles && theme.spec.particleKind != ThemeParticleKind.NONE
+        if (needParticles) {
+            val nowMs = SystemClock.uptimeMillis()
+            if (tiltDelta > 0.004f || nowMs - lastParticleDrawMs >= 32L) {
+                lastParticleDrawMs = nowMs
+                particlesView.tiltX = displayX
+                particlesView.tiltY = displayY
+                particlesView.invalidate()
+            }
         }
 
-        if (theme.spec.eyesReactive && theme.config.reactive) {
+        val eyesActive = theme.spec.eyesReactive && theme.config.reactive
+        val needEyes = eyesActive && (playing || eyePulse.isElevated())
+        if (needEyes) {
             val sample = if (playing) AudioMeter.reactiveSnapshot() else ReactiveAudioSample(0f, 0f, 0f, false)
             eyesImageView.alpha = eyePulse.step(dt, playing, sample)
         }
 
-        scheduleNextFrame()
+        if (needMotionFrame || needParticles || needEyes) {
+            scheduleNextFrame()
+        } else {
+            lastFrameNanos = 0L
+        }
     }
 
     private fun applyTransforms() {
@@ -661,10 +726,23 @@ internal class ThemeBackdropView(
 
     private fun applyBlur(blur: Float) {
         if (Build.VERSION.SDK_INT >= 31) {
-            val bgRadius = (blur * 34f * resources.displayMetrics.density).coerceAtLeast(0f)
-            val fgRadius = bgRadius * 0.55f
-            bgContainer.setRenderEffect(if (bgRadius >= 1f) RenderEffect.createBlurEffect(bgRadius, bgRadius, Shader.TileMode.CLAMP) else null)
-            fgContainer.setRenderEffect(if (fgRadius >= 1f) RenderEffect.createBlurEffect(fgRadius, fgRadius, Shader.TileMode.CLAMP) else null)
+            if (videoTexture.visibility != View.VISIBLE) {
+                if (lastVideoBlurRadius != 0) {
+                    videoTexture.setRenderEffect(null)
+                    lastVideoBlurRadius = 0
+                }
+                return
+            }
+            val radiusPx = (blur * 34f * resources.displayMetrics.density).coerceAtLeast(0f).roundToInt()
+            if (radiusPx == lastVideoBlurRadius) return
+            lastVideoBlurRadius = radiusPx
+            videoTexture.setRenderEffect(null)
+            if (radiusPx >= 1) {
+                videoTexture.setRenderEffect(
+                    RenderEffect.createBlurEffect(radiusPx.toFloat(), radiusPx.toFloat(), Shader.TileMode.CLAMP)
+                )
+            }
+            videoTexture.invalidate()
         }
     }
 
@@ -689,18 +767,42 @@ internal class ThemeBackdropView(
 
     private fun ensureAssets(theme: ResolvedPageTheme) {
         val spec = theme.spec
-        val blurBucket = if (Build.VERSION.SDK_INT >= 31) 0 else (theme.config.blur * 8f).roundToInt().coerceIn(0, 8)
+        val blurBucket = (theme.config.blur * 12f).roundToInt().coerceIn(0, 12)
+        val fgBucket = (blurBucket * 0.55f).roundToInt().coerceIn(0, 12)
+        val skinChanged = lastSkin != theme.skin
+        if (skinChanged) {
+            lastSkin = theme.skin
+            eyesImageView.setImageDrawable(null)
+        }
         val key = "${spec.posterRes}:${spec.foregroundRes}:${spec.eyesMaskRes}:$blurBucket"
         if (key == loadedKey) return
         loadedKey = key
         loadJob?.cancel()
+
+        val cachedBg = ThemeBitmapCache.peek(spec.posterRes, blurBucket)
+        val cachedFg = ThemeBitmapCache.peek(spec.foregroundRes, fgBucket)
+        val cachedEyes = if (spec.eyesReactive && spec.eyesMaskRes != 0) ThemeBitmapCache.peek(spec.eyesMaskRes, 0) else null
+        if (cachedBg != null && (spec.foregroundRes == 0 || cachedFg != null) &&
+            (!spec.eyesReactive || spec.eyesMaskRes == 0 || cachedEyes != null)
+        ) {
+            bgImageView.setImageBitmap(cachedBg)
+            fgImageView.setImageBitmap(cachedFg)
+            eyesImageView.setImageBitmap(cachedEyes)
+            if (cachedEyes != null) eyesImageView.colorFilter = null
+            return
+        }
+        if (skinChanged) {
+            val fastBg = ThemeBitmapCache.peek(spec.posterRes, 0)
+            val fastFg = ThemeBitmapCache.peek(spec.foregroundRes, 0)
+            if (fastBg != null) bgImageView.setImageBitmap(fastBg) else bgImageView.setImageDrawable(null)
+            if (fastFg != null) fgImageView.setImageBitmap(fastFg) else fgImageView.setImageDrawable(null)
+        }
         loadJob = scope.launch {
             val bg = withContext(Dispatchers.IO) {
                 if (blurBucket > 0) ThemeBitmapCache.decodeBlurred(context, spec.posterRes, blurBucket)
                 else ThemeBitmapCache.decode(context, spec.posterRes)
             }
             val fg = withContext(Dispatchers.IO) {
-                val fgBucket = (blurBucket * 0.5f).roundToInt()
                 if (fgBucket > 0) ThemeBitmapCache.decodeBlurred(context, spec.foregroundRes, fgBucket)
                 else ThemeBitmapCache.decode(context, spec.foregroundRes)
             }
@@ -726,15 +828,15 @@ internal class ThemeBackdropView(
             isAttachedToWindow &&
             (playbackMotion?.enabled != false) &&
             ThemeStore.isAquariumVideoReady(context)
+        val keepWarm = ThemeStore.state.value.hasAquariumLiveVideo()
         if (!wantVideo) {
-            videoFrameReady = false
-            videoTexture.animate().cancel()
-            videoTexture.alpha = 0f
-            videoTexture.visibility = View.GONE
-            fgContainer.visibility = View.VISIBLE
             videoPlayer?.pause()
-            if (!theme.spec.hasLiveVideo || !theme.config.liveVideo) {
+            if (!keepWarm) {
                 releaseVideo()
+            } else if (!theme.spec.hasLiveVideo || !theme.config.liveVideo) {
+                videoTexture.animate().cancel()
+                videoTexture.visibility = View.GONE
+                fgContainer.visibility = View.VISIBLE
             }
             return
         }
@@ -765,9 +867,12 @@ internal class ThemeBackdropView(
                 }
 
                 override fun onRenderedFirstFrame() {
+                    val current = resolved
+                    if (current == null || !current.active || !current.spec.hasLiveVideo || !current.config.liveVideo) return
                     videoFrameReady = true
                     applyVideoCrop()
-                    videoTexture.animate().alpha(1f).setDuration(300L).start()
+                    applyBlur(current.config.blur)
+                    videoTexture.animate().alpha(1f).setDuration(160L).start()
                     fgContainer.visibility = View.GONE
                 }
             })
@@ -777,11 +882,13 @@ internal class ThemeBackdropView(
             videoPlayer = exo
         } else {
             videoTexture.visibility = View.VISIBLE
-            videoPlayer?.playWhenReady = true
+            applyVideoCrop()
+            applyBlur(theme.config.blur)
             if (videoFrameReady) {
                 videoTexture.alpha = 1f
                 fgContainer.visibility = View.GONE
             }
+            videoPlayer?.playWhenReady = true
         }
     }
 
@@ -817,6 +924,10 @@ internal class ThemeBackdropView(
         videoPlayer?.release()
         videoPlayer = null
         videoFilePath = null
+        if (Build.VERSION.SDK_INT >= 31 && lastVideoBlurRadius != 0) {
+            videoTexture.setRenderEffect(null)
+            lastVideoBlurRadius = 0
+        }
         videoTexture.alpha = 0f
         videoTexture.visibility = View.GONE
         fgContainer.visibility = View.VISIBLE
@@ -828,7 +939,7 @@ internal class ThemeBackdropView(
         if (wantActive && theme!!.config.parallax > 0.01f) {
             if (!sensorRetained) {
                 sensorRetained = true
-                ThemeParallaxMotion.retain(context)
+                ThemeParallaxMotion.retain(context, motionWakeCallback)
             }
         } else {
             releaseSensor()
@@ -836,7 +947,7 @@ internal class ThemeBackdropView(
         val needLoop = wantActive && (
             theme!!.config.parallax > 0.01f ||
                 (theme.config.particles && theme.spec.particleKind != ThemeParticleKind.NONE) ||
-                (theme.spec.eyesReactive && theme.config.reactive)
+                (theme.spec.eyesReactive && theme.config.reactive && (playing || eyePulse.isElevated()))
             )
         if (needLoop) {
             scheduleNextFrame()
@@ -863,7 +974,7 @@ internal class ThemeBackdropView(
     private fun releaseSensor() {
         if (sensorRetained) {
             sensorRetained = false
-            ThemeParallaxMotion.release()
+            ThemeParallaxMotion.release(motionWakeCallback)
         }
     }
 }

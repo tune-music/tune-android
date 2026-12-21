@@ -4269,22 +4269,33 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun restoreListSelection(targetList: ListView, position: Int, offset: Int) {
-        if (position == 0 && offset == 0) {
-            targetList.setSelection(0)
-            return
-        }
-        targetList.setSelectionFromTop(position, offset)
         if (targetList.paddingTop > 0 && !targetList.isLaidOut) {
-            val vto = targetList.viewTreeObserver
-            vto.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            if (position != 0 || offset != 0) {
+                targetList.setSelectionFromTop(position, offset)
+            }
+            targetList.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
                 override fun onPreDraw(): Boolean {
                     if (targetList.viewTreeObserver.isAlive) {
                         targetList.viewTreeObserver.removeOnPreDrawListener(this)
+                    }
+                    if (position == 0 && offset == 0) {
+                        val firstTop = targetList.getChildAt(0)?.top
+                        if (targetList.firstVisiblePosition != 0 || (firstTop != null && firstTop != targetList.paddingTop)) {
+                            targetList.setSelectionFromTop(0, 0)
+                            return false
+                        }
+                        return true
                     }
                     targetList.setSelectionFromTop(position, offset)
                     return false
                 }
             })
+            return
+        }
+        if (position == 0 && offset == 0) {
+            targetList.setSelectionFromTop(0, 0)
+        } else {
+            targetList.setSelectionFromTop(position, offset)
         }
     }
 
@@ -4309,7 +4320,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     .minByOrNull { kotlin.math.abs(it - anchor) } ?: anchor
                 restoreListSelection(list, target + headers, position.offset)
             }
-        } else list.setSelection(0)
+        } else restoreListSelection(list, 0, 0)
         if (route.screen == Screen.HOME) list.post { syncHomeWaveBackdrop() }
         if (selecting) updateSelectionBar()
     }

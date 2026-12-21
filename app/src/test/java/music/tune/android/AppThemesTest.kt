@@ -126,4 +126,25 @@ class AppThemesTest {
         }
         assertTrue("Expected smooth decay ($afterDecay) below peak ($spiked)", afterDecay < spiked - 0.35f)
     }
+
+    @Test
+    fun aquariumLiveVideoAndEyeElevationReflectActiveState() {
+        val classic = AppThemeState(globalSkin = TuneSkin.CLASSIC)
+        assertFalse(classic.hasAquariumLiveVideo())
+
+        val aquarium = AppThemeState(globalSkin = TuneSkin.AQUARIUM)
+        assertTrue(aquarium.hasAquariumLiveVideo())
+
+        val aquariumNoVideo = aquarium
+            .withPage(ThemePage.HOME) { it.copy(liveVideo = false) }
+            .withPage(ThemePage.PLAYER) { it.copy(liveVideo = false) }
+        assertFalse(aquariumNoVideo.hasAquariumLiveVideo())
+
+        val pulse = ThemeEyePulse()
+        assertFalse(pulse.isElevated())
+        pulse.step(0.016f, playing = true, sample = ReactiveAudioSample(0.5f, 0.5f, 0.6f, live = true))
+        assertTrue(pulse.isElevated())
+        pulse.reset()
+        assertFalse(pulse.isElevated())
+    }
 }

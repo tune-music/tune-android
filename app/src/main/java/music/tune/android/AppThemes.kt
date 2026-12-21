@@ -370,6 +370,11 @@ internal data class AppThemeState(
             resolve(ThemePage.LIBRARY).active ||
             resolve(ThemePage.DETAILS).active
 
+    fun hasAquariumLiveVideo(): Boolean = ThemePage.entries.any { page ->
+        val r = resolve(page)
+        r.active && r.spec.hasLiveVideo && r.config.liveVideo
+    }
+
     fun withPage(page: ThemePage, transform: (PageThemeConfig) -> PageThemeConfig): AppThemeState {
         val next = pages.toMutableMap()
         next[page] = transform(configFor(page)).clamped()
