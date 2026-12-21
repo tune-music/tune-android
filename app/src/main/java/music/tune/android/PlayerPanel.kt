@@ -48,6 +48,11 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ceil
 
+internal object PlayerCoverVisibility {
+    fun targetAlpha(showingLyrics: Boolean, videoBackdropActive: Boolean, horizontalDragging: Boolean): Float =
+        if (showingLyrics || (videoBackdropActive && !horizontalDragging)) 0f else 1f
+}
+
 internal class PlayerPanel(private val activity: MainActivity) {
     private val ui = TuneUi(activity)
     private val store = activity.store
@@ -177,6 +182,9 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private var horizontalDragging = false
     private var videoLookupJob: Job? = null
     private var videoLookupTrackId: String? = null
+    private val themeBackdrop = ThemeBackdropView(activity, activity.playbackMotion)
+    private var playerThemeActive = false
+    private var playerThemeOverridesVideo = false
     private val videoBackdrop = PlayerVideoBackdrop(
         activity,
         { player?.currentPosition?.coerceAtLeast(0L) ?: 0L },
@@ -305,10 +313,14 @@ internal class PlayerPanel(private val activity: MainActivity) {
     val view: FrameLayout = PlayerSurface().apply {
         setBackgroundColor(0xff0d0d0d.toInt())
         isClickable = true
-        addView(videoBackdrop.view, FrameLayout.LayoutParams(-1, -1))
         addView(backdropView, FrameLayout.LayoutParams(-1, -1))
+        addView(themeBackdrop, FrameLayout.LayoutParams(-1, -1))
+        addView(videoBackdrop.view, FrameLayout.LayoutParams(-1, -1))
         addView(container, FrameLayout.LayoutParams(-1, -1))
-    }.also { viewReady = true }
+    }.also {
+        viewReady = true
+        updateTheme()
+    }
 
     fun applyInsets(bars: Insets) {
         container.setPadding(bars.left, ui.dp(8) + bars.top, bars.right, bars.bottom)
@@ -421,6 +433,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         fun neighbor(index: Int) = if (index in 0 until player.mediaItemCount && index != player.currentMediaItemIndex)
             QueueItems.track(player.getMediaItemAt(index)) else null
         val playing = player.isPlaying || player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+        themeBackdrop.setPlaying(playing)
         bufferRing.buffering = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
         art.bind(neighbor(player.previousMediaItemIndex), track, neighbor(player.nextMediaItemIndex), playing)
         activity.setIcon(toggle, if (playing) Symbol.PAUSE else Symbol.PLAY, if (playing) "Пауза" else "Воспроизвести", Palette.background)
@@ -455,25 +468,43 @@ internal class PlayerPanel(private val activity: MainActivity) {
 
     fun onOpened() {
         panelOpened = true
+        themeBackdrop.setActive(panelOpened && activityActive)
         syncVideoBackdrop()
     }
 
     fun onClosed() {
         panelOpened = false
+        themeBackdrop.setActive(false)
         syncVideoBackdrop()
     }
 
     fun onActivityResume() {
         activityActive = true
+        themeBackdrop.setActive(panelOpened && activityActive)
         syncVideoBackdrop()
     }
 
     fun onActivityPause() {
         activityActive = false
+        themeBackdrop.setActive(false)
         syncVideoBackdrop()
     }
 
     fun updateVideoSetting() {
+        syncVideoBackdrop()
+    }
+
+    fun updateTheme(state: AppThemeState = ThemeStore.state.value) {
+        val resolved = state.resolve(ThemePage.PLAYER)
+        playerThemeActive = resolved.active
+        playerThemeOverridesVideo = resolved.active && resolved.config.overrideVideoCover
+        themeBackdrop.bind(resolved)
+        themeBackdrop.setExtraDim(if (showingLyrics) 0.28f else 0f, animate = false)
+        themeBackdrop.setActive(panelOpened && activityActive)
+        val p = player
+        val playing = p != null && (p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING))
+        themeBackdrop.setPlaying(playing)
+        syncBackdropCrossfade()
         syncVideoBackdrop()
     }
 
@@ -482,6 +513,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         videoLookupJob = null
         videoLookupTrackId = null
         dismiss()
+        themeBackdrop.release()
         videoBackdrop.release()
     }
 
@@ -568,7 +600,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
     private fun syncVideoBackdrop() {
         val track = activity.currentTrack()
         val p = player
-        val enabled = store.preferences.getBoolean("playerVideoBackground", true)
+        val enabled = store.preferences.getBoolean("playerVideoBackground", true) && !playerThemeOverridesVideo
         val playing = p != null && (p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING))
         videoBackdrop.bind(
             videoUrl = resolveVideoUrl(track, enabled),
@@ -582,7 +614,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
     }
 
     private fun syncBackdropCrossfade() {
-        val target = if (videoBackdropActive) 0f else 1f
+        val target = if (videoBackdropActive || playerThemeActive) 0f else 1f
         if (backdropView.alpha == target) return
         backdropView.animate().cancel()
         if (ValueAnimator.areAnimatorsEnabled()) {
@@ -618,8 +650,20 @@ internal class PlayerPanel(private val activity: MainActivity) {
         return null
     }
 
+    private fun targetCoverAlpha(): Float =
+        PlayerCoverVisibility.targetAlpha(showingLyrics, videoBackdropActive, horizontalDragging)
+
     private fun syncCoverOpacity() {
-        val target = if (videoBackdropActive && !showingLyrics && !horizontalDragging) 0f else 1f
+        val target = targetCoverAlpha()
+        if (lyricMotion?.isRunning == true) {
+            if (target == 0f && !showingLyrics) {
+                val motion = lyricMotion
+                lyricMotion = null
+                motion?.cancel()
+                finishLyricsTransition()
+            }
+            return
+        }
         if (art.alpha == target) return
         art.animate().cancel()
         if (ValueAnimator.areAnimatorsEnabled()) {
@@ -859,24 +903,31 @@ internal class PlayerPanel(private val activity: MainActivity) {
         showingLyrics = !showingLyrics
         view.keepScreenOn = showingLyrics
         lyricMotion?.let { motion -> lyricMotion = null; motion.cancel() }
+        val artTargetAlpha = targetCoverAlpha()
+        val revealArt = artTargetAlpha > 0f
         if (ValueAnimator.areAnimatorsEnabled()) {
-            val wasArtHidden = art.visibility != View.VISIBLE
+            val wasArtHidden = art.visibility != View.VISIBLE || art.alpha <= 0.01f
             val wasLyricsHidden = lyricPane.visibility != View.VISIBLE
-            art.visibility = View.VISIBLE
+            if (revealArt || showingLyrics) {
+                art.visibility = View.VISIBLE
+            }
             lyricPane.visibility = View.VISIBLE
             if (showingLyrics && wasLyricsHidden) lyricPane.alpha = 0f
-            if (!showingLyrics && wasArtHidden) {
+            if (revealArt && wasArtHidden) {
                 art.alpha = 0f
                 art.scaleX = .92f
                 art.scaleY = .92f
             }
             lyricMotion = AnimatorSet().apply {
-                playTogether(
-                    ObjectAnimator.ofFloat(art, View.ALPHA, if (showingLyrics) 0f else 1f),
-                    ObjectAnimator.ofFloat(art, View.SCALE_X, if (showingLyrics) .92f else 1f),
-                    ObjectAnimator.ofFloat(art, View.SCALE_Y, if (showingLyrics) .92f else 1f),
+                val anims = mutableListOf(
                     ObjectAnimator.ofFloat(lyricPane, View.ALPHA, if (showingLyrics) 1f else 0f),
                 )
+                if (revealArt || showingLyrics) {
+                    anims += ObjectAnimator.ofFloat(art, View.ALPHA, artTargetAlpha)
+                    anims += ObjectAnimator.ofFloat(art, View.SCALE_X, if (revealArt) 1f else .92f)
+                    anims += ObjectAnimator.ofFloat(art, View.SCALE_Y, if (revealArt) 1f else .92f)
+                }
+                playTogether(anims as List<android.animation.Animator>)
                 duration = 250
                 interpolator = DecelerateInterpolator(1.3f)
                 doOnEnd { if (lyricMotion === it) finishLyricsTransition() }
@@ -885,17 +936,18 @@ internal class PlayerPanel(private val activity: MainActivity) {
         activity.setIcon(lyricButton, Symbol.LYRICS, if (showingLyrics) "Показать обложку" else "Текст песни",
             if (showingLyrics) Palette.accent else Palette.text)
         lyricButton.background = if (showingLyrics) ui.touch(0x24ffffff, 22) else ui.touch()
+        themeBackdrop.setExtraDim(if (showingLyrics) 0.28f else 0f, animate = true)
         syncVideoBackdrop()
-        syncCoverOpacity()
         if (showingLyrics) loadLyrics(track)
         else lyricJob?.cancel()
     }
 
     private fun finishLyricsTransition() {
+        val artTargetAlpha = targetCoverAlpha()
         lyricPane.visibility = if (showingLyrics) View.VISIBLE else View.GONE
         lyricPane.alpha = if (showingLyrics) 1f else 0f
         art.visibility = if (showingLyrics) View.INVISIBLE else View.VISIBLE
-        art.alpha = if (showingLyrics) 0f else 1f
+        art.alpha = artTargetAlpha
         art.scaleX = 1f
         art.scaleY = 1f
         if (!showingLyrics) clearLyrics()

@@ -76,7 +76,7 @@ private enum class Screen(val label: String) {
     PODCASTS("Подкасты"), BOOKS("Аудиокниги"), HIDDEN_ARTISTS("Скрытые исполнители"), STORAGE("Занятое место"),
     REPLACEMENT("Подмена"), ARTIST_COLLECTION("У вас в коллекции"), ARTIST_WAVE("Слушали в Волне"),
     CHANGES("Что нового"), ERROR_LOG("Журнал ошибок"), PLAYER_ACTIONS("Кнопки в плеере"),
-    APP_ICON("Иконка приложения")
+    APP_ICON("Иконка приложения"), THEMES("Темы оформления")
 }
 
 private data class ReplacementTarget(val kind: String, val id: String, val title: String, val track: Track? = null)
@@ -146,7 +146,7 @@ private sealed interface Row {
 class MainActivity : ComponentActivity(), Player.Listener {
     internal val store get() = (application as TuneApp).store
     private val appearance: String get() = store.preferences.getString("appearance", "system") ?: "system"
-    private val lightMode: Boolean get() = when (appearance) {
+    private val lightMode: Boolean get() = if (ThemeStore.state.value.hasAppBackdrop()) false else when (appearance) {
         "light" -> true
         "dark" -> false
         else -> resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK == android.content.res.Configuration.UI_MODE_NIGHT_NO
@@ -170,6 +170,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var pendingVoiceSearch: String? = null
     private var openPlayerOnConnect = false
     private var reopenSettings = false
+    private var reopenThemes = false
+    private var appThemeBackdrop: ThemeBackdropView? = null
+    private var themeSettingsBuilder: ThemeSettingsBuilder? = null
     private var pageJob: Job? = null
     private var waveJob: Job? = null
     private var loginJob: Job? = null
@@ -422,6 +425,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         updateSystemBars()
         tab = savedInstanceState?.getString("tab")?.let { optional { Tab.valueOf(it) } } ?: Tab.HOME
         if (savedInstanceState?.getBoolean("reopenSettings") == true) stack.addLast(Route(Screen.SETTINGS))
+        if (savedInstanceState?.getBoolean("reopenThemes") == true) {
+            stack.addLast(Route(Screen.SETTINGS))
+            stack.addLast(Route(Screen.THEMES))
+        }
         searchDraft = savedInstanceState?.getString("search").orEmpty()
         searchText = searchDraft.trim()
         searchFilter = savedInstanceState?.getInt("searchFilter")?.takeIf { it in FILTERS.indices } ?: 0
@@ -532,6 +539,21 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     playerPanel?.updateDownload()
                 } }
                 launch { store.sleepTimer.collect { playerPanel?.updateSleepButton() } }
+                launch {
+                    ThemeStore.state.collect { themeState ->
+                        applyAppTheme(themeState)
+                        playerPanel?.updateTheme(themeState)
+                    }
+                }
+                launch {
+                    ThemeStore.aquariumVideoStatus.collect { status ->
+                        themeSettingsBuilder?.updateVideoStatus(status)
+                        if (status == ThemeVideoStatus.Ready) {
+                            applyAppTheme(ThemeStore.state.value)
+                            playerPanel?.updateTheme(ThemeStore.state.value)
+                        }
+                    }
+                }
                 launch { store.files.paused.collect { if (route.screen == Screen.DOWNLOADS && userId != null) downloads() } }
                 launch { store.files.networkWait.collect { if (route.screen == Screen.DOWNLOADS && userId != null) downloads() } }
                 launch {
@@ -594,6 +616,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         super.onSaveInstanceState(outState)
         outState.putString("tab", tab.name)
         outState.putBoolean("reopenSettings", reopenSettings)
+        outState.putBoolean("reopenThemes", reopenThemes)
         outState.putString("search", searchField?.text?.toString() ?: searchDraft)
         outState.putInt("searchFilter", searchFilter)
         outState.putString("document", documentTrack?.stored()?.toString())
@@ -950,17 +973,33 @@ class MainActivity : ComponentActivity(), Player.Listener {
             lyricsMirrorField?.let { field -> saveLyricsMirror(field, quiet = true) }
             hideKeyboard()
         }
+        if (previousScreen == Screen.THEMES) {
+            themeSettingsBuilder?.release()
+            themeSettingsBuilder = null
+        }
+        val activeTheme = ThemeStore.state.value.resolve(themePageFor(current.screen))
+        val screenThemed = activeTheme.active
         settingsScroll = null
         settingsBody = null
         lyricsMirrorField = null
         pendingSettingsRefresh = false
         list?.adapter = null
         refreshLayout = null
-        root.setBackgroundColor(ui.palette.background)
+        root.setBackgroundColor(if (screenThemed) activeTheme.spec.dimColor else ui.palette.background)
         if (stage == null) {
             root.removeAllViews()
+            if (appThemeBackdrop == null) {
+                appThemeBackdrop = ThemeBackdropView(this, playbackMotion)
+            }
+            appThemeBackdrop?.let { backdrop ->
+                (backdrop.parent as? ViewGroup)?.removeView(backdrop)
+                root.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
+            }
             stage = FrameLayout(this).also { root.addView(it, FrameLayout.LayoutParams(-1, -1)) }
-            val fadeColor = ColorUtils.setAlphaComponent(ui.palette.background, if (ui.palette.light) 190 else 210)
+            val fadeColor = ColorUtils.setAlphaComponent(
+                if (screenThemed) activeTheme.spec.dimColor else ui.palette.background,
+                if (ui.palette.light) 190 else 210,
+            )
             bottomEdgeBlur = View(this).apply {
                 background = GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, intArrayOf(fadeColor, Color.TRANSPARENT))
                 isClickable = false
@@ -984,8 +1023,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         } else {
             stage!!.removeAllViews()
         }
+        applyAppTheme(ThemeStore.state.value, current.screen)
         content = ui.column().apply {
-            setBackgroundColor(ui.palette.background)
+            setBackgroundColor(if (screenThemed) Color.TRANSPARENT else ui.palette.background)
             if (current.screen == Screen.HOME) {
                 clipChildren = false
                 clipToPadding = false
@@ -998,6 +1038,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 clipToPadding = false
                 val backdrop = WaveBackdrop(this@MainActivity, ui.palette.light).apply {
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    alpha = if (screenThemed) 0.55f else 1f
                 }
                 homeWaveBackdrop = backdrop
                 addView(backdrop, FrameLayout.LayoutParams(-1, ui.dp(540), Gravity.TOP))
@@ -1015,11 +1056,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 clipToPadding = false
             }.also { content.addView(it, LinearLayout.LayoutParams(-1, 0, 1f)) }
             searchBackdropContainer = FrameLayout(this).apply {
-                setBackgroundColor(ui.palette.background)
+                setBackgroundColor(if (screenThemed) Color.TRANSPARENT else ui.palette.background)
             }.also {
                 searchStage.addView(it, FrameLayout.LayoutParams(-1, -1))
             }
-            val fadeColor = ColorUtils.setAlphaComponent(ui.palette.background, if (ui.palette.light) 200 else 220)
+            val fadeColor = ColorUtils.setAlphaComponent(
+                if (screenThemed) activeTheme.spec.dimColor else ui.palette.background,
+                if (ui.palette.light) 200 else 220,
+            )
             searchTopBlur = View(this).apply {
                 background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(fadeColor, Color.TRANSPARENT))
                 isClickable = false
@@ -1040,13 +1084,16 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (homeStage == null) content.addView(bar, ui.full(56))
             }
         }
-        if (current.screen in setOf(Screen.SETTINGS, Screen.PLAYER_ACTIONS, Screen.APP_ICON)) {
+        if (current.screen in setOf(Screen.SETTINGS, Screen.PLAYER_ACTIONS, Screen.APP_ICON, Screen.THEMES)) {
             val body = ui.column().apply { setPadding(0, 0, 0, ui.dp(20)) }
             val scroll = ScrollView(this).apply {
                 isVerticalScrollBarEnabled = false
                 overScrollMode = View.OVER_SCROLL_NEVER
                 clipToPadding = false
                 isNestedScrollingEnabled = true
+                setOnScrollChangeListener { _, _, scrollY, _, _ ->
+                    appThemeBackdrop?.setScrollOffset(scrollY.toFloat())
+                }
                 addView(body, FrameLayout.LayoutParams(-1, -2))
             }
             list = null
@@ -1070,7 +1117,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 divider = null
                 selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
                 overScrollMode = View.OVER_SCROLL_NEVER
-                cacheColorHint = if (current.screen == Screen.HOME) Color.TRANSPARENT else ui.palette.background
+                cacheColorHint = if (current.screen == Screen.HOME || screenThemed) Color.TRANSPARENT else ui.palette.background
                 val topPad = when {
                     current.screen == Screen.HOME -> ui.dp(48)
                     current.screen == Screen.SEARCH -> ui.dp(58)
@@ -1080,24 +1127,38 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 clipToPadding = false
                 if (current.screen == Screen.HOME) clipChildren = false
                 isNestedScrollingEnabled = true
-                if (current.screen == Screen.HOME || current.screen in HEADER_FADE_SCREENS || current.screen == Screen.SEARCH) {
-                    setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
-                        override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) {
-                            if (current.screen == Screen.SEARCH &&
-                                state == android.widget.AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL &&
-                                searchField?.hasFocus() == true) {
-                                hideKeyboard()
-                            }
+                setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+                    private var lastFirst = -1
+                    private var lastTop = 0
+                    private var trackedScroll = 0f
+
+                    override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) {
+                        if (current.screen == Screen.SEARCH &&
+                            state == android.widget.AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL &&
+                            searchField?.hasFocus() == true) {
+                            hideKeyboard()
                         }
-                        override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
-                            if (current.screen == Screen.HOME) syncHomeWaveBackdrop()
-                            if (current.screen in HEADER_FADE_SCREENS) {
-                                updateHeaderTitle(current, view, first)
-                                if (current.screen in TONE_CHROME_SCREENS) updateDetailChrome()
+                    }
+                    override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
+                        val firstChild = view.getChildAt(0)
+                        if (firstChild != null) {
+                            val top = firstChild.top
+                            if (first == 0 && top >= view.paddingTop) {
+                                trackedScroll = 0f
+                            } else if (lastFirst == first) {
+                                trackedScroll = (trackedScroll + (lastTop - top)).coerceAtLeast(0f)
                             }
+                            lastFirst = first
+                            lastTop = top
+                            appThemeBackdrop?.setScrollOffset(trackedScroll)
                         }
-                    })
-                }
+                        if (current.screen == Screen.HOME) syncHomeWaveBackdrop()
+                        if (current.screen in HEADER_FADE_SCREENS) {
+                            updateHeaderTitle(current, view, first)
+                            if (current.screen in TONE_CHROME_SCREENS) updateDetailChrome()
+                        }
+                    }
+                })
             }
             list = pageList
             adapter = pageAdapter
@@ -1170,7 +1231,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         reattachToast()
     }
 
-    private fun toolbar(current: Route): View = if (current.screen in setOf(Screen.SETTINGS, Screen.PLAYER_ACTIONS, Screen.APP_ICON)) {
+    private fun toolbar(current: Route): View = if (current.screen in setOf(Screen.SETTINGS, Screen.PLAYER_ACTIONS, Screen.APP_ICON, Screen.THEMES)) {
         FrameLayout(this).apply {
             addView(ui.line(current.screen.label, 17, bold = true), FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             addView(ui.glassCircleIcon(Symbol.BACK, "Назад", sizeDp = 40, iconDp = 18) { onBackPressedDispatcher.onBackPressed() },
@@ -1621,7 +1682,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val page = if (append) requireNotNull(previous).number + 1 else 0
         if (!append && previous != null && !refreshFirstPage) {
             searchRows(pagination = if (previous.retry) SearchPagination.RETRY else SearchPagination.MORE)
-            list?.setSelectionFromTop(previous.firstVisible, previous.top)
+            list?.let { restoreListSelection(it, previous.firstVisible, previous.top) }
             return
         }
         var visibleResults = previous != null
@@ -1903,6 +1964,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             Screen.ERROR_LOG -> errorLogRows()
             Screen.PLAYER_ACTIONS -> playerActionsSettings()
             Screen.APP_ICON -> appIconSettings()
+            Screen.THEMES -> themeSettings()
         }
     }
 
@@ -2166,7 +2228,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             clipChildren = false
             addView(playingRow, ui.full(20))
             addView(ui.space(10))
-            addView(ui.line("Моя волна", 35, bold = true).apply { gravity = Gravity.CENTER })
+            addView(ui.line("Моя волна", 35, bold = true).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(-2, -2))
             addView(ui.space(14))
             addView(ui.row().apply {
                 gravity = Gravity.CENTER
@@ -4219,6 +4281,37 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (pageHasRows) displayed.position = listPosition()
     }
 
+    private fun restoreListSelection(targetList: ListView, position: Int, offset: Int) {
+        if (targetList.paddingTop > 0 && !targetList.isLaidOut) {
+            if (position != 0 || offset != 0) {
+                targetList.setSelectionFromTop(position, offset)
+            }
+            targetList.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (targetList.viewTreeObserver.isAlive) {
+                        targetList.viewTreeObserver.removeOnPreDrawListener(this)
+                    }
+                    if (position == 0 && offset == 0) {
+                        val firstTop = targetList.getChildAt(0)?.top
+                        if (targetList.firstVisiblePosition != 0 || (firstTop != null && firstTop != targetList.paddingTop)) {
+                            targetList.setSelectionFromTop(0, 0)
+                            return false
+                        }
+                        return true
+                    }
+                    targetList.setSelectionFromTop(position, offset)
+                    return false
+                }
+            })
+            return
+        }
+        if (position == 0 && offset == 0) {
+            targetList.setSelectionFromTop(0, 0)
+        } else {
+            targetList.setSelectionFromTop(position, offset)
+        }
+    }
+
     private fun rows(newRows: List<Row>, keepScroll: Boolean = false, transient: Boolean = false) {
         val list = list ?: return
         val currentAdapter = adapter ?: return
@@ -4231,16 +4324,16 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val headers = list.headerViewsCount
         if (position != null && newRows.isNotEmpty()) {
             if (position.index < headers) {
-                list.setSelectionFromTop(position.index, position.offset)
+                restoreListSelection(list, position.index, position.offset)
             } else {
                 val anchor = (position.index - headers).coerceIn(newRows.indices)
                 val id = position.trackId
                 val target = if (id == null || (newRows[anchor] as? Row.Music)?.track?.id == id) anchor
                 else newRows.indices.asSequence().filter { (newRows[it] as? Row.Music)?.track?.id == id }
                     .minByOrNull { kotlin.math.abs(it - anchor) } ?: anchor
-                list.setSelectionFromTop(target + headers, position.offset)
+                restoreListSelection(list, target + headers, position.offset)
             }
-        } else list.setSelection(0)
+        } else restoreListSelection(list, 0, 0)
         if (route.screen == Screen.HOME) list.post { syncHomeWaveBackdrop() }
         if (selecting) updateSelectionBar()
     }
@@ -5432,6 +5525,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     reopenSettings = true
                     recreate()
                 }
+                line("Темы оформления", activeThemeSummary(), chevron = true) {
+                    push(Screen.THEMES)
+                }
                 line("Иконка приложения", AppIconManager.current(this@MainActivity).displayTitle, chevron = true) {
                     push(Screen.APP_ICON)
                 }
@@ -5589,6 +5685,57 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 else -> Unit
             }
         }
+    }
+
+    private fun themePageFor(screen: Screen): ThemePage = when (screen) {
+        Screen.HOME -> ThemePage.HOME
+        Screen.SEARCH -> ThemePage.SEARCH
+        Screen.LIBRARY -> ThemePage.LIBRARY
+        else -> ThemePage.DETAILS
+    }
+
+    private fun activeThemeSummary(): String {
+        val state = ThemeStore.state.value
+        val hasCustomPage = ThemePage.entries.any { state.configFor(it).skinOverride != null }
+        return if (hasCustomPage) "${state.globalSkin.title} · по разделам" else state.globalSkin.title
+    }
+
+    private fun applyAppTheme(state: AppThemeState, screen: Screen = route.screen) {
+        val resolved = state.resolve(themePageFor(screen))
+        appThemeBackdrop?.bind(resolved)
+        appThemeBackdrop?.setActive(playerPanel == null && videoPanel == null)
+        val p = controller
+        appThemeBackdrop?.setPlaying(p != null && (p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING)))
+        homeWaveBackdrop?.alpha = if (resolved.active) 0.55f else 1f
+        if (::content.isInitialized) {
+            content.setBackgroundColor(if (resolved.active) Color.TRANSPARENT else ui.palette.background)
+        }
+        bottomEdgeBlur?.background = GradientDrawable(
+            GradientDrawable.Orientation.BOTTOM_TOP,
+            intArrayOf(
+                ColorUtils.setAlphaComponent(
+                    if (resolved.active) resolved.spec.dimColor else ui.palette.background,
+                    if (ui.palette.light) 190 else 210,
+                ),
+                Color.TRANSPARENT,
+            ),
+        )
+    }
+
+    private fun themeSettings() {
+        val body = settingsBody ?: return
+        val scroll = settingsScroll
+        val builder = themeSettingsBuilder ?: ThemeSettingsBuilder(
+            activity = this,
+            ui = ui,
+            body = body,
+            playbackMotion = playbackMotion,
+            onRecreateNeeded = {
+                reopenThemes = true
+                recreate()
+            },
+        ).also { themeSettingsBuilder = it }
+        builder.render(scroll?.scrollY ?: 0, scroll)
     }
 
     private fun appIconSettings() {
@@ -5762,8 +5909,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun changes() {
         rows(listOf(
             heading("Tune ${BuildConfig.VERSION_NAME}"),
-            note("SoundCloud теперь работает без VPN благодаря прокси и быстрой многопоточной загрузке фрагментами. Удалён неработающий источник YouTube Music."),
+            note("Добавлены темы оформления с многослойным параллаксом и индивидуальными настройками для каждой страницы и полноэкранного плеера, живой видеофон Aquarium и сияние глаз под музыку в Night of Knights. Исправлены возврат обложки при закрытии текста с видеообложкой, прокрутка на главной и учёт истории прослушивания при запуске из коллекции."),
             heading("В прошлых версиях"),
+            note("SoundCloud теперь работает без VPN благодаря прокси и быстрой многопоточной загрузке фрагментами. Удалён неработающий источник YouTube Music."),
             note("Добавлены выбор иконки приложения («Tune», «Tune Альтернатива» и «Без цензуры»), настройка кнопок нижней панели плеера с прокруткой и кнопкой добавления в плейлист, видеофон треков в полноэкранном плеере и защита от случайного дизлайка на экране блокировки. Исправлены длительность и перемотка треков с внешних источников, показ встроенных обложек и бесконечные повторы ошибок загрузки (с копированием названия)."),
             note("Добавлены интеграция ВКонтакте (вход в настройках), просмотр и выбор всех найденных вариантов трека с постоянным сохранением (работает для любых треков, в том числе скачанных и в офлайн-режиме) и кэшированием списка, а также параллельный поиск по нескольким площадкам. Исправлены кроссфейд, история прослушиваний, галочки и автоскачивание плейлистов. Для SoundCloud и YouTube Music может понадобиться VPN или прокси."),
             note("Добавлен плейлист «Чарт» на вкладку «Тренды», копирование «Исполнитель — Название» (в меню трека и долгим нажатием в плеере), офлайн-поиск и показ скачанных треков на странице исполнителя без интернета. Исправлены вылет полноэкранного плеера в офлайн-режиме и полоса буферизации скачанных треков. Появилось воспроизведение, кэширование и скачивание недоступных треков через другие сервисы (экспериментально: работает без VPN, но срабатывает не для всех треков и иногда может подобрать другую версию; отключается в настройках)."),
@@ -6469,6 +6617,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         closingPlayer?.let { view -> view.animate().cancel(); root.removeView(view) }
         closingPlayer = null
         playerPanel = PlayerPanel(this).also {
+            appThemeBackdrop?.setActive(false)
             content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             bottomDock?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             root.addView(it.view, FrameLayout.LayoutParams(-1, -1))
@@ -6502,6 +6651,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             root.removeView(panel.view)
         }
         if (route.screen == Screen.HOME) waveHead?.resumeGlow()
+        appThemeBackdrop?.setActive(true)
         reattachToast()
         updateSystemBars()
     }
@@ -6536,6 +6686,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
     override fun onStop() {
         playbackMotion.stop()
         videoPanel?.pause()
+        appThemeBackdrop?.setActive(false)
+        themeSettingsBuilder?.onPause()
         playerPanel?.onActivityPause()
         if (!isChangingConfigurations) {
             AppIconManager.applyPendingIfNeeded(this)
@@ -6546,6 +6698,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
     override fun onStart() {
         super.onStart()
         playbackMotion.start()
+        appThemeBackdrop?.setActive(playerPanel == null && videoPanel == null)
+        themeSettingsBuilder?.onResume()
         playerPanel?.onActivityResume()
         checkForUpdates()
         if (!store.offline) lifecycleScope.launch { store.refreshCatalogOnResume() }
@@ -6620,6 +6774,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 else QueueItems.track(player.getMediaItemAt(index))
             miniPager.bind(adjacent(player?.previousMediaItemIndex), track, adjacent(player?.nextMediaItemIndex))
             val playing = controller?.let { it.isPlaying || it.playWhenReady && it.playbackState == Player.STATE_BUFFERING } == true
+            appThemeBackdrop?.setPlaying(playing)
             setIcon(miniToggle, if (playing) Symbol.PAUSE else Symbol.PLAY, if (playing) "Пауза" else "Воспроизвести")
             miniToggle.alpha = if (controller?.playbackState == Player.STATE_BUFFERING) .55f else 1f
             val liked = track.id in store.likes.value
@@ -6653,6 +6808,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         toastPill = null
         videoPanel?.release()
         playerPanel?.release()
+        themeSettingsBuilder?.release()
+        themeSettingsBuilder = null
+        appThemeBackdrop?.release()
+        appThemeBackdrop = null
         controller?.removeListener(this)
         controllerFuture?.let(MediaController::releaseFuture)
         super.onDestroy()

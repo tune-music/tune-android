@@ -850,6 +850,21 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 }
 
+internal fun normalizePlayContext(source: PlayContext, uid: String?): Triple<String, String?, String?> = when (source.kind) {
+    "radio" -> Triple("radio", source.item, null)
+    "playlist" -> Triple("playlist", source.item, source.item)
+    "album" -> Triple("album", source.item, null)
+    "artist" -> Triple("artist", source.item, null)
+    "search" -> Triple("search", source.item, null)
+    "various" -> if (source.name == "Мне нравится" && !uid.isNullOrBlank()) {
+        val likesId = "$uid:3"
+        Triple("playlist", likesId, likesId)
+    } else {
+        Triple("other", null, null)
+    }
+    else -> Triple("other", null, null)
+}
+
 private class Listen(val track: Track, val source: PlayContext, val api: MusicApi?, val uid: String?, var position: Long) {
     private val id = UUID.randomUUID().toString()
     private val start = MusicApi.now()
@@ -858,14 +873,20 @@ private class Listen(val track: Track, val source: PlayContext, val api: MusicAp
     var seek = false
     var pause = false
 
-    fun report(first: Boolean): JSONObject = JSONObject().put("playId", id).put("from", MusicApi.FROM)
-        .put("trackId", track.id).put("albumId", track.album?.id).put("timestamp", MusicApi.now())
-        .put("startTimestamp", start).put("totalPlayedSeconds", if (first) 0.0 else played / 1000.0)
-        .put("endPositionSeconds", if (first) 0.0 else position.coerceAtLeast(0) / 1000.0)
-        .put("trackLengthSeconds", track.duration / 1000.0).put("context", source.kind)
-        .put("contextItem", source.item ?: JSONObject.NULL).put("addTracksToPlayerTime", added)
-        .put("seek", seek).put("pause", pause).put("fromCache", false).put("isRestored", false)
-        .put("audioAuto", "none").put("audioOutputType", "Speaker").put("isRepeated", false)
-        .put("isLivePlayableIndex", source.wave != null).put("radioSessionId", source.wave).put("batchId", track.batch)
-        .also { if (!first) it.put("maxPlayerStage", "play") }
+    fun report(first: Boolean): JSONObject {
+        val (apiContext, apiItem, playlistId) = normalizePlayContext(source, uid)
+        return JSONObject().put("playId", id).put("from", MusicApi.FROM)
+            .put("trackId", track.id).put("albumId", track.album?.id).put("timestamp", MusicApi.now())
+            .put("startTimestamp", start).put("totalPlayedSeconds", if (first) 0.0 else played / 1000.0)
+            .put("endPositionSeconds", if (first) 0.0 else position.coerceAtLeast(0) / 1000.0)
+            .put("trackLengthSeconds", track.duration / 1000.0).put("context", apiContext)
+            .put("contextItem", apiItem ?: JSONObject.NULL).put("addTracksToPlayerTime", added)
+            .put("seek", seek).put("pause", pause).put("fromCache", false).put("isRestored", false)
+            .put("audioAuto", "none").put("audioOutputType", "Speaker").put("isRepeated", false)
+            .put("isLivePlayableIndex", source.wave != null).put("radioSessionId", source.wave).put("batchId", track.batch)
+            .also { obj ->
+                if (playlistId != null) obj.put("playlistId", playlistId)
+                if (!first) obj.put("maxPlayerStage", "play")
+            }
+    }
 }

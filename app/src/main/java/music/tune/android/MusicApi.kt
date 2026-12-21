@@ -1446,14 +1446,29 @@ internal fun mergeCatalogHistory(
 
     val effectiveRemoteTimes = HashMap<String, Long>(remoteTimes)
     val remoteRawDays = HashMap<String, MutableList<java.time.LocalDate?>>()
-    for ((id, rawDate, _) in remote) {
+    val remoteFirstIndex = HashMap<String, Int>()
+    val remoteParsedDates = remote.mapIndexed { idx, (id, rawDate, _) ->
         val rawParsed = rawDate?.takeIf { it.isNotBlank() }?.let { optional { java.time.LocalDate.parse(it) } }
         remoteRawDays.getOrPut(id) { mutableListOf() }.add(rawParsed)
+        remoteFirstIndex.putIfAbsent(id, idx)
+        rawParsed
     }
     val matchedInRemote = HashSet<String>()
+    val replayedIds = HashSet<String>()
     for ((catId, catTs) in catalog) {
         val days = remoteRawDays[catId] ?: continue
         val catLocalDate = java.time.Instant.ofEpochSecond(catTs).atZone(zone).toLocalDate()
+        val firstIdx = remoteFirstIndex[catId] ?: Int.MAX_VALUE
+        val replayedAboveRemote = firstIdx > 0 && (0 until firstIdx).any { idx ->
+            val earlierTs = remoteTimes[remote[idx].first]
+            val earlierDay = remoteParsedDates[idx]
+            (earlierTs != null && earlierTs < catTs) ||
+                (earlierDay != null && java.time.temporal.ChronoUnit.DAYS.between(earlierDay, catLocalDate) > 1)
+        }
+        if (replayedAboveRemote) {
+            replayedIds.add(catId)
+            continue
+        }
         val matchesDay = days.any { rd ->
             rd == null || kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(rd, catLocalDate)) <= 1
         }
@@ -1467,7 +1482,7 @@ internal fun mergeCatalogHistory(
     val usedTimes = HashSet<String>()
     val items = remote.map { (id, rawDate, source) ->
         val rawParsed = rawDate?.takeIf { it.isNotBlank() }?.let { optional { java.time.LocalDate.parse(it) } }
-        val localTs = if (usedTimes.add(id)) {
+        val localTs = if (id !in replayedIds && usedTimes.add(id)) {
             effectiveRemoteTimes[id]?.takeIf { ts ->
                 val localDate = java.time.Instant.ofEpochSecond(ts).atZone(zone).toLocalDate()
                 rawParsed == null || kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(rawParsed, localDate)) <= 1

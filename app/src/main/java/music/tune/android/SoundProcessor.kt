@@ -45,17 +45,30 @@ internal data class PcmTuning(
     val active = preamp != 1f || reverb > 0f || eightD || gains.any { it != 0f }
 }
 
+internal data class ReactiveAudioSample(
+    val level: Float,
+    val bass: Float,
+    val beat: Float,
+    val live: Boolean,
+)
+
 internal object AudioMeter {
     @Volatile private var level = 0f
     @Volatile private var bass = 0f
+    @Volatile private var beat = 0f
     @Volatile private var updatedNs = 0L
     private var bassFilter = 0f
+    private var slowBass = 0f
+    private var slowLevel = 0f
 
     fun reset() {
         level = 0f
         bass = 0f
+        beat = 0f
         updatedNs = 0L
         bassFilter = 0f
+        slowBass = 0f
+        slowLevel = 0f
     }
 
     fun sample(buffer: ByteBuffer, channels: Int) {
@@ -88,8 +101,16 @@ internal object AudioMeter {
         if (count == 0) return
         val rms = sqrt(sumSq / count).toFloat()
         val bassRms = sqrt(bassSq / count).toFloat()
-        level = (rms * 2.8f).coerceIn(0f, 1f)
-        bass = (bassRms * 3.6f).coerceIn(0f, 1f)
+        val nextLevel = (rms * 2.8f).coerceIn(0f, 1f)
+        val nextBass = (bassRms * 3.6f).coerceIn(0f, 1f)
+        val bassFlux = (nextBass - slowBass * 1.10f - 0.035f).coerceAtLeast(0f)
+        val levelFlux = (nextLevel - slowLevel * 1.10f - 0.035f).coerceAtLeast(0f)
+        val rawBeat = (bassFlux * 3.0f + levelFlux * 1.7f).coerceIn(0f, 1f)
+        beat = maxOf(rawBeat, beat * 0.72f)
+        slowBass += (nextBass - slowBass) * 0.14f
+        slowLevel += (nextLevel - slowLevel) * 0.14f
+        level = nextLevel
+        bass = nextBass
         updatedNs = System.nanoTime()
     }
 
@@ -99,6 +120,14 @@ internal object AudioMeter {
             return Triple(0f, 0f, false)
         }
         return Triple(level, bass, true)
+    }
+
+    fun reactiveSnapshot(): ReactiveAudioSample {
+        val stamp = updatedNs
+        if (stamp == 0L || (System.nanoTime() - stamp) >= 280_000_000L) {
+            return ReactiveAudioSample(0f, 0f, 0f, false)
+        }
+        return ReactiveAudioSample(level, bass, beat, true)
     }
 }
 

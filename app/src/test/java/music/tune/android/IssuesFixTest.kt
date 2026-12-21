@@ -314,6 +314,41 @@ class IssuesFixTest {
         assertEquals("Моя волна", merged["200"]?.second)
         assertEquals("Каталог Tune", merged["9000000001"]?.second)
         assertEquals("Поиск", merged["100"]?.second)
+
+        val replayed = mergeCatalogHistory(
+            remote = listOf(
+                Triple("W", "2026-12-15", "Моя волна"),
+                Triple("A", "2026-12-15", "Мне нравится"),
+            ),
+            catalog = listOf("A" to (baseTs + 300), "W" to baseTs),
+            limit = 10,
+            catalogSource = "Каталог Tune",
+            zone = tz,
+            remoteTimes = mapOf("W" to baseTs, "A" to (baseTs + 300)),
+            localSources = mapOf("A" to "Мне нравится", "W" to "Моя волна"),
+        )
+        assertEquals(listOf("A", "W"), replayed.keys.toList())
+        assertEquals("Мне нравится", replayed["A"]?.second)
+    }
+
+    @Test
+    fun normalizePlayContextMapsLikesToPlaylist() {
+        assertEquals(
+            Triple("playlist", "42:3", "42:3"),
+            normalizePlayContext(PlayContext("playlist", "42:3", "Мне нравится"), "42"),
+        )
+        assertEquals(
+            Triple("playlist", "42:3", "42:3"),
+            normalizePlayContext(PlayContext("various", null, "Мне нравится"), "42"),
+        )
+        assertEquals(
+            Triple("other", null, null),
+            normalizePlayContext(PlayContext("various", null, "Скачанные треки"), "42"),
+        )
+        assertEquals(
+            Triple("radio", "user:onyourwave", null),
+            normalizePlayContext(PlayContext("radio", "user:onyourwave", "Моя волна"), "42"),
+        )
     }
 
     @Test
