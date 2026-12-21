@@ -376,6 +376,8 @@ internal class ThemeBackdropView(
     private var displayX = 0f
     private var displayY = 0f
     private var scrollOffsetPx = 0f
+    private var displayScrollPx = 0f
+    private var particleTimeSec = 0.0
     private var lastFrameNanos = 0L
     private var lastParticleDrawMs = 0L
     private var frameScheduled = false
@@ -437,6 +439,7 @@ internal class ThemeBackdropView(
         var tiltX = 0f
         var tiltY = 0f
         var scrollPx = 0f
+        var timeSec = 0.0
 
         override fun onDraw(canvas: Canvas) {
             val bmp = sprite ?: return
@@ -444,7 +447,7 @@ internal class ThemeBackdropView(
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
-            val sec = (SystemClock.uptimeMillis() % 600_000L) / 1000f
+            val sec = timeSec
             val side = min(w, h)
             val shiftBase = side * 0.095f * parallax
             val halfW = bmp.width * 0.5f
@@ -458,12 +461,12 @@ internal class ThemeBackdropView(
                 val px = tiltX * shiftBase * depth
                 val py = tiltY * shiftBase * depth - (scrollPx * 0.08f * depth * parallax).coerceIn(-h * 0.12f, h * 0.12f)
                 val period = when (kind) {
-                    ThemeParticleKind.BUBBLES -> 14f + hash(n) * 14f
-                    ThemeParticleKind.PETALS -> 10f + hash(n) * 11f
-                    ThemeParticleKind.MIST -> 18f + hash(n) * 16f
-                    ThemeParticleKind.NONE -> 16f
+                    ThemeParticleKind.BUBBLES -> 14.0 + hash(n) * 14.0
+                    ThemeParticleKind.PETALS -> 10.0 + hash(n) * 11.0
+                    ThemeParticleKind.MIST -> 18.0 + hash(n) * 16.0
+                    ThemeParticleKind.NONE -> 16.0
                 }
-                val phase = frac(sec / period + hash(n + 7f))
+                val phase = fracD(sec / period + hash(n + 7f)).toFloat()
                 val sway = (hash(n + 3f) * 2f - 1f) * 0.09f * w
                 val cx: Float
                 val cy: Float
@@ -483,8 +486,9 @@ internal class ThemeBackdropView(
                         scale = (side * 0.00068f) * (0.6f + hash(n + 11f) * 1.1f) * (0.78f + depth * 0.30f)
                     }
                     ThemeParticleKind.MIST -> {
-                        cx = frac(hash(n + 5f) + phase * 0.25f) * w + px
-                        cy = hash(n + 13f) * h + sin(phase * 6.283f) * h * 0.04f + py
+                        val drift = fracD(sec / (period * 4.0) + hash(n + 5f)).toFloat()
+                        cx = (drift * 1.16f - 0.08f) * w + px
+                        cy = hash(n + 13f) * h + sin((sec * (6.2831853 / period) + hash(n + 7f) * 6.2831853)).toFloat() * h * 0.04f + py
                         rot = 0f
                         scale = (side * 0.00080f) * (0.65f + hash(n + 11f) * 1.25f) * (0.8f + depth * 0.25f)
                     }
@@ -502,6 +506,7 @@ internal class ThemeBackdropView(
 
         private fun hash(n: Float): Float = frac(sin(n * 127.1f + 311.7f) * 43758.5453f)
         private fun frac(x: Float): Float = x - floor(x)
+        private fun fracD(x: Double): Double = x - floor(x)
     }
 
     init {
@@ -582,9 +587,8 @@ internal class ThemeBackdropView(
     fun setScrollOffset(px: Float) {
         if (abs(scrollOffsetPx - px) < 0.5f) return
         scrollOffsetPx = px
-        particlesView.scrollPx = px
         if (resolved?.active == true) {
-            applyTransforms()
+            scheduleNextFrame()
         }
     }
 
@@ -642,25 +646,38 @@ internal class ThemeBackdropView(
         val targetX = ThemeParallaxMotion.targetX
         val targetY = ThemeParallaxMotion.targetY
         val tiltDelta = abs(targetX - displayX) + abs(targetY - displayY)
-        val needMotionFrame = parallaxActive && tiltDelta > 0.0012f
-        if (needMotionFrame) {
+        val scrollDelta = abs(scrollOffsetPx - displayScrollPx)
+        val needTiltFrame = parallaxActive && tiltDelta > 0.0012f
+        val needScrollFrame = parallaxActive && scrollDelta > 0.5f
+        val needMotionFrame = needTiltFrame || needScrollFrame
+        if (needTiltFrame) {
             val k = 1f - exp(-dt * 12f)
             displayX += (targetX - displayX) * k
             displayY += (targetY - displayY) * k
-            applyTransforms()
         } else if (parallaxActive && (displayX != targetX || displayY != targetY)) {
             displayX = targetX
             displayY = targetY
+        }
+        if (needScrollFrame) {
+            val sk = 1f - exp(-dt * 14f)
+            displayScrollPx += (scrollOffsetPx - displayScrollPx) * sk
+        } else if (parallaxActive && displayScrollPx != scrollOffsetPx) {
+            displayScrollPx = scrollOffsetPx
+        }
+        if (needMotionFrame || (parallaxActive && (displayX != targetX || displayY != targetY))) {
             applyTransforms()
         }
 
         val needParticles = theme.config.particles && theme.spec.particleKind != ThemeParticleKind.NONE
         if (needParticles) {
+            particleTimeSec += dt.toDouble()
+            particlesView.timeSec = particleTimeSec
             val nowMs = SystemClock.uptimeMillis()
-            if (tiltDelta > 0.004f || nowMs - lastParticleDrawMs >= 32L) {
+            if (tiltDelta > 0.004f || scrollDelta > 0.5f || nowMs - lastParticleDrawMs >= 32L) {
                 lastParticleDrawMs = nowMs
                 particlesView.tiltX = displayX
                 particlesView.tiltY = displayY
+                particlesView.scrollPx = displayScrollPx
                 particlesView.invalidate()
             }
         }
@@ -686,7 +703,8 @@ internal class ThemeBackdropView(
         if (w <= 0f || h <= 0f) return
         val p = theme.config.parallax
         val maxShift = min(w, h) * 0.048f * p
-        val scrollShift = (scrollOffsetPx * 0.05f * p).coerceIn(-h * 0.06f, h * 0.06f)
+        val scrollShift = (displayScrollPx * 0.05f * p).coerceIn(-h * 0.06f, h * 0.06f)
+        particlesView.scrollPx = displayScrollPx
 
         // Opposite-sign parallax between background (-0.65x) and foreground cutout (+0.85x) for genuine 3D depth on the artwork.
         val bgScale = 1f + 0.14f * p

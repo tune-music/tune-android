@@ -1128,6 +1128,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (current.screen == Screen.HOME) clipChildren = false
                 isNestedScrollingEnabled = true
                 setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+                    private var lastFirst = -1
+                    private var lastTop = 0
+                    private var trackedScroll = 0f
+
                     override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) {
                         if (current.screen == Screen.SEARCH &&
                             state == android.widget.AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL &&
@@ -1136,9 +1140,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         }
                     }
                     override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
-                        val firstTop = view.getChildAt(0)?.top ?: 0
-                        val approxScroll = (first * ui.dp(120) - firstTop).coerceAtLeast(0).toFloat()
-                        appThemeBackdrop?.setScrollOffset(approxScroll)
+                        val firstChild = view.getChildAt(0)
+                        if (firstChild != null) {
+                            val top = firstChild.top
+                            if (first == 0 && top >= view.paddingTop) {
+                                trackedScroll = 0f
+                            } else if (lastFirst == first) {
+                                trackedScroll = (trackedScroll + (lastTop - top)).coerceAtLeast(0f)
+                            }
+                            lastFirst = first
+                            lastTop = top
+                            appThemeBackdrop?.setScrollOffset(trackedScroll)
+                        }
                         if (current.screen == Screen.HOME) syncHomeWaveBackdrop()
                         if (current.screen in HEADER_FADE_SCREENS) {
                             updateHeaderTitle(current, view, first)
