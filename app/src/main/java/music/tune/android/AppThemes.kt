@@ -82,9 +82,11 @@ internal enum class ThemePage(val code: String, val title: String) {
 
 internal data class SkinSpec(
     val posterRes: Int,
+    val foregroundRes: Int,
     val eyesMaskRes: Int,
     val focusX: Float,
     val focusY: Float,
+    val videoFocusX: Float,
     val saturation: Float,
     val contrast: Float,
     val vignetteCenterX: Float,
@@ -107,9 +109,11 @@ internal data class SkinSpec(
 internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
     TuneSkin.CLASSIC -> SkinSpec(
         posterRes = 0,
+        foregroundRes = 0,
         eyesMaskRes = 0,
         focusX = 0.5f,
         focusY = 0.5f,
+        videoFocusX = 0.5f,
         saturation = 1f,
         contrast = 1f,
         vignetteCenterX = 0.5f,
@@ -130,14 +134,16 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
     )
     TuneSkin.AQUARIUM -> SkinSpec(
         posterRes = R.drawable.theme_aquarium,
+        foregroundRes = R.drawable.theme_aquarium_fg,
         eyesMaskRes = 0,
-        focusX = 0.4f,
+        focusX = 0.5f,
         focusY = 0.5f,
-        saturation = 0.8f,
+        videoFocusX = 0.40f,
+        saturation = 0.88f,
         contrast = 1.05f,
-        vignetteCenterX = 0.45f,
-        vignetteCenterY = 0.35f,
-        vignetteEdge = 0.35f,
+        vignetteCenterX = 0.5f,
+        vignetteCenterY = 0.45f,
+        vignetteEdge = 0.28f,
         dimColor = 0xff031e28.toInt(),
         panelColor = 0xff062e3a.toInt(),
         accentColor = 0xff3fe0d0.toInt(),
@@ -145,7 +151,7 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
         aeroSheen = 0f,
         particleKind = ThemeParticleKind.BUBBLES,
         particleColor = 0xffa1fff0.toInt(),
-        particleCount = 18,
+        particleCount = 16,
         eyesReactive = false,
         hasLiveVideo = true,
         particlesLabel = "Пузыри",
@@ -153,14 +159,16 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
     )
     TuneSkin.EVERYTHING_WILL_FREEZE -> SkinSpec(
         posterRes = R.drawable.theme_everything_will_freeze,
+        foregroundRes = R.drawable.theme_everything_will_freeze_fg,
         eyesMaskRes = 0,
         focusX = 0.5f,
-        focusY = 0.42f,
+        focusY = 0.5f,
+        videoFocusX = 0.5f,
         saturation = 0f,
         contrast = 1.12f,
         vignetteCenterX = 0.5f,
-        vignetteCenterY = 0.42f,
-        vignetteEdge = 0.42f,
+        vignetteCenterY = 0.48f,
+        vignetteEdge = 0.36f,
         dimColor = 0xff080808.toInt(),
         panelColor = 0xff101010.toInt(),
         accentColor = 0xffeeeeee.toInt(),
@@ -168,7 +176,7 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
         aeroSheen = 0f,
         particleKind = ThemeParticleKind.MIST,
         particleColor = 0xffe4e4e4.toInt(),
-        particleCount = 16,
+        particleCount = 14,
         eyesReactive = false,
         hasLiveVideo = false,
         particlesLabel = "Снежная дымка",
@@ -176,14 +184,16 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
     )
     TuneSkin.FRUTIGER_AERO -> SkinSpec(
         posterRes = R.drawable.theme_frutiger_aero,
+        foregroundRes = R.drawable.theme_frutiger_aero_fg,
         eyesMaskRes = 0,
-        focusX = 0.72f,
-        focusY = 0.85f,
-        saturation = 1.1f,
+        focusX = 0.5f,
+        focusY = 0.5f,
+        videoFocusX = 0.5f,
+        saturation = 1.08f,
         contrast = 1.02f,
-        vignetteCenterX = 0.7f,
-        vignetteCenterY = 0.2f,
-        vignetteEdge = 0.18f,
+        vignetteCenterX = 0.6f,
+        vignetteCenterY = 0.25f,
+        vignetteEdge = 0.16f,
         dimColor = 0xff063060.toInt(),
         panelColor = 0xff0c4682.toInt(),
         accentColor = 0xff2fb5ff.toInt(),
@@ -191,7 +201,7 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
         aeroSheen = 1f,
         particleKind = ThemeParticleKind.BUBBLES,
         particleColor = 0xffa1e0ff.toInt(),
-        particleCount = 18,
+        particleCount = 16,
         eyesReactive = false,
         hasLiveVideo = false,
         particlesLabel = "Пузыри",
@@ -199,14 +209,16 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
     )
     TuneSkin.KOKOU_NO_SOUSEI -> SkinSpec(
         posterRes = R.drawable.theme_kokou_no_sousei,
+        foregroundRes = R.drawable.theme_kokou_no_sousei_fg,
         eyesMaskRes = 0,
         focusX = 0.5f,
-        focusY = 0.38f,
-        saturation = 0.95f,
+        focusY = 0.5f,
+        videoFocusX = 0.5f,
+        saturation = 0.96f,
         contrast = 1.06f,
         vignetteCenterX = 0.5f,
-        vignetteCenterY = 0.4f,
-        vignetteEdge = 0.35f,
+        vignetteCenterY = 0.48f,
+        vignetteEdge = 0.34f,
         dimColor = 0xff0b0c11.toInt(),
         panelColor = 0xff0e111a.toInt(),
         accentColor = 0xffbdccd8.toInt(),
@@ -214,7 +226,7 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
         aeroSheen = 0.35f,
         particleKind = ThemeParticleKind.MIST,
         particleColor = 0xffc8d8e6.toInt(),
-        particleCount = 18,
+        particleCount = 16,
         eyesReactive = false,
         hasLiveVideo = false,
         particlesLabel = "Кристальная пыль",
@@ -222,14 +234,16 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
     )
     TuneSkin.NIGHT_OF_KNIGHTS -> SkinSpec(
         posterRes = R.drawable.theme_night_of_knights,
+        foregroundRes = R.drawable.theme_night_of_knights_fg,
         eyesMaskRes = R.drawable.theme_night_of_knights_eyes,
-        focusX = 0.75f,
-        focusY = 0.25f,
-        saturation = 1.05f,
+        focusX = 0.5f,
+        focusY = 0.46f,
+        videoFocusX = 0.5f,
+        saturation = 1.06f,
         contrast = 1.06f,
-        vignetteCenterX = 0.7f,
-        vignetteCenterY = 0.3f,
-        vignetteEdge = 0.45f,
+        vignetteCenterX = 0.5f,
+        vignetteCenterY = 0.35f,
+        vignetteEdge = 0.38f,
         dimColor = 0xff040612.toInt(),
         panelColor = 0xff0c1230.toInt(),
         accentColor = 0xffff2d55.toInt(),
@@ -237,7 +251,7 @@ internal fun skinSpec(skin: TuneSkin): SkinSpec = when (skin) {
         aeroSheen = 0f,
         particleKind = ThemeParticleKind.PETALS,
         particleColor = 0xffff4a6a.toInt(),
-        particleCount = 22,
+        particleCount = 18,
         eyesReactive = true,
         hasLiveVideo = false,
         particlesLabel = "Лепестки",
@@ -448,6 +462,7 @@ internal object ThemeStore {
     private const val MIN_VIDEO_BYTES = 1024L * 1024L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var appContext: Context? = null
     private var prefs: SharedPreferences? = null
     private var downloadJob: Job? = null
 
@@ -458,12 +473,15 @@ internal object ThemeStore {
     val aquariumVideoStatus: StateFlow<ThemeVideoStatus> = _aquariumVideoStatus.asStateFlow()
 
     fun init(context: Context) {
+        val ctx = context.applicationContext
+        appContext = ctx
         if (prefs == null) {
-            val sp = context.applicationContext.getSharedPreferences("tune", Context.MODE_PRIVATE)
+            val sp = ctx.getSharedPreferences("tune", Context.MODE_PRIVATE)
             prefs = sp
             _state.value = AppThemeState.fromJson(sp.getString(PREF_KEY, null))
         }
-        refreshVideoStatus(context)
+        refreshVideoStatus(ctx)
+        maybeTriggerAquariumDownload(_state.value)
     }
 
     fun loadFromPreferences(sp: SharedPreferences) {
@@ -577,5 +595,19 @@ internal object ThemeStore {
     private fun commit(next: AppThemeState) {
         _state.value = next
         prefs?.edit()?.putString(PREF_KEY, next.toJson())?.apply()
+        maybeTriggerAquariumDownload(next)
+    }
+
+    private fun maybeTriggerAquariumDownload(next: AppThemeState) {
+        val ctx = appContext ?: return
+        if (isAquariumVideoReady(ctx)) return
+        if (_aquariumVideoStatus.value !is ThemeVideoStatus.Idle) return
+        val needsVideo = ThemePage.entries.any { page ->
+            val resolved = next.resolve(page)
+            resolved.active && resolved.skin == TuneSkin.AQUARIUM && resolved.config.liveVideo
+        }
+        if (needsVideo) {
+            ensureAquariumVideo(ctx)
+        }
     }
 }

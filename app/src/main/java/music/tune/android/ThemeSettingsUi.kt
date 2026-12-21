@@ -1,6 +1,5 @@
 package music.tune.android
 
-import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
@@ -8,7 +7,6 @@ import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.ShapeDrawable
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -27,8 +25,6 @@ internal class ThemeSettingsBuilder(
 ) {
     private var selectedScope: ThemePage? = null // null = общая тема
     private var previewBackdrop: ThemeBackdropView? = null
-    private var previewLabel: TextView? = null
-    private var previewSubtitle: TextView? = null
     private var videoStatusLine: TextView? = null
 
     fun render(savedScrollY: Int, scrollView: View?) {
@@ -42,9 +38,22 @@ internal class ThemeSettingsBuilder(
         val previewPage = activeScope ?: ThemePage.HOME
         val previewResolved = state.resolve(previewPage)
 
-        // Живой предпросмотр с настоящим многослойным параллаксом.
-        val previewFrame = FrameLayout(activity).apply {
-            background = ui.shape(ui.palette.panel, 18)
+        // Вертикальный макет экрана телефона с живым многослойным параллаксом.
+        val phoneWrap = ui.column().apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(4))
+        }
+        val phoneBezel = FrameLayout(activity).apply {
+            background = GradientDrawable().apply {
+                setColor(0xff0b0b0e.toInt())
+                cornerRadius = ui.dp(28).toFloat()
+                setStroke(ui.dp(3), 0xff303036.toInt())
+            }
+            setPadding(ui.dp(5), ui.dp(5), ui.dp(5), ui.dp(5))
+            elevation = ui.dp(10).toFloat()
+        }
+        val phoneScreen = FrameLayout(activity).apply {
+            background = ui.shape(if (previewResolved.active) previewResolved.spec.dimColor else ui.palette.background, 23)
             clipToOutline = true
         }
         val backdrop = ThemeBackdropView(activity, playbackMotion).apply {
@@ -52,64 +61,47 @@ internal class ThemeSettingsBuilder(
             setPlaying(activity.controller?.isPlaying == true)
         }
         previewBackdrop = backdrop
-        previewFrame.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
-        if (!previewResolved.active) {
-            previewFrame.addView(View(activity).apply {
-                background = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(if (ui.palette.light) 0xffe8e8e8.toInt() else 0xff1e1e1e.toInt(), ui.palette.background),
-                )
-            }, FrameLayout.LayoutParams(-1, -1))
-        }
-        val sampleChrome = ui.column().apply {
-            setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
-            val label = ui.line(
-                activeScope?.title ?: "Главная · предпросмотр",
-                12,
-                if (previewResolved.active) 0xcceef4ff.toInt() else ui.palette.muted,
-                bold = true,
-            )
-            previewLabel = label
-            addView(label)
-            addView(ui.space(4))
-            val subtitle = ui.line(
-                previewResolved.skin.title,
-                19,
-                if (previewResolved.active) Color.WHITE else ui.palette.text,
-                bold = true,
-            )
-            previewSubtitle = subtitle
-            addView(subtitle)
-            addView(View(activity), LinearLayout.LayoutParams(1, 0, 1f))
-            addView(ui.row().apply {
-                background = ui.shape(
-                    if (previewResolved.active) ColorUtils.setAlphaComponent(previewResolved.spec.panelColor, 185)
-                    else ColorUtils.setAlphaComponent(ui.palette.lifted, 210),
-                    14,
-                )
-                setPadding(ui.dp(12), ui.dp(9), ui.dp(12), ui.dp(9))
-                addView(View(activity).apply {
-                    background = ui.shape(
-                        if (previewResolved.active) previewResolved.spec.accentColor else ui.palette.accent,
-                        8,
-                    )
-                }, LinearLayout.LayoutParams(ui.dp(34), ui.dp(34)).apply { marginEnd = ui.dp(10) })
-                addView(ui.column().apply {
-                    addView(ui.line("Моя волна", 14, if (previewResolved.active) Color.WHITE else ui.palette.text, bold = true))
-                    addView(ui.line("Наклоняйте устройство для параллакса", 12, if (previewResolved.active) 0xb8ffffff.toInt() else ui.palette.muted))
-                }, ui.weight())
-            }, ui.full())
-        }
-        previewFrame.addView(sampleChrome, FrameLayout.LayoutParams(-1, -1))
-        body.addView(previewFrame, ui.full(196).apply {
-            setMargins(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(6))
+        phoneScreen.addView(backdrop, FrameLayout.LayoutParams(-1, -1))
+        phoneScreen.addView(buildPhoneMockupContent(previewPage, previewResolved), FrameLayout.LayoutParams(-1, -1))
+
+        // Dynamic Island / верхняя чёлка.
+        phoneScreen.addView(View(activity).apply {
+            background = ui.shape(Color.BLACK, 10)
+        }, FrameLayout.LayoutParams(ui.dp(44), ui.dp(11), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = ui.dp(6)
         })
+        // Нижний индикатор жеста домой.
+        phoneScreen.addView(View(activity).apply {
+            background = ui.shape(if (previewResolved.active) 0x88ffffff.toInt() else 0x55888888, 3)
+        }, FrameLayout.LayoutParams(ui.dp(56), ui.dp(3), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            bottomMargin = ui.dp(5)
+        })
+
+        phoneBezel.addView(phoneScreen, FrameLayout.LayoutParams(-1, -1))
+        phoneWrap.addView(phoneBezel, LinearLayout.LayoutParams(ui.dp(172), ui.dp(346)))
+        phoneWrap.addView(ui.line(
+            "${previewPage.title} · ${previewResolved.skin.title}",
+            13,
+            ui.palette.text,
+            bold = true,
+        ).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, ui.dp(10), 0, ui.dp(2))
+        })
+        phoneWrap.addView(ui.line(
+            "Наклоняйте телефон — параллакс работает вживую",
+            12,
+            ui.palette.muted,
+        ).apply {
+            gravity = Gravity.CENTER
+        })
+        body.addView(phoneWrap, ui.full())
 
         // Переключатель области: общая тема или конкретная страница.
         val scopeScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
-            setPadding(ui.dp(16), ui.dp(8), ui.dp(16), ui.dp(4))
+            setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(4))
             clipToPadding = false
         }
         val scopeRow = ui.row()
@@ -174,7 +166,14 @@ internal class ThemeSettingsBuilder(
                                 setImageResource(spec.posterRes)
                                 scaleType = ImageView.ScaleType.CENTER_CROP
                             }, FrameLayout.LayoutParams(-1, -1))
-                        } else {
+                        }
+                        if (spec.foregroundRes != 0) {
+                            addView(ImageView(activity).apply {
+                                setImageResource(spec.foregroundRes)
+                                scaleType = ImageView.ScaleType.CENTER_CROP
+                            }, FrameLayout.LayoutParams(-1, -1))
+                        }
+                        if (spec.posterRes == 0) {
                             addView(View(activity).apply {
                                 background = GradientDrawable(
                                     GradientDrawable.Orientation.TL_BR,
@@ -183,7 +182,7 @@ internal class ThemeSettingsBuilder(
                             }, FrameLayout.LayoutParams(-1, -1))
                         }
                     }
-                    addView(thumb, LinearLayout.LayoutParams(ui.dp(54), ui.dp(38)).apply { marginEnd = ui.dp(12) })
+                    addView(thumb, LinearLayout.LayoutParams(ui.dp(36), ui.dp(54)).apply { marginEnd = ui.dp(12) })
                     addView(ui.column().apply {
                         addView(ui.row().apply {
                             addView(View(activity).apply {
@@ -211,7 +210,6 @@ internal class ThemeSettingsBuilder(
             }
         }.view, ui.full())
 
-        // Параметры настраиваются для выбранной страницы (если выбрана «Общая», показываем параметры «Главной»).
         val editPage = activeScope ?: ThemePage.HOME
         val editCfg = state.configFor(editPage)
         val editResolved = state.resolve(editPage)
@@ -267,7 +265,7 @@ internal class ThemeSettingsBuilder(
                 updateVideoStatus(ThemeStore.aquariumVideoStatus.value)
             }
             if (editResolved.spec.eyesReactive) {
-                toggle("Сияние глаз под музыку", editCfg.reactive, "Пульсация глаз и луны во время воспроизведения") { enabled ->
+                toggle("Сияние глаз под музыку", editCfg.reactive, "Пульсация глаз во время воспроизведения") { enabled ->
                     ThemeStore.updatePage(editPage) { it.copy(reactive = enabled) }
                     refreshPreview()
                 }
@@ -296,6 +294,167 @@ internal class ThemeSettingsBuilder(
 
         if (savedScrollY > 0 && scrollView is android.widget.ScrollView) {
             scrollView.post { scrollView.scrollTo(0, savedScrollY) }
+        }
+    }
+
+    private fun buildPhoneMockupContent(page: ThemePage, resolved: ResolvedPageTheme): View {
+        val textColor = if (resolved.active) Color.WHITE else ui.palette.text
+        val mutedColor = if (resolved.active) 0xb5ffffff.toInt() else ui.palette.muted
+        val cardColor = if (resolved.active) {
+            ColorUtils.setAlphaComponent(resolved.spec.panelColor, 168)
+        } else {
+            ColorUtils.setAlphaComponent(ui.palette.panel, 225)
+        }
+        val accent = if (resolved.active) resolved.spec.accentColor else ui.palette.accent
+
+        fun miniCard(hDp: Int, radiusDp: Int = 8, color: Int = cardColor) = View(activity).apply {
+            background = ui.shape(color, radiusDp)
+            layoutParams = LinearLayout.LayoutParams(-1, ui.dp(hDp))
+        }
+
+        fun miniTabBar() = ui.row().apply {
+            background = ui.shape(if (resolved.active) 0xaa090b10.toInt() else 0xcc1a1a1d.toInt(), 12)
+            setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4))
+            val icons = listOf(Symbol.HOME, Symbol.SEARCH, Symbol.HEART_FILLED)
+            val activeIdx = when (page) { ThemePage.SEARCH -> 1; ThemePage.LIBRARY -> 2; else -> 0 }
+            icons.forEachIndexed { idx, sym ->
+                addView(IconView(activity, sym, if (idx == activeIdx) accent else 0x88ffffff.toInt()).apply {
+                    iconSize = 11
+                }, LinearLayout.LayoutParams(0, ui.dp(16), 1f))
+            }
+        }
+
+        return ui.column().apply {
+            setPadding(ui.dp(11), ui.dp(26), ui.dp(11), ui.dp(13))
+            when (page) {
+                ThemePage.HOME -> {
+                    addView(ui.row().apply {
+                        addView(View(activity).apply { background = ui.shape(cardColor, 10) },
+                            LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)))
+                        addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+                        addView(View(activity).apply { background = ui.shape(cardColor, 10) },
+                            LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)))
+                    })
+                    addView(View(activity), LinearLayout.LayoutParams(1, 0, 1f))
+                    addView(ui.column().apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        addView(ui.line("Моя волна", 13, textColor, bold = true))
+                        addView(ui.space(6))
+                        addView(ui.row().apply {
+                            gravity = Gravity.CENTER
+                            background = ui.shape(accent, 14)
+                            setPadding(ui.dp(12), ui.dp(4), ui.dp(12), ui.dp(4))
+                            addView(ui.line("Слушать", 9, Color.BLACK, bold = true))
+                        }, LinearLayout.LayoutParams(-2, -2))
+                    }, ui.full())
+                    addView(View(activity), LinearLayout.LayoutParams(1, 0, 1f))
+                    addView(ui.row().apply {
+                        addView(miniCard(46, 9).apply { layoutParams = LinearLayout.LayoutParams(0, ui.dp(46), 1f).apply { marginEnd = ui.dp(6) } })
+                        addView(miniCard(46, 9).apply { layoutParams = LinearLayout.LayoutParams(0, ui.dp(46), 1f) })
+                    }, ui.full())
+                    addView(ui.space(8))
+                    addView(miniCard(22, 9))
+                    addView(ui.space(5))
+                    addView(miniTabBar(), ui.full(22))
+                }
+                ThemePage.SEARCH -> {
+                    addView(ui.row().apply {
+                        background = ui.shape(cardColor, 10)
+                        setPadding(ui.dp(8), ui.dp(5), ui.dp(8), ui.dp(5))
+                        addView(IconView(activity, Symbol.SEARCH, mutedColor).apply { iconSize = 10 },
+                            LinearLayout.LayoutParams(ui.dp(12), ui.dp(12)).apply { marginEnd = ui.dp(4) })
+                        addView(ui.line("Поиск", 9, mutedColor))
+                    }, ui.full())
+                    addView(ui.space(10))
+                    repeat(2) {
+                        addView(ui.row().apply {
+                            addView(miniCard(50, 9).apply { layoutParams = LinearLayout.LayoutParams(0, ui.dp(50), 1f).apply { marginEnd = ui.dp(6) } })
+                            addView(miniCard(50, 9).apply { layoutParams = LinearLayout.LayoutParams(0, ui.dp(50), 1f) })
+                        }, ui.full().apply { bottomMargin = ui.dp(6) })
+                    }
+                    addView(miniCard(28, 8).apply { layoutParams = LinearLayout.LayoutParams(-1, ui.dp(28)) })
+                    addView(View(activity), LinearLayout.LayoutParams(1, 0, 1f))
+                    addView(miniTabBar(), ui.full(22))
+                }
+                ThemePage.LIBRARY -> {
+                    addView(ui.line("Коллекция", 13, textColor, bold = true))
+                    addView(ui.space(8))
+                    addView(miniCard(42, 10, ColorUtils.setAlphaComponent(accent, 195)))
+                    addView(ui.space(8))
+                    repeat(4) {
+                        addView(ui.row().apply {
+                            addView(View(activity).apply { background = ui.shape(cardColor, 5) },
+                                LinearLayout.LayoutParams(ui.dp(22), ui.dp(22)).apply { marginEnd = ui.dp(6) })
+                            addView(ui.column().apply {
+                                addView(View(activity).apply { background = ui.shape(ColorUtils.setAlphaComponent(textColor, 150), 3) },
+                                    LinearLayout.LayoutParams(ui.dp(68), ui.dp(6)).apply { bottomMargin = ui.dp(4) })
+                                addView(View(activity).apply { background = ui.shape(ColorUtils.setAlphaComponent(mutedColor, 120), 3) },
+                                    LinearLayout.LayoutParams(ui.dp(42), ui.dp(4)))
+                            }, ui.weight())
+                        }, ui.full().apply { bottomMargin = ui.dp(7) })
+                    }
+                    addView(View(activity), LinearLayout.LayoutParams(1, 0, 1f))
+                    addView(miniTabBar(), ui.full(22))
+                }
+                ThemePage.DETAILS -> {
+                    addView(ui.row().apply {
+                        addView(View(activity).apply { background = ui.shape(cardColor, 9) },
+                            LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)))
+                    })
+                    addView(ui.space(10))
+                    addView(ui.column().apply {
+                        gravity = Gravity.CENTER_HORIZONTAL
+                        addView(View(activity).apply { background = ui.shape(cardColor, 12) },
+                            LinearLayout.LayoutParams(ui.dp(64), ui.dp(64)))
+                        addView(ui.space(6))
+                        addView(View(activity).apply { background = ui.shape(accent, 10) },
+                            LinearLayout.LayoutParams(ui.dp(58), ui.dp(16)))
+                    }, ui.full())
+                    addView(ui.space(12))
+                    repeat(4) {
+                        addView(ui.row().apply {
+                            addView(View(activity).apply { background = ui.shape(cardColor, 4) },
+                                LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)).apply { marginEnd = ui.dp(6) })
+                            addView(ui.column().apply {
+                                addView(View(activity).apply { background = ui.shape(ColorUtils.setAlphaComponent(textColor, 150), 3) },
+                                    LinearLayout.LayoutParams(ui.dp(72), ui.dp(5)).apply { bottomMargin = ui.dp(3) })
+                                addView(View(activity).apply { background = ui.shape(ColorUtils.setAlphaComponent(mutedColor, 110), 3) },
+                                    LinearLayout.LayoutParams(ui.dp(46), ui.dp(4)))
+                            }, ui.weight())
+                        }, ui.full().apply { bottomMargin = ui.dp(8) })
+                    }
+                }
+                ThemePage.PLAYER -> {
+                    addView(ui.row().apply {
+                        addView(View(activity).apply { background = ui.shape(cardColor, 8) },
+                            LinearLayout.LayoutParams(ui.dp(16), ui.dp(16)))
+                        addView(ui.line("ИГРАЕТ", 7, mutedColor, bold = true).apply { gravity = Gravity.CENTER }, ui.weight())
+                        addView(View(activity).apply { background = ui.shape(cardColor, 8) },
+                            LinearLayout.LayoutParams(ui.dp(16), ui.dp(16)))
+                    })
+                    addView(View(activity), LinearLayout.LayoutParams(1, 0, 1f))
+                    addView(View(activity).apply {
+                        background = ui.shape(ColorUtils.setAlphaComponent(cardColor, 190), 14)
+                    }, LinearLayout.LayoutParams(ui.dp(114), ui.dp(114)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+                    addView(View(activity), LinearLayout.LayoutParams(1, 0, 1f))
+                    addView(View(activity).apply { background = ui.shape(ColorUtils.setAlphaComponent(textColor, 210), 3) },
+                        LinearLayout.LayoutParams(ui.dp(84), ui.dp(7)).apply { bottomMargin = ui.dp(5) })
+                    addView(View(activity).apply { background = ui.shape(ColorUtils.setAlphaComponent(mutedColor, 160), 3) },
+                        LinearLayout.LayoutParams(ui.dp(52), ui.dp(5)).apply { bottomMargin = ui.dp(11) })
+                    addView(View(activity).apply { background = ui.shape(0x44ffffff, 2) },
+                        LinearLayout.LayoutParams(-1, ui.dp(3)).apply { bottomMargin = ui.dp(12) })
+                    addView(ui.row().apply {
+                        gravity = Gravity.CENTER
+                        addView(View(activity).apply { background = ui.shape(0x55ffffff, 7) },
+                            LinearLayout.LayoutParams(ui.dp(12), ui.dp(12)).apply { marginEnd = ui.dp(16) })
+                        addView(View(activity).apply { background = ui.shape(Color.WHITE, 15) },
+                            LinearLayout.LayoutParams(ui.dp(28), ui.dp(28)).apply { marginEnd = ui.dp(16) })
+                        addView(View(activity).apply { background = ui.shape(0x55ffffff, 7) },
+                            LinearLayout.LayoutParams(ui.dp(12), ui.dp(12)))
+                    }, ui.full())
+                    addView(ui.space(6))
+                }
+            }
         }
     }
 
@@ -331,8 +490,6 @@ internal class ThemeSettingsBuilder(
         val page = selectedScope ?: ThemePage.HOME
         val resolved = state.resolve(page)
         previewBackdrop?.bind(resolved)
-        previewLabel?.text = (selectedScope?.title ?: "Главная · предпросмотр")
-        previewSubtitle?.text = resolved.skin.title
     }
 
     private fun applyStateChange(block: () -> Unit) {

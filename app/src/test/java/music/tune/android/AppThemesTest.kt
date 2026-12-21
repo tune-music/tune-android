@@ -85,4 +85,19 @@ class AppThemesTest {
         assertEquals(1f, PlayerCoverVisibility.targetAlpha(showingLyrics = false, videoBackdropActive = true, horizontalDragging = true), 0.001f)
         assertEquals(1f, PlayerCoverVisibility.targetAlpha(showingLyrics = false, videoBackdropActive = false, horizontalDragging = false), 0.001f)
     }
+
+    @Test
+    fun allVisualThemesHavePortraitBackgroundAndForegroundLayers() {
+        for (skin in TuneSkin.entries) {
+            val spec = skinSpec(skin)
+            if (skin == TuneSkin.CLASSIC) {
+                assertEquals(0, spec.posterRes)
+                assertEquals(0, spec.foregroundRes)
+            } else {
+                assertTrue("Missing BG for $skin", spec.posterRes != 0)
+                assertTrue("Missing FG for $skin", spec.foregroundRes != 0)
+            }
+        }
+        assertTrue(skinSpec(TuneSkin.NIGHT_OF_KNIGHTS).eyesMaskRes != 0)
+    }
 }
