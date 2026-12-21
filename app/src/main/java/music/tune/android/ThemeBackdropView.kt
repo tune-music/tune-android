@@ -298,6 +298,36 @@ private object ThemeBitmapCache {
     }
 }
 
+internal class ThemeEyePulse {
+    private var smoothLevel = 0f
+    private var smoothBass = 0f
+    private var smoothBeat = 0f
+
+    fun reset() {
+        smoothLevel = 0f
+        smoothBass = 0f
+        smoothBeat = 0f
+    }
+
+    fun step(dtSec: Float, playing: Boolean, sample: ReactiveAudioSample): Float {
+        val dt = dtSec.coerceIn(0.001f, 0.05f)
+        if (playing && sample.live) {
+            val lRate = if (sample.level > smoothLevel) 34f else 8.5f
+            val bRate = if (sample.bass > smoothBass) 34f else 8.5f
+            val kRate = if (sample.beat > smoothBeat) 42f else 9.0f
+            smoothLevel += (sample.level - smoothLevel) * (1f - exp(-dt * lRate))
+            smoothBass += (sample.bass - smoothBass) * (1f - exp(-dt * bRate))
+            smoothBeat += (sample.beat - smoothBeat) * (1f - exp(-dt * kRate))
+            return (0.08f + smoothLevel * 0.38f + smoothBass * 0.24f + smoothBeat * 0.68f).coerceIn(0.08f, 1.0f)
+        }
+        val decay = 1f - exp(-dt * 6.0f)
+        smoothLevel *= (1f - decay)
+        smoothBass *= (1f - decay)
+        smoothBeat *= (1f - decay)
+        return (0.14f + smoothLevel * 0.38f + smoothBass * 0.24f + smoothBeat * 0.68f).coerceIn(0.14f, 1.0f)
+    }
+}
+
 @SuppressLint("ViewConstructor")
 @OptIn(UnstableApi::class)
 internal class ThemeBackdropView(
@@ -305,6 +335,7 @@ internal class ThemeBackdropView(
     private val playbackMotion: PlaybackMotion? = null,
 ) : FrameLayout(context), Choreographer.FrameCallback {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val eyePulse = ThemeEyePulse()
     private var loadJob: Job? = null
     private var resolved: ResolvedPageTheme? = null
     private var active = true
@@ -471,7 +502,9 @@ internal class ThemeBackdropView(
         particlesView.parallax = theme.config.parallax
         particlesView.sprite = ThemeBitmapCache.sprite(theme.spec.particleKind, theme.spec.particleColor)
 
-        eyesImageView.visibility = if (theme.spec.eyesReactive && theme.config.reactive && !videoFrameReady) View.VISIBLE else View.GONE
+        val eyesVisible = theme.spec.eyesReactive && theme.config.reactive && !videoFrameReady
+        if (!eyesVisible) eyePulse.reset()
+        eyesImageView.visibility = if (eyesVisible) View.VISIBLE else View.GONE
         if (theme.spec.hasLiveVideo && theme.config.liveVideo && active && !ThemeStore.isAquariumVideoReady(context)) {
             if (ThemeStore.aquariumVideoStatus.value is ThemeVideoStatus.Idle) {
                 ThemeStore.ensureAquariumVideo(context)
@@ -529,6 +562,7 @@ internal class ThemeBackdropView(
         stopLoop()
         releaseSensor()
         releaseVideo()
+        eyePulse.reset()
         scope.cancel()
     }
 
@@ -573,13 +607,8 @@ internal class ThemeBackdropView(
         }
 
         if (theme.spec.eyesReactive && theme.config.reactive) {
-            val sec = (SystemClock.uptimeMillis() % 100_000L) / 1000f
-            val pulse = if (playing) {
-                (0.50f + 0.50f * sin(sec * 6.2f) * sin(sec * 2.1f)).coerceIn(0.22f, 1f)
-            } else {
-                0.26f + 0.14f * sin(sec * 1.15f)
-            }
-            eyesImageView.alpha = pulse
+            val sample = if (playing) AudioMeter.reactiveSnapshot() else ReactiveAudioSample(0f, 0f, 0f, false)
+            eyesImageView.alpha = eyePulse.step(dt, playing, sample)
         }
 
         scheduleNextFrame()

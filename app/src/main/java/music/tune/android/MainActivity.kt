@@ -1669,7 +1669,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val page = if (append) requireNotNull(previous).number + 1 else 0
         if (!append && previous != null && !refreshFirstPage) {
             searchRows(pagination = if (previous.retry) SearchPagination.RETRY else SearchPagination.MORE)
-            list?.setSelectionFromTop(previous.firstVisible, previous.top)
+            list?.let { restoreListSelection(it, previous.firstVisible, previous.top) }
             return
         }
         var visibleResults = previous != null
@@ -2215,7 +2215,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             clipChildren = false
             addView(playingRow, ui.full(20))
             addView(ui.space(10))
-            addView(ui.line("Моя волна", 35, bold = true).apply { gravity = Gravity.CENTER })
+            addView(ui.line("Моя волна", 35, bold = true).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(-2, -2))
             addView(ui.space(14))
             addView(ui.row().apply {
                 gravity = Gravity.CENTER
@@ -4268,6 +4268,26 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (pageHasRows) displayed.position = listPosition()
     }
 
+    private fun restoreListSelection(targetList: ListView, position: Int, offset: Int) {
+        if (position == 0 && offset == 0) {
+            targetList.setSelection(0)
+            return
+        }
+        targetList.setSelectionFromTop(position, offset)
+        if (targetList.paddingTop > 0 && !targetList.isLaidOut) {
+            val vto = targetList.viewTreeObserver
+            vto.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (targetList.viewTreeObserver.isAlive) {
+                        targetList.viewTreeObserver.removeOnPreDrawListener(this)
+                    }
+                    targetList.setSelectionFromTop(position, offset)
+                    return false
+                }
+            })
+        }
+    }
+
     private fun rows(newRows: List<Row>, keepScroll: Boolean = false, transient: Boolean = false) {
         val list = list ?: return
         val currentAdapter = adapter ?: return
@@ -4280,14 +4300,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val headers = list.headerViewsCount
         if (position != null && newRows.isNotEmpty()) {
             if (position.index < headers) {
-                list.setSelectionFromTop(position.index, position.offset)
+                restoreListSelection(list, position.index, position.offset)
             } else {
                 val anchor = (position.index - headers).coerceIn(newRows.indices)
                 val id = position.trackId
                 val target = if (id == null || (newRows[anchor] as? Row.Music)?.track?.id == id) anchor
                 else newRows.indices.asSequence().filter { (newRows[it] as? Row.Music)?.track?.id == id }
                     .minByOrNull { kotlin.math.abs(it - anchor) } ?: anchor
-                list.setSelectionFromTop(target + headers, position.offset)
+                restoreListSelection(list, target + headers, position.offset)
             }
         } else list.setSelection(0)
         if (route.screen == Screen.HOME) list.post { syncHomeWaveBackdrop() }

@@ -4,9 +4,9 @@ import android.graphics.Color
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
-import android.graphics.drawable.ShapeDrawable
 import android.view.Gravity
 import android.view.View
+import android.view.ViewTreeObserver
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -24,8 +24,11 @@ internal class ThemeSettingsBuilder(
     private val onRecreateNeeded: () -> Unit,
 ) {
     private var selectedScope: ThemePage? = null // null = общая тема
+    private var scopeScrollX = 0
     private var previewBackdrop: ThemeBackdropView? = null
     private var videoStatusLine: TextView? = null
+
+    private fun currentScrollY(scrollView: View?): Int = (scrollView as? android.widget.ScrollView)?.scrollY ?: 0
 
     fun render(savedScrollY: Int, scrollView: View?) {
         previewBackdrop?.release()
@@ -103,20 +106,36 @@ internal class ThemeSettingsBuilder(
             overScrollMode = View.OVER_SCROLL_NEVER
             setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(4))
             clipToPadding = false
+            setOnScrollChangeListener { _, scrollX, _, _, _ ->
+                scopeScrollX = scrollX
+            }
         }
         val scopeRow = ui.row()
         val scopes: List<Pair<ThemePage?, String>> = listOf(null to "Общая") + ThemePage.entries.map { it to it.title }
         scopes.forEachIndexed { index, (scopePage, label) ->
             val selected = selectedScope == scopePage
             val chip = ui.chip(label, active = selected) {
+                scopeScrollX = scopeScroll.scrollX
                 selectedScope = scopePage
-                render(0, scrollView)
+                render(currentScrollY(scrollView), scrollView)
             }
             scopeRow.addView(chip, LinearLayout.LayoutParams(-2, ui.dp(36)).apply {
                 if (index < scopes.lastIndex) marginEnd = ui.dp(8)
             })
         }
         scopeScroll.addView(scopeRow)
+        if (scopeScrollX > 0) {
+            val targetX = scopeScrollX
+            scopeScroll.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (scopeScroll.viewTreeObserver.isAlive) {
+                        scopeScroll.viewTreeObserver.removeOnPreDrawListener(this)
+                    }
+                    scopeScroll.scrollTo(targetX, 0)
+                    return true
+                }
+            })
+        }
         body.addView(scopeScroll, ui.full())
 
         val headerTitle = if (activeScope == null) "Общая тема" else "Тема: ${activeScope.title}"
@@ -142,8 +161,9 @@ internal class ThemeSettingsBuilder(
                             LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)))
                     }
                     setOnClickListener {
+                        scopeScrollX = scopeScroll.scrollX
                         applyStateChange { ThemeStore.updatePage(activeScope) { it.copy(skinOverride = null) } }
-                        render(savedScrollY, scrollView)
+                        render(currentScrollY(scrollView), scrollView)
                     }
                     isFocusable = true
                 })
@@ -198,12 +218,13 @@ internal class ThemeSettingsBuilder(
                             LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)).apply { marginStart = ui.dp(8) })
                     }
                     setOnClickListener {
+                        scopeScrollX = scopeScroll.scrollX
                         if (activeScope == null) {
                             applyStateChange { ThemeStore.setGlobalSkin(skin) }
                         } else {
                             applyStateChange { ThemeStore.updatePage(activeScope) { it.copy(skinOverride = skin) } }
                         }
-                        render(savedScrollY, scrollView)
+                        render(currentScrollY(scrollView), scrollView)
                     }
                     isFocusable = true
                 })
@@ -282,18 +303,28 @@ internal class ThemeSettingsBuilder(
         body.addView(SettingsGroup(ui, "", "").apply {
             if (activeScope != null) {
                 line("Сбросить страницу «${activeScope.title}»", color = ui.palette.accentText) {
+                    scopeScrollX = scopeScroll.scrollX
                     applyStateChange { ThemeStore.resetPage(activeScope) }
-                    render(savedScrollY, scrollView)
+                    render(currentScrollY(scrollView), scrollView)
                 }
             }
             line("Сбросить все настройки тем", color = destructive) {
+                scopeScrollX = scopeScroll.scrollX
                 applyStateChange { ThemeStore.resetAll() }
-                render(savedScrollY, scrollView)
+                render(currentScrollY(scrollView), scrollView)
             }
         }.view, ui.full())
 
         if (savedScrollY > 0 && scrollView is android.widget.ScrollView) {
-            scrollView.post { scrollView.scrollTo(0, savedScrollY) }
+            scrollView.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (scrollView.viewTreeObserver.isAlive) {
+                        scrollView.viewTreeObserver.removeOnPreDrawListener(this)
+                    }
+                    scrollView.scrollTo(0, savedScrollY)
+                    return true
+                }
+            })
         }
     }
 
@@ -338,7 +369,10 @@ internal class ThemeSettingsBuilder(
                     addView(View(activity), LinearLayout.LayoutParams(1, 0, 1f))
                     addView(ui.column().apply {
                         gravity = Gravity.CENTER_HORIZONTAL
-                        addView(ui.line("Моя волна", 13, textColor, bold = true))
+                        addView(
+                            ui.line("Моя волна", 13, textColor, bold = true).apply { gravity = Gravity.CENTER },
+                            LinearLayout.LayoutParams(-2, -2),
+                        )
                         addView(ui.space(6))
                         addView(ui.row().apply {
                             gravity = Gravity.CENTER
@@ -529,12 +563,10 @@ internal class ThemeSettingsBuilder(
             max = maxPercent
             progress = initial
             progressDrawable = layers
-            thumb = ShapeDrawable().apply {
-                intrinsicWidth = ui.dp(18)
-                intrinsicHeight = ui.dp(18)
-                paint.color = Color.WHITE
-            }
+            thumb = ui.shape(Color.WHITE, 10).apply { setSize(ui.dp(20), ui.dp(20)) }
+            thumbOffset = ui.dp(10)
             splitTrack = false
+            setPadding(ui.dp(11), 0, ui.dp(11), 0)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
@@ -552,7 +584,7 @@ internal class ThemeSettingsBuilder(
                 addView(valueLabel)
             }, ui.full())
             addView(ui.space(4))
-            addView(bar, ui.full(28))
+            addView(bar, ui.full(32))
         }
     }
 }

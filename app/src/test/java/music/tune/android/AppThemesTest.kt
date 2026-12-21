@@ -100,4 +100,30 @@ class AppThemesTest {
         }
         assertTrue(skinSpec(TuneSkin.NIGHT_OF_KNIGHTS).eyesMaskRes != 0)
     }
+
+    @Test
+    fun eyePulseStaysCalmWhenIdleAndReactsToLiveBeat() {
+        val pulse = ThemeEyePulse()
+        val silent = ReactiveAudioSample(0f, 0f, 0f, live = false)
+        var idle = 0f
+        repeat(60) {
+            idle = pulse.step(0.016f, playing = false, sample = silent)
+        }
+        assertEquals(0.14f, idle, 0.005f)
+
+        val quietPlaying = pulse.step(0.016f, playing = true, sample = ReactiveAudioSample(0.05f, 0.05f, 0f, live = true))
+        val beatSpike = ReactiveAudioSample(0.75f, 0.85f, 0.90f, live = true)
+        var spiked = 0f
+        repeat(6) {
+            spiked = pulse.step(0.016f, playing = true, sample = beatSpike)
+        }
+        assertTrue("Expected beat spike ($spiked) to exceed quiet playback ($quietPlaying)", spiked > quietPlaying + 0.4f)
+
+        val dropped = ReactiveAudioSample(0.05f, 0.05f, 0f, live = true)
+        var afterDecay = spiked
+        repeat(30) {
+            afterDecay = pulse.step(0.016f, playing = true, sample = dropped)
+        }
+        assertTrue("Expected smooth decay ($afterDecay) below peak ($spiked)", afterDecay < spiked - 0.35f)
+    }
 }

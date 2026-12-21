@@ -964,8 +964,15 @@ internal class TuneRefreshLayout(
         if (!active) reset()
     }
 
+    private fun canListScrollUp(): Boolean {
+        if (list.childCount == 0) return false
+        if (list.firstVisiblePosition > 0) return true
+        val firstTop = list.getChildAt(0)?.top ?: return false
+        return firstTop < list.paddingTop
+    }
+
     override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
-        if (refreshing || !canRefresh() || list.canScrollVertically(-1)) return false
+        if (refreshing || !canRefresh() || canListScrollUp()) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 startX = event.x
@@ -976,7 +983,7 @@ internal class TuneRefreshLayout(
             MotionEvent.ACTION_MOVE -> {
                 val dx = event.x - startX
                 val dy = event.y - startY
-                if (dy > slop && dy > kotlin.math.abs(dx) * 1.4f && !list.canScrollVertically(-1)) {
+                if (dy > slop && dy > kotlin.math.abs(dx) * 1.4f && !canListScrollUp()) {
                     pulling = true
                     startY = event.y
                     return true
