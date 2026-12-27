@@ -1,21 +1,59 @@
-# Tune для Android
+<div align="center">
 
-Нативный клиент Яндекс Музыки для Android 8.0 и новее на Kotlin (Android Views и Media3).
+<img src="app/src/main/res/drawable-nodpi/app_icon_tune.png" width="88" alt="Tune для Android" />
 
-[Сайт](https://tune-music.github.io/) · [Скачать APK](https://github.com/tune-music/tune-android/releases/latest) · [Тестовая сборка (dev)](https://github.com/tune-music/tune-android/releases/tag/dev)
+<h1>Tune для Android</h1>
+
+<p><b>Нативный клиент Яндекс Музыки для Android 8.0+ на Kotlin и Media3</b><br />
+«Без цензуры», «Каталог Tune», темы с параллаксом, Android Auto, Ynison, звук и офлайн-библиотека.</p>
+
+<p>
+  <a href="https://github.com/tune-music/tune-android/releases/latest"><img src="https://img.shields.io/github/v/release/tune-music/tune-android?style=for-the-badge&label=%D0%A0%D0%B5%D0%BB%D0%B8%D0%B7&labelColor=18181b&color=facc15" alt="Последний релиз" /></a>
+  <a href="https://github.com/tune-music/tune-android/releases"><img src="https://img.shields.io/github/downloads/tune-music/tune-android/total?style=for-the-badge&label=%D0%97%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8&labelColor=18181b&color=27272a" alt="Загрузки" /></a>
+  <img src="https://img.shields.io/badge/Android-8.0%2B-27272a?style=for-the-badge&logo=android&logoColor=white&labelColor=18181b" alt="Android 8.0+" />
+  <img src="https://img.shields.io/badge/Kotlin-Media3-27272a?style=for-the-badge&logo=kotlin&logoColor=white&labelColor=18181b" alt="Kotlin / Media3" />
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/tune-music/tune-android?style=for-the-badge&label=%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F&labelColor=18181b&color=27272a" alt="Лицензия GPL-3.0" /></a>
+</p>
+
+<p>
+  <a href="https://tune-music.github.io/#android"><b>🌐 Сайт</b></a> &nbsp;·&nbsp;
+  <a href="https://github.com/tune-music/tune-android/releases/latest"><b>⬇️ Скачать APK</b></a> &nbsp;·&nbsp;
+  <a href="https://github.com/tune-music/tune-android/releases/tag/dev"><b>🧪 Тестовая сборка (dev)</b></a> &nbsp;·&nbsp;
+  <a href="https://github.com/tune-music"><b>✨ Все проекты Tune</b></a>
+</p>
+
+</div>
 
 > Тестовая версия (`dev`) устанавливается рядом со стабильной и обновляется отдельно.
 
+---
+
+## Темы оформления
+
+<p align="center">
+  <img src="docs/themes-strip.png" alt="Темы оформления Tune: Aquarium, Night of Knights, Frutiger Aero, EVERYTHING WILL FREEZE, Kokou no Sousei" />
+</p>
+
+Все 5 тем поддерживают параллакс-эффект, гибкую настройку стекла для каждой страницы, анимированные частицы (пузыри, лепестки, дымка) и видеофон в полноэкранном плеере.
+
+---
+
 ## Возможности
 
-- **Главная и поиск:** «Для вас», «Тренды», «Моя волна», колесо настроения, анимированная карточка слов, станции, быстрый доступ и офлайн-волна. Подсказки, история запросов, отдельные вкладки, поиск подкастов и поиск по тексту песни.
-- **Плеер и звук:** мини-плеер и полноэкранный плеер с жестами, синхронный текст на месте обложки, очередь, таймер сна, скорость с настройкой высоты тона, эквалайзер, реверберация, нормализация и кроссфейд.
-- **Коллекция и страницы:** последние релизы, знакомые треки и концерты на странице исполнителя, альбомы по дискам, плейлисты, лайки, дизлайки, история, статистика и скрытые исполнители.
-- **Загрузки и офлайн:** фоновая очередь с прогрессом, паузой и повтором, автозагрузка, офлайн-воспроизведение, учёт места по исполнителям, отдельные настройки качества потока и загрузки по Wi-Fi.
-- **Дополнительные функции:** Ynison и Яндекс Станции, версии без цензуры, замена аудио и метаданных, загрузка личных файлов, импорт плейлистов из текста или файлов, экспорт списка в буфер и экспорт аудио, несколько аккаунтов, выбор темы, журнал и «Что нового».
-- **Интеграция с Android:** фоновое управление, быстрые действия, виджет, ссылки `tune://`, Android Auto и системный выбор аудиовыхода начиная с Android 14.
+- **🔓 Без цензуры и блюра.** Оригинальные версии треков, обложки и названия по открытому списку [FckCensor](https://github.com/Hazzz895/FckCensorData), ручная замена аудио и метаданных, загрузка личных файлов.
+- **📚 Каталог Tune и Tune Sync.** Расширяемая библиотека удалённых и редких треков и альбомов с пометкой `T` (например, дискография Валентина Стрыкало) с автоматической синхронизацией лайков, плейлистов и истории между Android, Windows и iOS.
+- **🌐 Другие сервисы (Fallback).** Поиск, воспроизведение, кэширование и скачивание недоступных треков из **ВКонтакте**, **SoundCloud без VPN** и открытых каталогов — с ручным выбором и постоянным сохранением варианта для офлайн-режима.
+- **🎵 Главная, поиск и чарт.** «Для вас», «Тренды» с позициями и динамикой **Чарта**, «Моя волна», колесо настроения, анимированная карточка «Слова в волне», станции, быстрый доступ и офлайн-волна. Подсказки, история, поиск по тексту, подкасты и офлайн-поиск по скачанным трекам.
+- **🎨 Темы, видеофон и иконки.** 5 параллакс-тем (**Aquarium**, **Night of Knights**, **Frutiger Aero**, **EVERYTHING WILL FREEZE**, **Kokou no Sousei**), синхронизированный видеофон треков (работает и под текстом), светлая/тёмная темы и сменные иконки приложения.
+- **🎧 Плеер, звук и вибрация.** Мини-плеер и полноэкранный плеер с жестами, настройка кнопок нижней панели, синхронный текст (Яндекс + LRCLIB + NetEase), очередь, таймер сна, **10-полосный эквалайзер**, **8D-звук**, реверберация, скорость с настройкой высоты тона, нормализация, кроссфейд и режим вибрации **«Весь трек»** (передаёт вокал, инструменты, бас и ударные).
+- **📥 Коллекция и офлайн.** Последние релизы, знакомые треки, клипы и концерты на странице исполнителя, альбомы по дискам, плейлисты, лайки, дизлайки, история, статистика, скрытые исполнители, фоновая очередь загрузок с паузой и повтором, автозагрузка и учёт места по исполнителям.
+- **🤖 Интеграция с Android.** **Android Auto**, **Ynison и Яндекс Станции**, виджет, фоновое управление, быстрые действия, ссылки `tune://`, несколько аккаунтов, импорт/экспорт плейлистов, экспорт аудио, журнал, «Что нового» и системный выбор аудиовыхода начиная с Android 14.
 
-## Обновления
+---
+
+## Установка и обновления
+
+Скачайте APK из [последнего выпуска](https://github.com/tune-music/tune-android/releases/latest) (поддерживается Android 8.0 и новее).
 
 Tune автоматически проверяет [ленту обновлений](https://github.com/tune-music/tune-android/releases/latest/download/update.json) при открытии приложения. Найденное обновление появляется в настройках и коллекции; в настройках можно запустить проверку вручную. Кнопка скачивания открывает APK в браузере, после чего установку подтверждают в Android.
 
@@ -31,7 +69,22 @@ Tune автоматически проверяет [ленту обновлен�
 }
 ```
 
-## Сборка
+---
+
+## Экосистема Tune
+
+| Клиент | Платформа | Стек | Релиз |
+| :--- | :--- | :--- | :--- |
+| [**Tune Native**](https://github.com/tune-music/tune-native) | Windows 10/11 | Rust · iced · wgpu | [![Release](https://img.shields.io/github/v/release/tune-music/tune-native?style=flat-square&labelColor=18181b&color=facc15)](https://github.com/tune-music/tune-native/releases/latest) |
+| [**Tune для iOS**](https://github.com/tune-music/tune-ios) | iOS 16+ · iPadOS | Swift · SwiftUI | [![Release](https://img.shields.io/github/release-date/tune-music/tune-ios?style=flat-square&label=latest&labelColor=18181b&color=facc15)](https://github.com/tune-music/tune-ios/releases/latest) |
+| **Tune для Android** *(вы здесь)* | Android 8.0+ | Kotlin · Media3 | [![Release](https://img.shields.io/github/v/release/tune-music/tune-android?style=flat-square&labelColor=18181b&color=facc15)](https://github.com/tune-music/tune-android/releases/latest) |
+
+---
+
+<details>
+<summary><b>🛠️ Сборка из исходников и релиз</b></summary>
+
+<br />
 
 Установите JDK 17, Android SDK Platform 35 и Build Tools 35.0.0. Откройте проект в Android Studio или укажите путь к SDK через `ANDROID_HOME`.
 
@@ -48,6 +101,10 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 
 Для совместимости с первыми сборками используется цепочка сертификатов APK v3 с переходом на релизный сертификат начиная с Android 9. При следующих публикациях сохраняйте цепочку и используйте те же ключи для поддерживаемых версий Android. Файлы ключей и пароли хранятся вне репозитория.
 
+</details>
+
 ---
 
-<sub>Tune — независимый проект, не связанный с Яндексом. «Яндекс Музыка» — товарный знак ООО «Яндекс».</sub>
+<div align="center">
+  <sub>Tune — независимый проект, не связанный с Яндексом. «Яндекс Музыка» — товарный знак ООО «Яндекс».</sub>
+</div>
