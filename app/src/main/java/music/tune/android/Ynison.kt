@@ -333,7 +333,8 @@ internal class Ynison(private val store: MusicStore) {
                 read(withTimeout(20_000) { hub.receive() }, turn)
                 val monitor = launch {
                     while (isActive) {
-                        delay(1_000)
+                        val active = bound?.isPlaying == true
+                        delay(if (active) 1_000L else 5_000L)
                         push()
                     }
                 }

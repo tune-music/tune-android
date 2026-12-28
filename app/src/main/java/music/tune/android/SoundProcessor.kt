@@ -53,6 +53,7 @@ internal data class ReactiveAudioSample(
 )
 
 internal object AudioMeter {
+    private val consumers = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var level = 0f
     @Volatile private var bass = 0f
     @Volatile private var beat = 0f
@@ -60,6 +61,20 @@ internal object AudioMeter {
     private var bassFilter = 0f
     private var slowBass = 0f
     private var slowLevel = 0f
+
+    fun addConsumer() {
+        consumers.incrementAndGet()
+    }
+
+    fun removeConsumer() {
+        while (true) {
+            val current = consumers.get()
+            if (current <= 0) return
+            if (consumers.compareAndSet(current, current - 1)) return
+        }
+    }
+
+    fun hasConsumers(): Boolean = consumers.get() > 0
 
     fun reset() {
         level = 0f
@@ -187,7 +202,9 @@ internal class SoundProcessor(
         }
         output.flip()
         val channels = inputAudioFormat.channelCount
-        AudioMeter.sample(output, channels)
+        if (AudioMeter.hasConsumers()) {
+            AudioMeter.sample(output, channels)
+        }
         val beatSink = onHapticBeat
         val textureSink = onHapticTexture
         val rate = inputAudioFormat.sampleRate

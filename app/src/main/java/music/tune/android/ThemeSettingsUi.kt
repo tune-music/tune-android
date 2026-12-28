@@ -245,7 +245,7 @@ internal class ThemeSettingsBuilder(
                 ThemeStore.updatePage(editPage) { it.copy(dim = value) }
                 refreshPreview()
             })
-            add(percentSlider("Размытие фона", editCfg.blur, 100) { value ->
+            add(percentSlider("Размытие фона", editCfg.blur, 100, debounceMs = 120L) { value ->
                 ThemeStore.updatePage(editPage) { it.copy(blur = value) }
                 refreshPreview()
             })
@@ -539,6 +539,7 @@ internal class ThemeSettingsBuilder(
         title: String,
         value: Float,
         maxPercent: Int,
+        debounceMs: Long = 0L,
         onChange: (Float) -> Unit,
     ): View {
         val initial = (value * 100f).roundToInt().coerceIn(0, maxPercent)
@@ -559,6 +560,7 @@ internal class ThemeSettingsBuilder(
             setLayerGravity(0, Gravity.CENTER_VERTICAL)
             setLayerGravity(1, Gravity.CENTER_VERTICAL)
         }
+        var pendingCommit: Runnable? = null
         val bar = SeekBar(activity).apply {
             max = maxPercent
             progress = initial
@@ -571,10 +573,26 @@ internal class ThemeSettingsBuilder(
                 override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
                     valueLabel.text = "$progress%"
-                    onChange(progress / 100f)
+                    if (debounceMs <= 0L) {
+                        onChange(progress / 100f)
+                    } else {
+                        pendingCommit?.let { seekBar.removeCallbacks(it) }
+                        val next = Runnable {
+                            pendingCommit = null
+                            onChange(progress / 100f)
+                        }
+                        pendingCommit = next
+                        seekBar.postDelayed(next, debounceMs)
+                    }
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
-                override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar) {
+                    if (debounceMs > 0L) {
+                        pendingCommit?.let { seekBar.removeCallbacks(it) }
+                        pendingCommit = null
+                        onChange(seekBar.progress / 100f)
+                    }
+                }
             })
         }
         return ui.column().apply {

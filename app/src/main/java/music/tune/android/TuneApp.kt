@@ -115,6 +115,7 @@ internal class MusicStore(val context: Context) {
     private val artistCoverCache = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val trackFiltersMemory = java.util.concurrent.ConcurrentHashMap<String, List<TrackFilter>>()
     private val tracksMemory = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<Track>>>()
+    @Volatile var isForeground = false
     @Volatile private var artistCoverCacheLoaded = false
     @Volatile private var token: String? = preferences.getString("activeAccount", null)?.let(vault::read) ?: vault.read()
 
@@ -142,7 +143,7 @@ internal class MusicStore(val context: Context) {
             refreshVersions(forceCatalog = true)
             while (isActive) {
                 delay(120_000L)
-                refreshCatalogPeriodic()
+                if (isForeground) refreshCatalogPeriodic()
             }
         }
     }

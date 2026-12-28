@@ -190,6 +190,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         { player?.currentPosition?.coerceAtLeast(0L) ?: 0L },
     ) { visible ->
         videoBackdropActive = visible
+        syncThemeBackdropActive()
         syncBackdropCrossfade()
         syncCoverOpacity()
     }
@@ -466,27 +467,31 @@ internal class PlayerPanel(private val activity: MainActivity) {
         updateBottomBarStates()
     }
 
+    private fun syncThemeBackdropActive() {
+        themeBackdrop.setActive(panelOpened && activityActive && !videoBackdropActive)
+    }
+
     fun onOpened() {
         panelOpened = true
-        themeBackdrop.setActive(panelOpened && activityActive)
+        syncThemeBackdropActive()
         syncVideoBackdrop()
     }
 
     fun onClosed() {
         panelOpened = false
-        themeBackdrop.setActive(false)
+        syncThemeBackdropActive()
         syncVideoBackdrop()
     }
 
     fun onActivityResume() {
         activityActive = true
-        themeBackdrop.setActive(panelOpened && activityActive)
+        syncThemeBackdropActive()
         syncVideoBackdrop()
     }
 
     fun onActivityPause() {
         activityActive = false
-        themeBackdrop.setActive(false)
+        syncThemeBackdropActive()
         syncVideoBackdrop()
     }
 
@@ -500,7 +505,7 @@ internal class PlayerPanel(private val activity: MainActivity) {
         playerThemeOverridesVideo = resolved.active && resolved.config.overrideVideoCover
         themeBackdrop.bind(resolved)
         themeBackdrop.setExtraDim(if (showingLyrics) 0.28f else 0f, animate = false)
-        themeBackdrop.setActive(panelOpened && activityActive)
+        syncThemeBackdropActive()
         val p = player
         val playing = p != null && (p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING))
         themeBackdrop.setPlaying(playing)

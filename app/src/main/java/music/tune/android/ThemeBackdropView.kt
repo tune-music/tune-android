@@ -25,6 +25,7 @@ import android.hardware.SensorManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.LruCache
 import android.view.Choreographer
@@ -89,7 +90,7 @@ internal object ThemeParallaxMotion : SensorEventListener {
                 ?: return
             sensorManager = manager
             hasBaseline = false
-            registered = manager.registerListener(this, picked, SensorManager.SENSOR_DELAY_GAME)
+            registered = manager.registerListener(this, picked, SensorManager.SENSOR_DELAY_UI)
         }
     }
 
@@ -133,7 +134,7 @@ internal object ThemeParallaxMotion : SensorEventListener {
         val nextY = ((rawPitch - basePitch) * 2.8f).coerceIn(-1f, 1f)
         targetX = nextX
         targetY = nextY
-        if (abs(nextX - lastWokeX) > 0.004f || abs(nextY - lastWokeY) > 0.004f) {
+        if (abs(nextX - lastWokeX) > 0.012f || abs(nextY - lastWokeY) > 0.012f) {
             lastWokeX = nextX
             lastWokeY = nextY
             if (wakeListeners.isNotEmpty()) {
@@ -381,7 +382,14 @@ internal class ThemeBackdropView(
     private var lastFrameNanos = 0L
     private var lastParticleDrawMs = 0L
     private var frameScheduled = false
+    private var delayedFrameScheduled = false
     private var sensorRetained = false
+    private var meterRegistered = false
+    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    private val delayedFrameRunnable = Runnable {
+        delayedFrameScheduled = false
+        scheduleNextFrame()
+    }
     private var lastSkin: TuneSkin? = null
     private var lastVideoBlurRadius = -1
     private val motionWakeCallback: () -> Unit = {
@@ -610,6 +618,7 @@ internal class ThemeBackdropView(
         loadJob?.cancel()
         stopLoop()
         releaseSensor()
+        releaseMeter()
         releaseVideo()
         eyePulse.reset()
         scope.cancel()
@@ -624,6 +633,7 @@ internal class ThemeBackdropView(
     override fun onDetachedFromWindow() {
         stopLoop()
         releaseSensor()
+        releaseMeter()
         videoPlayer?.pause()
         super.onDetachedFromWindow()
     }
@@ -637,7 +647,8 @@ internal class ThemeBackdropView(
     override fun doFrame(frameTimeNanos: Long) {
         frameScheduled = false
         val theme = resolved ?: return
-        if (!active || !isAttachedToWindow || !theme.active || (playbackMotion?.enabled == false)) return
+        val lowPower = powerManager?.isPowerSaveMode == true
+        if (!active || !isAttachedToWindow || !theme.active || lowPower || (playbackMotion?.enabled == false)) return
 
         val dt = if (lastFrameNanos == 0L) 0.016f else ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
         lastFrameNanos = frameTimeNanos
@@ -647,7 +658,7 @@ internal class ThemeBackdropView(
         val targetY = ThemeParallaxMotion.targetY
         val tiltDelta = abs(targetX - displayX) + abs(targetY - displayY)
         val scrollDelta = abs(scrollOffsetPx - displayScrollPx)
-        val needTiltFrame = parallaxActive && tiltDelta > 0.0012f
+        val needTiltFrame = parallaxActive && tiltDelta > 0.003f
         val needScrollFrame = parallaxActive && scrollDelta > 0.5f
         val needMotionFrame = needTiltFrame || needScrollFrame
         if (needTiltFrame) {
@@ -673,7 +684,7 @@ internal class ThemeBackdropView(
             particleTimeSec += dt.toDouble()
             particlesView.timeSec = particleTimeSec
             val nowMs = SystemClock.uptimeMillis()
-            if (tiltDelta > 0.004f || scrollDelta > 0.5f || nowMs - lastParticleDrawMs >= 32L) {
+            if (tiltDelta > 0.01f || scrollDelta > 0.5f || nowMs - lastParticleDrawMs >= 32L) {
                 lastParticleDrawMs = nowMs
                 particlesView.tiltX = displayX
                 particlesView.tiltY = displayY
@@ -689,8 +700,10 @@ internal class ThemeBackdropView(
             eyesImageView.alpha = eyePulse.step(dt, playing, sample)
         }
 
-        if (needMotionFrame || needParticles || needEyes) {
+        if (needMotionFrame || needEyes) {
             scheduleNextFrame()
+        } else if (needParticles) {
+            scheduleDelayedFrame(33L)
         } else {
             lastFrameNanos = 0L
         }
@@ -839,23 +852,18 @@ internal class ThemeBackdropView(
     }
 
     private fun syncVideo(theme: ResolvedPageTheme) {
+        val lowPower = powerManager?.isPowerSaveMode == true
         val wantVideo = theme.active &&
             theme.spec.hasLiveVideo &&
             theme.config.liveVideo &&
             active &&
             isAttachedToWindow &&
+            !lowPower &&
             (playbackMotion?.enabled != false) &&
             ThemeStore.isAquariumVideoReady(context)
-        val keepWarm = ThemeStore.state.value.hasAquariumLiveVideo()
         if (!wantVideo) {
             videoPlayer?.pause()
-            if (!keepWarm) {
-                releaseVideo()
-            } else if (!theme.spec.hasLiveVideo || !theme.config.liveVideo) {
-                videoTexture.animate().cancel()
-                videoTexture.visibility = View.GONE
-                fgContainer.visibility = View.VISIBLE
-            }
+            releaseVideo()
             return
         }
         val file = ThemeStore.aquariumVideoFile(context)
@@ -953,7 +961,8 @@ internal class ThemeBackdropView(
 
     private fun syncLifecycle() {
         val theme = resolved
-        val wantActive = theme != null && theme.active && active && isAttachedToWindow && (playbackMotion?.enabled != false)
+        val lowPower = powerManager?.isPowerSaveMode == true
+        val wantActive = theme != null && theme.active && active && isAttachedToWindow && !lowPower && (playbackMotion?.enabled != false)
         if (wantActive && theme!!.config.parallax > 0.01f) {
             if (!sensorRetained) {
                 sensorRetained = true
@@ -961,6 +970,13 @@ internal class ThemeBackdropView(
             }
         } else {
             releaseSensor()
+        }
+        val wantMeter = wantActive && theme!!.spec.eyesReactive && theme.config.reactive && playing
+        if (wantMeter && !meterRegistered) {
+            meterRegistered = true
+            AudioMeter.addConsumer()
+        } else if (!wantMeter) {
+            releaseMeter()
         }
         val needLoop = wantActive && (
             theme!!.config.parallax > 0.01f ||
@@ -975,13 +991,28 @@ internal class ThemeBackdropView(
     }
 
     private fun scheduleNextFrame() {
+        if (delayedFrameScheduled) {
+            removeCallbacks(delayedFrameRunnable)
+            delayedFrameScheduled = false
+        }
         if (!frameScheduled) {
             frameScheduled = true
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
+    private fun scheduleDelayedFrame(delayMs: Long) {
+        if (!frameScheduled && !delayedFrameScheduled) {
+            delayedFrameScheduled = true
+            postOnAnimationDelayed(delayedFrameRunnable, delayMs)
+        }
+    }
+
     private fun stopLoop() {
+        if (delayedFrameScheduled) {
+            removeCallbacks(delayedFrameRunnable)
+            delayedFrameScheduled = false
+        }
         if (frameScheduled) {
             frameScheduled = false
             Choreographer.getInstance().removeFrameCallback(this)
@@ -993,6 +1024,13 @@ internal class ThemeBackdropView(
         if (sensorRetained) {
             sensorRetained = false
             ThemeParallaxMotion.release(motionWakeCallback)
+        }
+    }
+
+    private fun releaseMeter() {
+        if (meterRegistered) {
+            meterRegistered = false
+            AudioMeter.removeConsumer()
         }
     }
 }

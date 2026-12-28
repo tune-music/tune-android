@@ -170,7 +170,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .build().also {
                 it.repeatMode = store.preferences.getInt("repeat", Player.REPEAT_MODE_OFF)
                 it.shuffleModeEnabled = store.preferences.getBoolean("shuffle", false)
@@ -223,7 +223,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
         scope.launch {
             while (isActive) {
-                delay(5_000)
+                delay(15_000)
                 if (player.isPlaying) savePosition()
             }
         }

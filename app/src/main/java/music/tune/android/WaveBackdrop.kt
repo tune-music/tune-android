@@ -196,10 +196,7 @@ internal class WaveBackdrop(
     private var targetPalette = if (light) WavePalette.defaultLight() else WavePalette.defaultDark()
     private val palette = if (light) WavePalette.defaultLight() else WavePalette.defaultDark()
 
-    private var volumeObserverRegistered = false
-    private val volumeObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
-        override fun onChange(selfChange: Boolean) = refreshVolume()
-    }
+    private var meterRegistered = false
     private var volumeReceiverRegistered = false
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -213,10 +210,21 @@ internal class WaveBackdrop(
         energy = volumeTarget()
     }
 
+    private fun syncMeterRegistration(active: Boolean) {
+        if (active && !meterRegistered) {
+            meterRegistered = true
+            AudioMeter.addConsumer()
+        } else if (!active && meterRegistered) {
+            meterRegistered = false
+            AudioMeter.removeConsumer()
+        }
+    }
+
     var playing = false
         set(value) {
             if (field != value) {
                 field = value
+                syncMeterRegistration(value && isAttachedToWindow && isShown)
                 invalidate()
             }
         }
@@ -263,12 +271,7 @@ internal class WaveBackdrop(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         refreshVolume()
-        if (!volumeObserverRegistered) {
-            optional {
-                context.contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, volumeObserver)
-                volumeObserverRegistered = true
-            }
-        }
+        syncMeterRegistration(playing && isShown)
         if (!volumeReceiverRegistered) {
             optional {
                 ContextCompat.registerReceiver(
@@ -283,10 +286,7 @@ internal class WaveBackdrop(
     }
 
     override fun onDetachedFromWindow() {
-        if (volumeObserverRegistered) {
-            optional { context.contentResolver.unregisterContentObserver(volumeObserver) }
-            volumeObserverRegistered = false
-        }
+        syncMeterRegistration(false)
         if (volumeReceiverRegistered) {
             optional { context.unregisterReceiver(volumeReceiver) }
             volumeReceiverRegistered = false
@@ -297,6 +297,7 @@ internal class WaveBackdrop(
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
+        syncMeterRegistration(isVisible && playing && isAttachedToWindow)
         lastFrameMs = null
         if (isVisible) {
             refreshVolume()
@@ -381,10 +382,6 @@ internal class WaveBackdrop(
             return
         }
 
-        if (now - lastVolumePollMs >= 60L) {
-            lastVolumePollMs = now
-            systemVolume = readSystemVolume()
-        }
         val targetAct = if (playing) 1f else 0f
         val targetEn = volumeTarget()
         if (!stateInitialized) {
@@ -524,7 +521,11 @@ internal class WaveBackdrop(
         }
         sparkPaint.shader = null
 
-        if (animated) postInvalidateOnAnimation()
+        val settling = abs(activityLevel - (if (playing) 1f else 0f)) > 0.01f ||
+            abs(energy - volumeTarget()) > 0.01f ||
+            audioLevel > 0.01f ||
+            surge > 0.01f
+        if (animated && (playing || settling)) postInvalidateDelayed(33L)
     }
 
     private fun drawContour(

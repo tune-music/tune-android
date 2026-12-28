@@ -12,6 +12,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -258,6 +259,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var statsClearButton: IconView? = null
     private var reduceAi: Boolean? = null
     private var updateCheck: Job? = null
+    private var updateDownloadJob: Job? = null
+    private var pendingInstallApk: java.io.File? = null
+    private var waitingForInstallPermission = false
     private var lastUpdateCheck = 0L
     private var availableUpdate: AppUpdate? = null
     private val errorLog = ArrayDeque<String>()
@@ -289,6 +293,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var systemInsets = Insets.NONE
     private var imeBottom = 0
     private var loginView: View? = null
+
+    private val installPermissionLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        resumePendingInstallIfPermitted()
+    }
 
     private val login = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_FIRST_USER && store.profile.value == null) {
@@ -559,7 +567,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 launch {
                     while (isActive) {
                         updateProgress()
-                        delay(150)
+                        delay(if (controller?.isPlaying == true) 150L else 1000L)
                     }
                 }
             }
@@ -2078,7 +2086,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun syncHomeWaveBackdrop() {
         val backdrop = homeWaveBackdrop ?: return
-        if (trending || route.screen != Screen.HOME) {
+        val themeActive = ThemeStore.state.value.resolve(ThemePage.HOME).active
+        if (trending || route.screen != Screen.HOME || themeActive) {
             backdrop.visibility = View.GONE
             return
         }
@@ -2563,7 +2572,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         rows(buildList {
             availableUpdate?.let { update ->
-                add(libraryEntry(Symbol.DOWNLOAD, "Доступна версия ${update.version}", "Обновить") { push(Screen.SETTINGS) })
+                add(libraryEntry(Symbol.DOWNLOAD, "Доступна версия ${update.version}", "Обновить") { showUpdate(update) })
             }
             add(Row.Layout {
                 ui.column().apply {
@@ -5463,7 +5472,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         buildList {
             availableUpdate?.let { update ->
                 add(settingsGroupView("Доступна версия ${update.version}", update.notes) {
-                    line("Скачать APK", color = ui.palette.accentText) { showUpdate(update) }
+                    line("Обновить", color = ui.palette.accentText) { showUpdate(update) }
                 })
             }
             add(settingsGroupView("Аккаунт", "Без Плюса Яндекс отдаёт только отрывки треков.") {
@@ -5706,7 +5715,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         appThemeBackdrop?.setActive(playerPanel == null && videoPanel == null)
         val p = controller
         appThemeBackdrop?.setPlaying(p != null && (p.isPlaying || (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING)))
-        homeWaveBackdrop?.alpha = if (resolved.active) 0.55f else 1f
+        syncHomeWaveBackdrop()
         if (::content.isInitialized) {
             content.setBackgroundColor(if (resolved.active) Color.TRANSPARENT else ui.palette.background)
         }
@@ -5899,10 +5908,90 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun showUpdate(update: AppUpdate) {
-        val instructions = "После загрузки откройте APK, чтобы обновить Tune."
-        tuneConfirm("Доступна версия ${update.version}", "Скачать APK",
-            listOf(update.notes, instructions).filter(String::isNotBlank).joinToString("\n\n"), negative = "Позже") {
-            browser(update.downloadUrl)
+        val message = update.notes.ifBlank { "Tune скачает обновление и запустит установку автоматически." }
+        tuneConfirm("Доступна версия ${update.version}", "Обновить", message, negative = "Позже") {
+            startUpdateInstall(update)
+        }
+    }
+
+    private fun startUpdateInstall(update: AppUpdate) {
+        val cached = AppUpdates.cachedApk(this, update.version)
+        if (cached != null) {
+            installOrRequestPermission(cached)
+            return
+        }
+        updateDownloadJob?.cancel()
+        var cancelled = false
+        val progressUi = tuneUpdateProgressDialog("Обновление до ${update.version}") {
+            cancelled = true
+            updateDownloadJob?.cancel()
+        }
+        updateDownloadJob = lifecycleScope.launch {
+            try {
+                val apkFile = AppUpdates.downloadApk(this@MainActivity, update) { downloaded, total ->
+                    runOnUiThread {
+                        if (!cancelled) progressUi.update(downloaded, total)
+                    }
+                }
+                progressUi.dismiss()
+                if (!cancelled) installOrRequestPermission(apkFile)
+            } catch (error: CancellationException) {
+                progressUi.dismiss()
+                throw error
+            } catch (error: Throwable) {
+                progressUi.dismiss()
+                val text = error.message?.takeIf(String::isNotBlank) ?: "Не удалось скачать обновление"
+                tuneConfirm("Ошибка обновления", "Открыть в браузере", text, negative = "Закрыть") {
+                    browser(update.downloadUrl)
+                }
+            } finally {
+                updateDownloadJob = null
+            }
+        }
+    }
+
+    private fun installOrRequestPermission(apkFile: java.io.File) {
+        if (packageManager.canRequestPackageInstalls()) {
+            launchApkInstaller(apkFile)
+        } else {
+            pendingInstallApk = apkFile
+            tuneConfirm(
+                "Разрешите установку обновлений",
+                "Открыть настройки",
+                "В открывшихся настройках включите разрешение «Установка неизвестных приложений» для Tune, затем вернитесь — установка продолжится автоматически.",
+                negative = "Позже",
+            ) {
+                waitingForInstallPermission = true
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName"),
+                )
+                runCatching { installPermissionLauncher.launch(intent) }
+                    .onFailure {
+                        waitingForInstallPermission = false
+                        store.message("Не удалось открыть настройки разрешений")
+                    }
+            }
+        }
+    }
+
+    private fun resumePendingInstallIfPermitted() {
+        if (!waitingForInstallPermission) return
+        waitingForInstallPermission = false
+        val apkFile = pendingInstallApk
+        if (packageManager.canRequestPackageInstalls() && apkFile != null && apkFile.isFile) {
+            pendingInstallApk = null
+            launchApkInstaller(apkFile)
+        } else if (!packageManager.canRequestPackageInstalls()) {
+            store.message("Разрешение на установку пока не включено")
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: java.io.File) {
+        runCatching {
+            startActivity(AppUpdates.installIntent(this, apkFile))
+        }.onFailure {
+            store.message("Не удалось запустить установщик обновлений")
         }
     }
 
@@ -6643,6 +6732,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         closePlayer()
         closeVideo()
         controller?.pause()
+        appThemeBackdrop?.setActive(false)
         videoPanel = ClipPanel(this, card).also {
             content.visibility = View.INVISIBLE
             stage?.visibility = View.INVISIBLE
@@ -6663,10 +6753,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
         stage?.visibility = View.VISIBLE
         bottomDock?.visibility = View.VISIBLE
         if (route.screen == Screen.HOME) waveHead?.resumeGlow()
+        appThemeBackdrop?.setActive(playerPanel == null)
         updateSystemBars()
     }
 
     override fun onStop() {
+        store.isForeground = false
         playbackMotion.stop()
         videoPanel?.pause()
         appThemeBackdrop?.setActive(false)
@@ -6680,6 +6772,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     override fun onStart() {
         super.onStart()
+        store.isForeground = true
         playbackMotion.start()
         appThemeBackdrop?.setActive(playerPanel == null && videoPanel == null)
         themeSettingsBuilder?.onResume()
@@ -6693,6 +6786,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         waveHead?.refreshVolume()
         playerPanel?.onActivityResume()
         store.files.resumeForegroundQueue()
+        resumePendingInstallIfPermitted()
     }
 
     private fun updateSystemBars() {

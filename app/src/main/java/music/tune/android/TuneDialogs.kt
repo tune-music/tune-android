@@ -10,8 +10,10 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import android.content.res.ColorStateList
 import android.text.InputType
 import androidx.core.widget.doAfterTextChanged
 
@@ -177,6 +179,68 @@ internal fun MainActivity.tuneConfirm(
         ui.dialogButton(positive, accent = true, destructive = destructive) { dialog.dismiss(); action() }), ui.full())
     dialog.setContentView(body)
     dialog.showSized(ui)
+}
+
+internal class UpdateProgressController(
+    private val dialog: Dialog,
+    private val statusText: TextView,
+    private val bar: ProgressBar,
+) {
+    fun update(downloaded: Long, total: Long) {
+        if (total > 0L) {
+            val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+            bar.isIndeterminate = false
+            bar.progress = pct
+            val dlMb = downloaded / (1024f * 1024f)
+            val totalMb = total / (1024f * 1024f)
+            statusText.text = String.format(java.util.Locale.US, "Скачивание: %d%% (%.1f / %.1f МБ)", pct, dlMb, totalMb)
+        } else if (downloaded > 0L) {
+            bar.isIndeterminate = true
+            val dlMb = downloaded / (1024f * 1024f)
+            statusText.text = String.format(java.util.Locale.US, "Скачивание: %.1f МБ", dlMb)
+        } else {
+            bar.isIndeterminate = true
+            statusText.text = "Подключение…"
+        }
+    }
+
+    fun dismiss() {
+        runCatching { if (dialog.isShowing) dialog.dismiss() }
+    }
+}
+
+internal fun MainActivity.tuneUpdateProgressDialog(
+    title: String,
+    onCancel: () -> Unit,
+): UpdateProgressController {
+    val dialog = tuneDialog(ui)
+    dialog.setCancelable(false)
+    val body = ui.dialogBody(title)
+    val statusText = ui.text("Подключение…", 14, ui.palette.muted).apply {
+        gravity = Gravity.CENTER
+        setPadding(ui.dp(20), 0, ui.dp(20), ui.dp(12))
+    }
+    val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        max = 100
+        progress = 0
+        isIndeterminate = true
+        progressTintList = ColorStateList.valueOf(ui.palette.accent)
+        indeterminateTintList = ColorStateList.valueOf(ui.palette.accent)
+        progressBackgroundTintList = ColorStateList.valueOf(0x33ffffff)
+    }
+    body.addView(statusText, ui.full())
+    body.addView(bar, LinearLayout.LayoutParams(-1, ui.dp(6)).apply {
+        leftMargin = ui.dp(20)
+        rightMargin = ui.dp(20)
+        bottomMargin = ui.dp(18)
+    })
+    body.addView(ui.dialogButtons(ui.dialogButton("Отмена") {
+        onCancel()
+        dialog.dismiss()
+    }), ui.full())
+    dialog.setContentView(body)
+    dialog.showSized(ui)
+    return UpdateProgressController(dialog, statusText, bar)
 }
 
 private fun MainActivity.tuneDialog(ui: TuneUi) = Dialog(this,
