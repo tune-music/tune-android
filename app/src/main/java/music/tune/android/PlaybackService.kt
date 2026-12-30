@@ -236,19 +236,21 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     private inner class Callback : MediaLibrarySession.Callback {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
-            if (controller.packageName != packageName && !controller.isTrusted) return MediaSession.ConnectionResult.reject()
             val base = super.onConnect(session, controller)
             val commands = base.availablePlayerCommands.buildUpon()
             val sessionCommands = base.availableSessionCommands.buildUpon()
-            if (controller.packageName == packageName) {
-                sessionCommands.add(SessionCommand(QueueItems.SLEEP, Bundle.EMPTY))
-                    .add(SessionCommand(QueueItems.EXTEND_WAVE, Bundle.EMPTY))
-                    .add(SessionCommand(QueueItems.RELOAD_VERSION, Bundle.EMPTY))
-            } else {
+            if (controller.packageName != packageName && !controller.isTrusted) {
+                // External controllers (wearables, car, etc.) get basic playback commands only
                 commands.remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
-            }
-            if (controller.isTrusted || controller.packageName == packageName) {
-                sessionCommands.add(SessionCommand(QueueItems.LIKE, Bundle.EMPTY)).add(SessionCommand(QueueItems.DISLIKE, Bundle.EMPTY))
+            } else {
+                if (controller.packageName == packageName) {
+                    sessionCommands.add(SessionCommand(QueueItems.SLEEP, Bundle.EMPTY))
+                        .add(SessionCommand(QueueItems.EXTEND_WAVE, Bundle.EMPTY))
+                        .add(SessionCommand(QueueItems.RELOAD_VERSION, Bundle.EMPTY))
+                }
+                if (controller.isTrusted || controller.packageName == packageName) {
+                    sessionCommands.add(SessionCommand(QueueItems.LIKE, Bundle.EMPTY)).add(SessionCommand(QueueItems.DISLIKE, Bundle.EMPTY))
+                }
             }
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailablePlayerCommands(commands.build()).setAvailableSessionCommands(sessionCommands.build()).build()
